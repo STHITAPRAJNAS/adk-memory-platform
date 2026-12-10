@@ -71,7 +71,7 @@ from agentic_memory_sdk import CompositeMemoryService, RemoteCompositeMemoryServ
    - **Layer 2 (Two-Bucket Runtime Governance & Auto-Evolution)**: `TBoxRuntimeValidator` routes validated facts to `domain:{tenant}:{domain}` and quarantines novel/low-confidence extractions in `app:{tenant}:{app}`, with automated promotion via `evolve_app_ontology_from_overflow()`.
 
 2. **3-Tier Context Graph + Procedural Playbooks**:
-   - **Tier 1 (Episodic & Seed Store)**: Hybrid Reciprocal Rank Fusion (RRF) search (`pgvector` HNSW + BM25 GIN) with pinned cross-app user preferences (`user:{tenant}:{user_id}`) and `PIIScrubber`.
+   - **Tier 1 (Harmonic Episodic & Seed Store)**: Decouples episodic turns into an embedded **Primary Abstraction** (6–10 word canonical index), embedded many-to-many **Cue Anchors** (`harmonic_cue_anchors`), and a lossless unindexed **Memory Value** (`content_text`), fused via Weighted Reciprocal Rank Fusion (`pgvector` HNSW + Cue Anchor dereferencing + BM25 GIN) with pinned cross-app user preferences (`user:{tenant}:{user_id}`) and `PIIScrubber`.
    - **Tier 2 (Bi-Temporal Semantic Knowledge Graph)**: Multi-hop reasoning (`max_hops=2`), automatic functional edge invalidation (`t_valid`, `t_invalid`), point-in-time historical queries (`as_of_iso`), and `EntityResolutionGuard` (preventing false merges of numbered/regional siblings like `FC-Seattle-01` vs `FC-Seattle-02`).
    - **Tier 3 (Procedural Reasoning Traces & Playbooks)**: Records agent tool-call trajectories and caches high-reward reusable workflows (`[MATCHED_PROCEDURAL_PLAYBOOKS]`).
 
@@ -87,7 +87,7 @@ from agentic_memory_sdk import CompositeMemoryService, RemoteCompositeMemoryServ
    - Google **Gemini**, **Amazon Bedrock** (Converse API + Titan/Cohere Embeddings), **OpenAI / Azure OpenAI / vLLM**, **Ollama**, and local **SentenceTransformers**.
 
 6. **100% Data-Plane + Control-Plane Parity Across SDK, FastAPI & MCP (`2026-07-28` / `2025-11-25`)**:
-   - `adk-memory serve-api` co-hosts REST (`/v1/...`), the latest **MCP `2026-07-28` Stateless Request/Response Core & `2025-11-25` Streamable HTTP** (`/mcp/http/`, `/mcp/sse`, `/v1/mcp/tools`, `/v1/mcp/call`) with **17 Annotated Tools**, **4 Live Resources**, and **2 Workflow Prompts**, plus a bundled **Visual Memory & Ontology Governance Console UI (`GET /ui`)**.
+   - `adk-memory serve-api` co-hosts REST (`/v1/...`), the latest **MCP `2026-07-28` Stateless Request/Response Core & `2025-11-25` Streamable HTTP** (`/mcp/http/`, `/mcp/sse`, `/v1/mcp/tools`, `/v1/mcp/call`) with **18 Annotated Tools**, **4 Live Resources**, and **2 Workflow Prompts**, plus a bundled **Visual Memory & Ontology Governance Console UI (`GET /ui`)**.
 
 7. **Enterprise Parity Layers (`v0.2.0`)**:
    - **Free-Text Cognitive Reconciliation & Immutable Memory Revisions (`MemoryReconciliationEngine`, `MemoryRevisionRecord`)**: Reconciles non-functional preferences, goals, and lessons (`ADD / UPDATE / RESOLVE / DELETE / NOOP`), supports manual inline edit/delete (`PUT/DELETE /v1/memory/items/{id}`), and tracks immutable revisions (`GET /v1/memory/revisions`).
@@ -95,6 +95,14 @@ from agentic_memory_sdk import CompositeMemoryService, RemoteCompositeMemoryServ
    - **Letta-Style Self-Editable Core Working Memory Blocks (`WorkingMemoryBlock`)**: Agents or operators can `replace` or `append` pinned working blocks (`POST /v1/memory/blocks`, MCP `edit_working_memory_block`) automatically injected as `[WORKING_MEMORY_BLOCKS]`.
    - **API AuthN/AuthZ (JWT HS256 / API-Key / Pluggable OIDC + RBAC + Tenant Isolation) & Observability (`security.py`)**: Enforce `READER` / `AGENT` / `ONTOLOGY_STEWARD` / `COMPLIANCE_ADMIN` / `PLATFORM_ADMIN` roles and prevent cross-tenant spoofing, with OpenTelemetry auto-detection plus `GET /v1/metrics` and `GET /metrics` (Prometheus).
    - **Synthetic 6-Category Memory Evaluation Harness (`examples/locomo_longmemeval_harness.py`)**: Lightweight 6-scenario synthetic check covering LoCoMo/LongMemEval-inspired reasoning categories (single-hop, multi-hop, temporal updates, contradiction reconciliation, unanswerable abstention, TTL retention; not the official external datasets), supporting `--mode deterministic`, `--mode gemini`, `--mode openai`, and `--mode ollama`.
+
+8. **Harmonic Memory Representation & Beyond-Memora Retrieval Suite (`v0.4.0`)**:
+   - **3-Part Harmonic Memory Decoupling Across All 4 Backends (`InMemory`, `PostgreSQL + pgvector RLS`, `Redis`, `OpenSearch`)**: Separates what is vector-indexed from what is returned to the LLM—only the concise **`primary_abstraction`** (6–10 word entity-anchored topic) and many-to-many **`cue_anchors`** (2–5 word `[Main Entity] + [Key Aspect]` hooks stored in RLS-isolated `harmonic_cue_anchors`) are embedded, while the full high-fidelity `content_text` is preserved unindexed without vector dilution.
+   - **Multi-Channel Weighted RRF (`HarmonicWeightedRRF`, `HarmonicQueryMode`)**: Configurable `query_mode="both"` (`2.0` Primary + `1.0` Cue-to-Memory dereferencing + `1.0` Hybrid Lexical BM25 with `[0, 1]` score normalization), `"primary_only"`, or `"cue_only"`.
+   - **Cue-Graph Frontier Expander & Memora-Control Policy Loop (`HarmonicFrontierExpander`, `MemoraControlPolicyRetriever`)**: Set `retrieval_strategy="iterative_policy"` on `search_memory()` / `search_memory_with_trace()`, `POST /v1/memory/search`, or MCP `recall_context` to run multi-step `INIT_RETRIEVE -> EXPAND | RE_QUERY | STOP` reasoning—traversing shared cue anchors across sessions (`EXPAND`), resolving relative/pointer facts like *"ORD-99002 uses the same agency as ORD-88410"* (`RE_QUERY`), and returning a step-by-step `retrieval_trace` (supports both zero-LLM deterministic heuristics and pluggable `policy_llm_fn` controllers).
+   - **Topical Conversation Segmentation (`TopicalConversationSegmenter`, `segment_topically=True`, `hydrate_parent_segments=True`)**: Splits multi-topic chats at discourse transitions, temporal gaps, and semantic shifts into coherent multi-turn parent episodes bidirectionally linked to atomic turn memories.
+   - **Pre-Retrieval Multi-Query Decomposition (`decompose_query=True`) & Post-Retrieval 1–3 Relevance Filter (`enable_relevance_filter=True`)**: Runs parallel Cross-Query Weighted RRF across compound questions and prunes `score == 1` off-topic noise while pinning active `p:PolicyGuardrail` safety rules.
+   - **Hierarchical Multi-Format Document & Runbook Builder (`service.ingest_document`, `POST /v1/memory/documents`, MCP `ingest_document`)**: Zero-hard-dependency ingestion for Markdown, Text, HTML, CSV/TSV, JSON, YAML, Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), and PDF (`.pdf`), preserving `Document > H1 > H2` breadcrumbs in `primary_abstraction` and auto-registering numbered SOPs into Tier-3 Procedural Playbooks.
 
 ---
 
@@ -252,8 +260,9 @@ finally:
 | **Certify Domain Pack (`certified=True`)** | `registrar.certify_domain_pack(pack_id)` | `POST /v1/domains/packs/certify` | Tool: `certify_domain_pack` |
 | **Onboard / Inspect Agent App** | `registrar.register_adk_app(manifest)` | `POST /v1/apps/register`, `GET /v1/apps/{tenant}/{app}` | Tool: `register_app_manifest`<br>Resource: `memory://apps/{tenant_id}/{app_name}/tbox` |
 | **Pre-Flight Answerability & Coverage** | `service.check_answerable(app_name, user_id, query)` | `POST /v1/memory/check-answerable` | Tool: `check_answerable` (`readOnlyHint=true`) |
-| **Ingest Turns (Hot-Path or Sleep-Time)** | `service.add_events_to_memory(..., extraction_mode=...)` | `POST /v1/memory/events` | Tool: `commit_episode` / `ingest_memory` |
-| **3-Tier Hybrid Recall + Point-in-Time** | `service.search_memory(..., as_of_iso=..., max_hops=2)` | `POST /v1/memory/search` | Tool: `recall_context`<br>Prompt: `memory_grounded_assistant` |
+| **Ingest Turns (Hot-Path, Sleep-Time, or Topical Segmentation)** | `service.add_events_to_memory(..., extraction_mode=..., segment_topically=...)` | `POST /v1/memory/events` | Tool: `commit_episode` / `ingest_memory` |
+| **Ingest Hierarchical Documents & Runbook SOPs** | `service.ingest_document(..., content=..., filename=...)` | `POST /v1/memory/documents` | Tool: `ingest_document` |
+| **3-Tier Harmonic Recall + Iterative Policy + Point-in-Time** | `service.search_memory` / `search_memory_with_trace(..., query_mode=..., retrieval_strategy=..., decompose_query=..., enable_relevance_filter=...)` | `POST /v1/memory/search` | Tool: `recall_context`<br>Prompt: `memory_grounded_assistant` |
 | **Record Tier-3 Reasoning Trace** | `service.record_decision_trace(...)` | `POST /v1/traces` | Tool: `record_decision_trace` |
 | **Register / Reinforce Tier-3 Playbook** | `service.register_playbook(...)` | `POST /v1/playbooks/register` | Tool: `register_playbook` |
 | **Bottom-Up Ontology Auto-Evolution** | `service.evolve_app_ontology_from_overflow(...)` | `POST /v1/ontology/evolve` | Tool: `evolve_app_ontology` |
@@ -273,7 +282,7 @@ You can test the full multi-backend platform locally using the included [`docker
 # 1. Start PostgreSQL 16 (pgvector + RLS), Neo4j 5, and Redis 7
 docker compose up -d --wait
 
-# 2. Run the standalone unit & security regression test suite (20 tests)
+# 2. Run the standalone unit & security regression test suite (22 tests)
 uv run --extra dev pytest tests/test_composite_memory_platform.py -v
 
 # 3. Run the live Docker + Multi-Agent Google ADK A2A E2E suite

@@ -10,6 +10,7 @@ from ..models import (
     CompiledTBox,
     EpisodicRecord,
     GraphVertexUpsert,
+    HarmonicCueAnchorRecord,
     OutboxOperation,
     PlatformTenantContext,
 )
@@ -40,6 +41,7 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         self.tls_config = tls_config
         self._pool = None
         self._provisioned_tenants: set[str] = set()
+        self._cue_table_checked: bool = False
 
     async def _get_pool(self):
         if self._pool is None:
@@ -273,6 +275,13 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
 
         async with self._rls_tx(ctx) as conn:
             for ep in episodes:
+                persisted_meta = dict(ep.metadata or {})
+                if ep.primary_abstraction:
+                    persisted_meta["primary_abstraction"] = ep.primary_abstraction
+                if ep.cue_anchors:
+                    persisted_meta["cue_anchors"] = list(ep.cue_anchors)
+                if ep.expires_at:
+                    persisted_meta["expires_at"] = ep.expires_at
                 await conn.execute(
                     """
                     INSERT INTO episodic_memories
@@ -289,7 +298,7 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                     ep.author,
                     ep.content_text,
                     str(ep.embedding),
-                    json.dumps(ep.metadata),
+                    json.dumps(persisted_meta),
                 )
 
             for v in vertex_upserts:
@@ -419,6 +428,60 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                         seen_ids.add(ur["vertex_id"])
             return seeds
 
+    @staticmethod
+    def _hydrate_episode_row(ctx: PlatformTenantContext, r: dict) -> EpisodicRecord:
+        raw_meta = r.get("custom_metadata")
+        if isinstance(raw_meta, str):
+            meta = json.loads(raw_meta)
+        elif isinstance(raw_meta, dict):
+            meta = dict(raw_meta)
+        else:
+            meta = {}
+        return EpisodicRecord(
+            episode_id=r["episode_id"],
+            tenant_id=ctx.tenant_id,
+            app_name=ctx.app_name,
+            user_id=ctx.user_id,
+            session_id=r["session_id"],
+            namespace=r["namespace"],
+            author=r["author"],
+            content_text=r["content_text"],
+            primary_abstraction=str(meta.get("primary_abstraction", "") or ""),
+            cue_anchors=list(meta.get("cue_anchors") or []),
+            score=max(0.0, float(r.get("sim", 0.0) or 0.0)),
+            embedding=[],
+            created_at=r["created_at"],
+            expires_at=meta.get("expires_at"),
+            metadata=meta,
+        )
+
+    async def _ensure_cue_table(self) -> None:
+        if self._cue_table_checked:
+            return
+        pool = await self._get_pool()
+        try:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS harmonic_cue_anchors (
+                        tenant_id          TEXT NOT NULL,
+                        app_name           TEXT NOT NULL,
+                        user_id            TEXT NOT NULL,
+                        cue_id             TEXT NOT NULL,
+                        namespace          TEXT NOT NULL,
+                        cue_text           TEXT NOT NULL,
+                        embedding          vector,
+                        linked_episode_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+                        updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (tenant_id, app_name, user_id, cue_id)
+                    );
+                    """
+                )
+        except Exception:
+            # Non-superuser `platform_app_user` uses pre-migrated schema from `init-db`/`migrate-db`
+            pass
+        self._cue_table_checked = True
+
     async def search_episodes(
         self,
         ctx: PlatformTenantContext,
@@ -428,7 +491,9 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         async with self._rls_tx(ctx) as conn:
             rows = await conn.fetch(
                 """
-                SELECT episode_id::text, session_id, namespace, author, content_text, created_at
+                SELECT episode_id::text, session_id, namespace, author, content_text,
+                       created_at, custom_metadata,
+                       1 - (embedding <=> $1::vector) AS sim
                 FROM episodic_memories
                 WHERE tenant_id = $3 AND app_name = $4 AND user_id = $5
                 ORDER BY embedding <=> $1::vector
@@ -440,21 +505,256 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                 ctx.app_name,
                 ctx.user_id,
             )
-            return [
-                EpisodicRecord(
-                    episode_id=r["episode_id"],
+            return [self._hydrate_episode_row(ctx, dict(r)) for r in rows]
+
+    async def upsert_cue_anchors(
+        self, ctx: PlatformTenantContext, cues: Sequence[HarmonicCueAnchorRecord]
+    ) -> None:
+        if not cues:
+            return
+        await self._ensure_cue_table()
+        async with self._rls_tx(ctx) as conn:
+            for cue in cues:
+                row = await conn.fetchrow(
+                    """
+                    SELECT linked_episode_ids FROM harmonic_cue_anchors
+                    WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3 AND cue_id = $4
+                    """,
+                    ctx.tenant_id,
+                    ctx.app_name,
+                    ctx.user_id,
+                    cue.cue_id,
+                )
+                existing_ids: list[str] = []
+                if row and row["linked_episode_ids"]:
+                    raw_ids = row["linked_episode_ids"]
+                    existing_ids = (
+                        json.loads(raw_ids) if isinstance(raw_ids, str) else list(raw_ids)
+                    )
+                merged_ids = list(dict.fromkeys([*existing_ids, *cue.linked_episode_ids]))
+                await conn.execute(
+                    """
+                    INSERT INTO harmonic_cue_anchors
+                        (tenant_id, app_name, user_id, cue_id, namespace, cue_text, embedding, linked_episode_ids, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7::vector, $8::jsonb, NOW())
+                    ON CONFLICT (tenant_id, app_name, user_id, cue_id) DO UPDATE
+                    SET embedding = EXCLUDED.embedding,
+                        linked_episode_ids = EXCLUDED.linked_episode_ids,
+                        updated_at = NOW()
+                    """,
+                    ctx.tenant_id,
+                    ctx.app_name,
+                    ctx.user_id,
+                    cue.cue_id,
+                    cue.namespace,
+                    cue.cue_text,
+                    str(cue.embedding),
+                    json.dumps(merged_ids),
+                )
+
+    async def search_cue_anchors(
+        self,
+        ctx: PlatformTenantContext,
+        query_embedding: list[float],
+        limit: int = 8,
+        min_similarity: float = 0.0,
+    ) -> list[tuple[HarmonicCueAnchorRecord, float]]:
+        await self._ensure_cue_table()
+        async with self._rls_tx(ctx) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT cue_id, namespace, cue_text, linked_episode_ids, updated_at::text AS updated_at,
+                       1 - (embedding <=> $1::vector) AS sim
+                FROM harmonic_cue_anchors
+                WHERE tenant_id = $2 AND app_name = $3 AND user_id = $4
+                  AND (1 - (embedding <=> $1::vector)) >= $5
+                ORDER BY embedding <=> $1::vector
+                LIMIT $6
+                """,
+                str(query_embedding),
+                ctx.tenant_id,
+                ctx.app_name,
+                ctx.user_id,
+                min_similarity,
+                limit,
+            )
+            out: list[tuple[HarmonicCueAnchorRecord, float]] = []
+            for r in rows:
+                raw_ids = r["linked_episode_ids"]
+                eids = json.loads(raw_ids) if isinstance(raw_ids, str) else list(raw_ids or [])
+                rec = HarmonicCueAnchorRecord(
+                    cue_id=r["cue_id"],
                     tenant_id=ctx.tenant_id,
                     app_name=ctx.app_name,
                     user_id=ctx.user_id,
-                    session_id=r["session_id"],
                     namespace=r["namespace"],
-                    author=r["author"],
-                    content_text=r["content_text"],
-                    embedding=[],
-                    created_at=r["created_at"],
+                    cue_text=r["cue_text"],
+                    linked_episode_ids=eids,
+                    updated_at=r["updated_at"],
+                )
+                out.append((rec, float(r["sim"])))
+            return out
+
+    async def get_cue_anchors_by_texts(
+        self, ctx: PlatformTenantContext, cue_texts: Sequence[str]
+    ) -> list[HarmonicCueAnchorRecord]:
+        if not cue_texts:
+            return []
+        await self._ensure_cue_table()
+        cids = list(
+            dict.fromkeys(
+                HarmonicCueAnchorRecord.deterministic_id(
+                    ctx.tenant_id, ctx.app_name, ctx.user_id, ct
+                )
+                for ct in cue_texts
+            )
+        )
+        async with self._rls_tx(ctx) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT cue_id, namespace, cue_text, linked_episode_ids, updated_at::text AS updated_at
+                FROM harmonic_cue_anchors
+                WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3 AND cue_id = ANY($4::text[])
+                """,
+                ctx.tenant_id,
+                ctx.app_name,
+                ctx.user_id,
+                cids,
+            )
+            return [
+                HarmonicCueAnchorRecord(
+                    cue_id=r["cue_id"],
+                    tenant_id=ctx.tenant_id,
+                    app_name=ctx.app_name,
+                    user_id=ctx.user_id,
+                    namespace=r["namespace"],
+                    cue_text=r["cue_text"],
+                    linked_episode_ids=(
+                        json.loads(r["linked_episode_ids"])
+                        if isinstance(r["linked_episode_ids"], str)
+                        else list(r["linked_episode_ids"] or [])
+                    ),
+                    updated_at=r["updated_at"],
                 )
                 for r in rows
             ]
+
+    async def get_episodes_by_ids(
+        self, ctx: PlatformTenantContext, episode_ids: Sequence[str]
+    ) -> list[EpisodicRecord]:
+        valid_uuids: list[str] = []
+        for eid in episode_ids:
+            if eid and len(eid) >= 32:
+                valid_uuids.append(eid)
+        if not valid_uuids:
+            return []
+        async with self._rls_tx(ctx) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT episode_id::text, session_id, namespace, author, content_text,
+                       created_at, custom_metadata
+                FROM episodic_memories
+                WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3
+                  AND episode_id = ANY($4::uuid[])
+                """,
+                ctx.tenant_id,
+                ctx.app_name,
+                ctx.user_id,
+                valid_uuids,
+            )
+            by_id = {r["episode_id"]: self._hydrate_episode_row(ctx, dict(r)) for r in rows}
+            return [by_id[eid] for eid in episode_ids if eid in by_id]
+
+    async def hybrid_lexical_episodes(
+        self, ctx: PlatformTenantContext, query_text: str, limit: int = 8
+    ) -> list[EpisodicRecord]:
+        if not query_text.strip():
+            return []
+        import re
+
+        terms = [t for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9_\-]*", query_text) if len(t) >= 2]
+        or_tsquery = " OR ".join(terms[:16]) if terms else query_text
+        async with self._rls_tx(ctx) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT episode_id::text, session_id, namespace, author, content_text,
+                       created_at, custom_metadata,
+                       ts_rank_cd(
+                           to_tsvector(
+                               'english',
+                               COALESCE(custom_metadata->>'primary_abstraction', '') || ' ' ||
+                               COALESCE(custom_metadata->>'cue_anchors', '') || ' ' ||
+                               content_text
+                           ),
+                           websearch_to_tsquery('english', $1)
+                       ) AS sim
+                FROM episodic_memories
+                WHERE tenant_id = $2 AND app_name = $3 AND user_id = $4
+                  AND to_tsvector(
+                          'english',
+                          COALESCE(custom_metadata->>'primary_abstraction', '') || ' ' ||
+                          COALESCE(custom_metadata->>'cue_anchors', '') || ' ' ||
+                          content_text
+                      ) @@ websearch_to_tsquery('english', $1)
+                ORDER BY sim DESC
+                LIMIT $5
+                """,
+                or_tsquery,
+                ctx.tenant_id,
+                ctx.app_name,
+                ctx.user_id,
+                limit,
+            )
+            return [self._hydrate_episode_row(ctx, dict(r)) for r in rows]
+
+    async def unlink_episodes_from_cues(
+        self, ctx: PlatformTenantContext, episode_ids: Sequence[str]
+    ) -> None:
+        rm = set(episode_ids)
+        if not rm:
+            return
+        await self._ensure_cue_table()
+        async with self._rls_tx(ctx) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT cue_id, linked_episode_ids
+                FROM harmonic_cue_anchors
+                WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3
+                """,
+                ctx.tenant_id,
+                ctx.app_name,
+                ctx.user_id,
+            )
+            for r in rows:
+                raw_ids = r["linked_episode_ids"]
+                eids = json.loads(raw_ids) if isinstance(raw_ids, str) else list(raw_ids or [])
+                kept = [eid for eid in eids if eid not in rm]
+                if len(kept) == len(eids):
+                    continue
+                if kept:
+                    await conn.execute(
+                        """
+                        UPDATE harmonic_cue_anchors
+                        SET linked_episode_ids = $5::jsonb, updated_at = NOW()
+                        WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3 AND cue_id = $4
+                        """,
+                        ctx.tenant_id,
+                        ctx.app_name,
+                        ctx.user_id,
+                        r["cue_id"],
+                        json.dumps(kept),
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        DELETE FROM harmonic_cue_anchors
+                        WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3 AND cue_id = $4
+                        """,
+                        ctx.tenant_id,
+                        ctx.app_name,
+                        ctx.user_id,
+                        r["cue_id"],
+                    )
 
     async def fetch_pending_outbox(self, batch_size: int = 25) -> list[OutboxOperation]:
         pool = await self._get_pool()
@@ -506,7 +806,13 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
             )
 
     async def purge_user_data(self, ctx: PlatformTenantContext) -> list[str]:
+        await self._ensure_cue_table()
         async with self._rls_tx(ctx) as conn:
+            await conn.execute(
+                "DELETE FROM harmonic_cue_anchors WHERE tenant_id = $1 AND user_id = $2",
+                ctx.tenant_id,
+                ctx.user_id,
+            )
             rows = await conn.fetch(
                 "DELETE FROM episodic_memories WHERE user_id = $1 RETURNING episode_id::text",
                 ctx.user_id,

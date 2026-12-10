@@ -1538,11 +1538,12 @@ async def test_latest_mcp_protocol_2026_07_28_and_2025_11_25_streamable_http():
         assert meta_resp.status_code == 200
         meta_json = meta_resp.json()
         assert meta_json["protocol_version"] == "2026-07-28"
-        assert len(meta_json["tools"]) == 17
+        assert len(meta_json["tools"]) == 18
         assert "induce_domain_pack" in meta_json["tools"]
         assert "check_answerable" in meta_json["tools"]
         assert "certify_domain_pack" in meta_json["tools"]
         assert "edit_working_memory_block" in meta_json["tools"]
+        assert "ingest_document" in meta_json["tools"]
         assert len(meta_json["resources"]) == 4
         assert len(meta_json["prompts"]) == 2
 
@@ -1557,7 +1558,7 @@ async def test_latest_mcp_protocol_2026_07_28_and_2025_11_25_streamable_http():
         )
         assert r_tools.status_code == 200
         tools_list = r_tools.json()["result"]["tools"]
-        assert len(tools_list) == 17
+        assert len(tools_list) == 18
         by_name = {t["name"]: t for t in tools_list}
         assert by_name["recall_context"]["annotations"]["readOnlyHint"] is True
         assert by_name["recall_context"]["annotations"]["destructiveHint"] is False
@@ -2621,11 +2622,12 @@ async def test_v020_reconciliation_ttl_working_blocks_rbac_jwt_console_ui_and_me
         assert metrics_prom.status_code == 200
         assert "adk_memory_episodes_ingested_total" in metrics_prom.text
 
-        # Verify 17 MCP tools registered
+        # Verify 18 MCP tools registered
         mcp_list = await client.get("/v1/mcp/tools", headers={"X-API-Key": "admin-key-acme"})
         assert mcp_list.status_code == 200
-        assert len(mcp_list.json()["tools"]) == 17
+        assert len(mcp_list.json()["tools"]) == 18
         assert "edit_working_memory_block" in mcp_list.json()["tools"]
+        assert "ingest_document" in mcp_list.json()["tools"]
 
 
 @pytest.mark.asyncio
@@ -3037,6 +3039,595 @@ async def test_v022_security_hardening_tenant_smuggling_mcp_rbac_jwt_claims_and_
     # 7. CLI refuses insecure 0.0.0.0 bind without auth
     rc = cli_main(["serve-api", "--host", "0.0.0.0", "--port", "8095"])
     assert rc == 2
+
+
+@pytest.mark.asyncio
+async def test_memora_harmonic_representation_cue_anchors_weighted_rrf_and_iterative_policy_retriever():
+    """
+    Validates Microsoft Memora-inspired Harmonic Memory Representation & Iterative Policy Retrieval:
+      1. Harmonic 3-part decoupling: `primary_abstraction` (6-10 word embedded index),
+         `cue_anchors` (2-5 word `[Main Entity] + [Key Aspect]` many-to-many hooks),
+         and lossless unindexed `content_text` (Memory Value).
+      2. Multi-channel Weighted RRF (`PRIMARY_ONLY`, `CUE_ONLY`, `BOTH`) and cue-to-episode dereferencing.
+      3. Memora-Control Iterative Policy Retriever (`INIT_RETRIEVE` -> `EXPAND` | `RE_QUERY` | `STOP`):
+         - Relative/pointer resolution (`"Mike went to the same university as Sarah"` -> `RE_QUERY` `"Sarah university"` -> finds `"Stanford University"`).
+         - Cue-anchor frontier `EXPAND` across multi-session memories sharing a cue anchor.
+         - Pluggable custom `policy_llm_fn` JSON controller.
+      4. Adversarial multi-tenant cue isolation, bidirectional cue unlinking on delete, and GDPR purge.
+      5. FastAPI `/v1/memory/search`, `RemoteCompositeMemoryService.search_memory_with_trace`, MCP `recall_context`, and Console UI badge rendering.
+    """
+    import httpx
+    from agentic_memory_sdk import (
+        HarmonicQueryMode,
+        RemoteCompositeMemoryService,
+        RetrievalStrategy,
+    )
+
+    store = InMemoryUnifiedAdapter()
+    embedder = DeterministicHashEmbeddingAdapter()
+    extractor = RuleBasedMockExtractorAdapter()
+    service = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        embedding_adapter=embedder,
+        extractor_adapter=extractor,
+    )
+    registrar = PlatformOntologyRegistrar(store)
+    await registrar.register_adk_app(AppMemoryManifest(tenant_id="t_memora", app_name="research_agent"))
+    await registrar.register_adk_app(AppMemoryManifest(tenant_id="t_other", app_name="research_agent"))
+
+    # 1. Ingest multi-clause memory with explicit LLM-style Harmonic abstraction + cues
+    extractor.add_keyword_rule(
+        "jane updated the project nexus timeline",
+        ExtractionPayload(
+            primary_abstraction="Jane updated Project Nexus sprint timeline",
+            cue_anchors=[
+                "Project Nexus resource constraints",
+                "Project Nexus client feedback",
+            ],
+            entities=[
+                ExtractedEntity(canonical_name="Project-Nexus", entity_class="p:Concept", summary="Core platform project"),
+            ],
+            facts=[],
+        ),
+    )
+    extractor.add_keyword_rule(
+        "gpu quota exhaustion caused the database bottleneck",
+        ExtractionPayload(
+            primary_abstraction="GPU quota exhaustion caused Nexus sprint bottleneck",
+            cue_anchors=[
+                "Project Nexus resource constraints",
+                "Nexus GPU quota exhaustion",
+            ],
+            entities=[
+                ExtractedEntity(canonical_name="Project-Nexus", entity_class="p:Concept", summary="Core platform project"),
+            ],
+            facts=[],
+        ),
+    )
+
+    long_value_1 = (
+        "Jane updated the Project Nexus timeline after client feedback and flagged "
+        "resource constraints for the next sprint; budget buffer remains $42,500."
+    )
+    long_value_2 = (
+        "GPU quota exhaustion caused the database bottleneck on Project Nexus, "
+        "requiring 8 additional H100 nodes in us-west-2."
+    )
+    await service.add_events_to_memory(
+        app_name="t_memora:research_agent",
+        user_id="alice",
+        events=[_make_event(long_value_1)],
+    )
+    await service.add_events_to_memory(
+        app_name="t_memora:research_agent",
+        user_id="alice",
+        events=[_make_event(long_value_2)],
+    )
+
+    # Adversarial cross-tenant memory with IDENTICAL cue anchor text
+    await service.add_events_to_memory(
+        app_name="t_other:research_agent",
+        user_id="alice",
+        events=[_make_event("Jane updated the Project Nexus timeline with TOP-SECRET-OTHER-TENANT-999.")],
+    )
+
+    # Verify Harmonic decoupling: embedding matches primary_abstraction (NOT raw verbose content_text!)
+    alice_eps = [e for e in store.episodes if e.tenant_id == "t_memora" and e.user_id == "alice"]
+    assert len(alice_eps) == 2
+    assert alice_eps[0].primary_abstraction == "Jane updated Project Nexus sprint timeline"
+    assert "Project Nexus resource constraints" in alice_eps[0].cue_anchors
+    assert "$42,500" in alice_eps[0].content_text  # Lossless Memory Value preserved!
+    expected_abs_vec = await embedder.embed("Jane updated Project Nexus sprint timeline")
+    assert alice_eps[0].embedding == expected_abs_vec
+
+    # Verify CUE_ONLY mode dereferences shared cue -> BOTH linked primary episodes (zero cross-tenant leak!)
+    cue_only_resp = await service.search_memory(
+        app_name="t_memora:research_agent",
+        user_id="alice",
+        query="Project Nexus resource constraints",
+        query_mode=HarmonicQueryMode.CUE_ONLY,
+    )
+    cue_only_blob = "\n".join(m.content.parts[0].text for m in cue_only_resp.memories)
+    assert "$42,500" in cue_only_blob
+    assert "8 additional H100 nodes" in cue_only_blob
+    assert "TOP-SECRET-OTHER-TENANT-999" not in cue_only_blob
+
+    # 2. Memora-Control Iterative Policy Retriever: Cue-Frontier EXPAND
+    # Query matches Memory 1 ("Jane updated Project Nexus sprint timeline") and asks about H100 nodes
+    # which lives in Memory 2 (reachable in Frontier F via shared cue "Project Nexus resource constraints"!)
+    exp_resp, exp_trace = await service.search_memory_with_trace(
+        app_name="t_memora:research_agent",
+        user_id="alice",
+        query="Jane Project Nexus timeline H100 nodes",
+        retrieval_strategy=RetrievalStrategy.ITERATIVE_POLICY,
+        max_policy_steps=3,
+    )
+    exp_blob = "\n".join(m.content.parts[0].text for m in exp_resp.memories)
+    assert "$42,500" in exp_blob and "8 additional H100 nodes" in exp_blob
+    assert exp_trace[0].action == "INIT_RETRIEVE"
+    assert any(s.action in ("EXPAND", "STOP") for s in exp_trace[1:])
+
+    # 3. Memora-Control Iterative Policy Retriever: Relative / Pointer Resolution (`RE_QUERY`)
+    # Ingest 6 filler episodes so initial top-5 for "Mike university" retrieves Mike's pointer
+    # without accidentally pulling Sarah's unrelated Stanford episode in Step 0!
+    await service.add_events_to_memory(
+        app_name="t_memora:research_agent",
+        user_id="bob",
+        events=[_make_event("Sarah graduated from Stanford University with honors in robotics.")],
+    )
+    for idx in range(6):
+        await service.add_events_to_memory(
+            app_name="t_memora:research_agent",
+            user_id="bob",
+            events=[_make_event(f"Mike completed quarterly engineering sprint {idx} review notes.")],
+        )
+    await service.add_events_to_memory(
+        app_name="t_memora:research_agent",
+        user_id="bob",
+        events=[_make_event("Mike went to the same university as Sarah.")],
+    )
+
+    ptr_resp, ptr_trace = await service.search_memory_with_trace(
+        app_name="t_memora:research_agent",
+        user_id="bob",
+        query="Which university did Mike attend?",
+        query_mode=HarmonicQueryMode.PRIMARY_ONLY,
+        retrieval_strategy=RetrievalStrategy.ITERATIVE_POLICY,
+        max_policy_steps=3,
+    )
+    ptr_blob = "\n".join(m.content.parts[0].text for m in ptr_resp.memories)
+    trace_actions = [s.action for s in ptr_trace]
+    assert "RE_QUERY" in trace_actions
+    assert "Stanford University" in ptr_blob
+    assert "TOP-SECRET-OTHER-TENANT-999" not in ptr_blob
+
+    # 4. Pluggable custom LLM Policy Controller (`policy_llm_fn`)
+    llm_calls = 0
+
+    async def mock_policy_llm(prompt: str) -> str:
+        nonlocal llm_calls
+        llm_calls += 1
+        assert "Memora-Control" in prompt
+        if llm_calls == 1:
+            return '{"action": "RE_QUERY", "reason": "Follow pointer to Sarah", "confidence": 0.92, "new_query": "Sarah Stanford University"}'
+        return '{"action": "STOP", "reason": "Found Stanford University", "confidence": 0.99}'
+
+    custom_resp, custom_trace = await service.search_memory_with_trace(
+        app_name="t_memora:research_agent",
+        user_id="bob",
+        query="Mike university",
+        retrieval_strategy=RetrievalStrategy.ITERATIVE_POLICY,
+        policy_llm_fn=mock_policy_llm,
+    )
+    assert [s.action for s in custom_trace] == ["INIT_RETRIEVE", "RE_QUERY", "STOP"]
+    assert "Stanford University" in "\n".join(m.content.parts[0].text for m in custom_resp.memories)
+
+    # 5. FastAPI REST + RemoteCompositeMemoryService + MCP `recall_context` + Console UI + Cue Cleanup
+    app = create_memory_platform_app(service=service, registrar=registrar, enable_outbox_worker=False)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://memora.local"
+    ) as http_client:
+        remote = RemoteCompositeMemoryService(base_url="http://memora.local", http_client=http_client)
+        r_resp, r_trace = await remote.search_memory_with_trace(
+            app_name="t_memora:research_agent",
+            user_id="bob",
+            query="Which university did Mike attend?",
+            query_mode="primary_only",
+            retrieval_strategy="iterative_policy",
+        )
+        assert any(s["action"] == "RE_QUERY" for s in r_trace)
+        assert "Stanford University" in "\n".join(m.content.parts[0].text for m in r_resp.memories)
+
+        mcp_call = await http_client.post(
+            "/v1/mcp/call",
+            json={
+                "tool_name": "recall_context",
+                "arguments": {
+                    "app_name": "t_memora:research_agent",
+                    "user_id": "bob",
+                    "query": "Which university did Mike attend?",
+                    "query_mode": "primary_only",
+                    "retrieval_strategy": "iterative_policy",
+                },
+            },
+        )
+        assert mcp_call.status_code == 200
+        assert any(s["action"] == "RE_QUERY" for s in mcp_call.json()["result"]["retrieval_trace"])
+
+        ui_html = (await http_client.get("/ui")).text
+        assert "Primary Abstraction:" in ui_html and "Cue Anchors:" in ui_html
+
+    # Bidirectional cue cleanup on delete & GDPR purge
+    ep_to_del = alice_eps[1].episode_id
+    await service.delete_user_memory("t_memora:research_agent", "alice", ep_to_del)
+    # "Nexus GPU quota exhaustion" cue was only linked to ep_to_del -> must be pruned completely!
+    remaining_alice_cues = [
+        c.cue_text
+        for (tid, _app, uid, _cid), c in store.cue_anchors.items()
+        if tid == "t_memora" and uid == "alice"
+    ]
+    assert "Nexus GPU quota exhaustion" not in remaining_alice_cues
+    assert "Project Nexus resource constraints" in remaining_alice_cues
+
+    await service.purge_user_lineage("t_memora:research_agent", "alice")
+    post_purge_cues = [
+        c for (tid, _app, uid, _cid), c in store.cue_anchors.items() if tid == "t_memora" and uid == "alice"
+    ]
+    assert len(post_purge_cues) == 0
+
+
+@pytest.mark.asyncio
+async def test_memora_plus_topical_segmentation_multi_query_relevance_filter_doc_builder_and_office_formats():
+    """
+    Validates all 5 beyond-Memora upgrades:
+      1. Topical Conversation Segmentation (`TopicalConversationSegmenter`, `segment_topically=True`)
+         + atomic-to-parent segment hydration (`hydrate_parent_segments=True`) + LLM index auto-repair.
+      2. Pre-Retrieval Multi-Query & Exact-Phrase Decomposition (`HarmonicQueryDecomposer`, `decompose_query=True`).
+      3. Post-Retrieval 1-3 Relevance Filter (`HarmonicRelevanceFilter`, `enable_relevance_filter=True`)
+         with `p:PolicyGuardrail` safety pinning and fuzzy LLM partial-score tolerance.
+      4. Hierarchical Multi-Format Document & Runbook Ingestion (`HarmonicDocumentProcessor`,
+         `service.ingest_document`, `POST /v1/memory/documents`, 18th MCP tool `ingest_document`)
+         across Markdown, HTML, CSV, JSON, `.docx`, `.pptx`, `.xlsx`, and `.pdf` (auto-registering
+         Tier-3 `PlaybookRecord` SOPs).
+      5. `OpenSearchSeedAdapter` Harmonic Cue-Anchor parity (CRUD, search, unlink, GDPR purge).
+    """
+    import io
+    import zipfile
+    import zlib
+    import httpx
+    from agentic_memory_sdk import (
+        HarmonicCueAnchorRecord,
+        HarmonicDocumentProcessor,
+        HarmonicQueryDecomposer,
+        HarmonicRelevanceFilter,
+        OpenSearchSeedAdapter,
+        PlatformTenantContext,
+        CompiledTBox,
+        RemoteCompositeMemoryService,
+        TopicalConversationSegmenter,
+    )
+
+    # 1. Topical Conversation Segmentation + LLM Index Repair Guarantee
+    async def imperfect_llm_segmenter(_prompt: str) -> str:
+        # Deliberately omits index 3 and duplicates index 1 — Memora's `_validate_segments`
+        # aborts completely on this, whereas `_repair_indices` repairs to 100% turn coverage!
+        return '{"episodes": [{"topic": "Kubernetes cluster upgrade", "indices": [1, 1, 2]}, {"topic": "Q4 budget freeze", "indices": [4]}]}'
+
+    repaired_segs = await TopicalConversationSegmenter.segment_turns(
+        [
+            {"author": "user", "text": "We are upgrading EKS cluster prod-east-1 to 1.31."},
+            {"author": "agent", "text": "Confirmed, draining worker node group alpha first."},
+            {"author": "user", "text": "Worker node group alpha drain succeeded in 4 minutes."},
+            {"author": "user", "text": "By the way, Finance announced a Q4 travel budget freeze."},
+        ],
+        segmenter_llm_fn=imperfect_llm_segmenter,
+    )
+    covered = sorted(idx for seg in repaired_segs for idx in seg.turn_indices)
+    assert covered == [0, 1, 2, 3]
+    assert len(repaired_segs) == 2
+
+    store = InMemoryUnifiedAdapter()
+    embedder = DeterministicHashEmbeddingAdapter(dim=128)
+    extractor = RuleBasedMockExtractorAdapter()
+    service = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        playbook_adapter=store,
+        embedding_adapter=embedder,
+        extractor_adapter=extractor,
+        sync_outbox_immediately=True,
+    )
+
+    # Ingest a 4-turn multi-topic conversation with `segment_topically=True` (deterministic hybrid segmenter)
+    await service.add_events_to_memory(
+        app_name="t_plus:ops_assistant",
+        user_id="dana",
+        session_id="sess_multi_topic",
+        segment_topically=True,
+        events=[
+            _make_event("Database cluster aurora-billing-01 failed over to replica-az2 at 03:14 UTC."),
+            _make_event("Replica-az2 replication lag stabilized at 12 milliseconds after promotion."),
+            _make_event("By the way, switching gears: Dana's corporate travel seat preference is window seat row 5."),
+            _make_event("Also book Dana into Marriott Bonvoy hotels near SJC airport."),
+        ],
+    )
+    stored_items = await service.list_user_memories("t_plus:ops_assistant", "dana", limit=20)
+    parent_segs = [m for m in stored_items if m["metadata"].get("is_parent_segment")]
+    linked_children = [m for m in stored_items if m["metadata"].get("parent_segment_id")]
+    assert len(parent_segs) == 2
+    assert len(linked_children) == 4
+
+    # Add an explicit PolicyGuardrail + completely unrelated noise turn
+    await service.add_events_to_memory(
+        app_name="t_plus:ops_assistant",
+        user_id="dana",
+        events=[
+            _make_event("Policy guardrail: never drop production billing tables without VP approval."),
+            _make_event("Office cafeteria Tuesday lunch menu features pumpkin soup and garlic bread."),
+        ],
+    )
+    # Mark guardrail metadata explicitly to verify guardrail pinning under strict LLM relevance filter
+    for ep in store.episodes:
+        if ep.tenant_id == "t_plus" and "never drop production billing tables" in ep.content_text:
+            ep.metadata["cognitive_classes"] = ["p:PolicyGuardrail"]
+
+    # 2 & 3. Multi-Query Decomposition + Parent-Segment Hydration + 1-3 Relevance Filter
+    plan = await HarmonicQueryDecomposer.decompose(
+        "What happened to aurora-billing-01, and what is her travel seat preference?"
+    )
+    assert plan.is_compound is True
+    assert len(plan.sub_queries) == 2
+    # Pronoun "her" in second clause automatically resolved to lead subject or preserved cleanly
+    assert "aurora-billing-01" in plan.exact_phrases
+
+    resp_multi, trace_multi = await service.search_memory_with_trace(
+        app_name="t_plus:ops_assistant",
+        user_id="dana",
+        query="What happened to aurora-billing-01, and what is Dana's travel seat preference?",
+        decompose_query=True,
+        hydrate_parent_segments=True,
+        enable_relevance_filter=True,
+    )
+    multi_blob = "\n".join(m.content.parts[0].text for m in resp_multi.memories)
+    step_actions = [s.action for s in trace_multi]
+    assert "DECOMPOSE_QUERY" in step_actions
+    assert "RELEVANCE_FILTER" in step_actions
+    assert "replica-az2" in multi_blob
+    assert "window seat" in multi_blob
+    assert "pumpkin soup" not in multi_blob  # score=1 unrelated noise dropped!
+
+    # Verify partial LLM relevance response never aborts filtering AND preserves PolicyGuardrail
+    cand_eps = [ep for ep in store.episodes if ep.tenant_id == "t_plus" and ep.user_id == "dana"]
+
+    async def partial_filter_llm(_prompt: str) -> str:
+        # Only scores 1 item (cafeteria noise = 1) and tries to score guardrail = 1; omits others!
+        noise_ep = next(e for e in cand_eps if "pumpkin soup" in e.content_text)
+        guard_ep = next(e for e in cand_eps if "never drop production" in e.content_text)
+        return (
+            f'{{"scores": [{{"id": "{noise_ep.episode_id}", "score": 1}}, '
+            f'{{"id": "{guard_ep.episode_id}", "score": 1}}]}}'
+        )
+
+    kept_eps, dropped_cnt = await HarmonicRelevanceFilter.filter_and_rerank(
+        query="aurora-billing-01 failover",
+        episodes=cand_eps,
+        llm_fn=partial_filter_llm,
+    )
+    assert dropped_cnt >= 1
+    assert all("pumpkin soup" not in e.content_text for e in kept_eps)
+    assert any("never drop production billing tables" in e.content_text for e in kept_eps)
+
+    # 4. Hierarchical Multi-Format Document & Runbook Ingestion (REST + RemoteClient + 18th MCP Tool + Office/PDF)
+    app = create_memory_platform_app(
+        service=service,
+        registrar=PlatformOntologyRegistrar(store),
+        enable_outbox_worker=False,
+    )
+    runbook_md = """# Payment Gateway Operations Manual
+
+## Architecture & Quotas
+The primary clearing gateway `pay-gw-eu-01` connects to `sepa-settlement-core` with a 2500 TPS hard ceiling.
+
+## Emergency Region Failover Runbook
+Trigger this SOP whenever `pay-gw-eu-01` error rate exceeds 3% for 5 consecutive minutes.
+1. Drain active ingress weights from `pay-gw-eu-01` via Envoy control plane.
+2. Promote warm standby `pay-gw-eu-02` in Frankfurt to primary clearing writer.
+3. Verify synthetic SEPA settlement probe returns HTTP 200 under 80ms.
+"""
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test-memora-plus"
+    ) as http_client:
+        remote = RemoteCompositeMemoryService(
+            base_url="http://test-memora-plus", http_client=http_client
+        )
+        doc_res = await remote.ingest_document(
+            app_name="t_plus:ops_assistant",
+            user_id="dana",
+            content=runbook_md,
+            document_title="Payment Gateway Operations Manual",
+            filename="payment_runbook.md",
+        )
+        assert doc_res["status"] == "ingested"
+        assert doc_res["sections_processed"] == 2
+        assert doc_res["factual_memories_ingested"] == 1
+        assert doc_res["procedural_playbooks_registered"] == 1
+
+        # Recall SOP + hierarchical factual memory via RemoteClient
+        sop_recall, sop_trace = await remote.search_memory_with_trace(
+            app_name="t_plus:ops_assistant",
+            user_id="dana",
+            query="Emergency Region Failover Runbook for pay-gw-eu-01",
+            decompose_query=True,
+            enable_relevance_filter=True,
+        )
+        sop_blob = "\n".join(m.content.parts[0].text for m in sop_recall.memories)
+        assert "[MATCHED_PROCEDURAL_PLAYBOOKS]" in sop_blob
+        assert "pay-gw-eu-02" in sop_blob
+        assert any(s["action"] == "RELEVANCE_FILTER" for s in sop_trace)
+
+        # Test 18th MCP tool `ingest_document` with HTML hierarchy
+        html_doc = (
+            "<h1>Warehouse Safety Manual</h1><h2>Cold Chain Storage</h2>"
+            "<p>Biologics pallets in Zone-C4 must remain between -70C and -60C.</p>"
+        )
+        mcp_doc = await http_client.post(
+            "/v1/mcp/call",
+            json={
+                "tool_name": "ingest_document",
+                "arguments": {
+                    "app_name": "t_plus:ops_assistant",
+                    "user_id": "dana",
+                    "content": html_doc,
+                    "document_title": "Warehouse Safety Manual",
+                    "filename": "safety.html",
+                },
+            },
+        )
+        assert mcp_doc.status_code == 200
+        assert mcp_doc.json()["result"]["sections_processed"] == 1
+
+        # Verify Console UI includes Documents & Runbooks tab
+        ui_text = (await http_client.get("/ui")).text
+        assert "Documents &amp; Runbooks" in ui_text
+
+    # Verify stdlib binary parsers for `.docx`, `.pptx`, `.xlsx`, `.pdf`, and `.csv`
+    docx_buf = io.BytesIO()
+    with zipfile.ZipFile(docx_buf, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            """<?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body>
+                <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Treasury Escalation Policy</w:t></w:r></w:p>
+                <w:p><w:r><w:t>1. Freeze outbound wire batch WIRE-900.</w:t></w:r></w:p>
+                <w:p><w:r><w:t>2. Notify Chief Risk Officer within 15 minutes.</w:t></w:r></w:p>
+              </w:body>
+            </w:document>""",
+        )
+    fmt_docx, entries_docx = HarmonicDocumentProcessor.build_section_entries(
+        docx_buf.getvalue(), document_title="Treasury Doc", filename="policy.docx"
+    )
+    assert fmt_docx == "docx"
+    assert entries_docx[0].memory_type == "procedural"
+    assert "Treasury Doc > Treasury Escalation Policy" in entries_docx[0].hierarchy_path
+
+    pptx_buf = io.BytesIO()
+    with zipfile.ZipFile(pptx_buf, "w") as zf:
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            """<?xml version="1.0" encoding="UTF-8"?>
+            <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                   xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <a:p><a:r><a:t>Q4 Reliability Targets</a:t></a:r></a:p>
+              <a:p><a:r><a:t>Checkout availability SLA is 99.995% across all regions.</a:t></a:r></a:p>
+            </p:sld>""",
+        )
+    fmt_pptx, entries_pptx = HarmonicDocumentProcessor.build_section_entries(
+        pptx_buf.getvalue(), document_title="Exec Deck", filename="q4.pptx"
+    )
+    assert fmt_pptx == "pptx" and "99.995%" in entries_pptx[0].content_text
+
+    xlsx_buf = io.BytesIO()
+    with zipfile.ZipFile(xlsx_buf, "w") as zf:
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            """<?xml version="1.0" encoding="UTF-8"?>
+            <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <si><t>Service</t></si><si><t>Owner</t></si><si><t>ledger-core</t></si><si><t>Team-FinInfra</t></si>
+            </sst>""",
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            """<?xml version="1.0" encoding="UTF-8"?>
+            <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <sheetData>
+                <row><c t="s"><v>0</v></c><c t="s"><v>1</v></c></row>
+                <row><c t="s"><v>2</v></c><c t="s"><v>3</v></c></row>
+              </sheetData>
+            </worksheet>""",
+        )
+    fmt_xlsx, entries_xlsx = HarmonicDocumentProcessor.build_section_entries(
+        xlsx_buf.getvalue(), document_title="Service Inventory", filename="owners.xlsx"
+    )
+    assert fmt_xlsx == "xlsx" and "Team-FinInfra" in entries_xlsx[0].content_text
+
+    flate_stream = zlib.compress(b"BT /F1 12 Tf (Vault rotation interval is 24 hours.) Tj ET")
+    fake_pdf = b"%PDF-1.4\n1 0 obj\n<< /Length " + str(len(flate_stream)).encode() + b" >>\nstream\n" + flate_stream + b"\nendstream\nendobj\n%%EOF"
+    fmt_pdf, entries_pdf = HarmonicDocumentProcessor.build_section_entries(
+        fake_pdf, document_title="Security Standard", filename="vault.pdf"
+    )
+    assert fmt_pdf == "pdf" and "24 hours" in entries_pdf[0].content_text
+
+    # 5. OpenSearchSeedAdapter Harmonic Cue-Anchor Parity Verification
+    class _MockOpenSearchClient:
+        def __init__(self):
+            self.docs: dict[tuple[str, str], dict] = {}
+
+        async def get(self, index: str, id: str):
+            if (index, id) not in self.docs:
+                raise KeyError(id)
+            return {"_id": id, "_source": self.docs[(index, id)]}
+
+        async def bulk(self, body: list[dict], refresh: str = "wait_for"):
+            for i in range(0, len(body), 2):
+                meta = body[i]["index"]
+                self.docs[(meta["_index"], meta["_id"])] = body[i + 1]
+
+        async def search(self, index: str, body: dict):
+            tid = None
+            for flt in body.get("query", {}).get("bool", {}).get("filter", []):
+                if "term" in flt and "tenant_id" in flt["term"]:
+                    tid = flt["term"]["tenant_id"]
+            hits = [
+                {"_id": doc_id, "_score": 0.91, "_source": src}
+                for (idx, doc_id), src in self.docs.items()
+                if idx == index and (tid is None or src.get("tenant_id") == tid)
+            ]
+            return {"hits": {"hits": hits}}
+
+        async def update(self, index: str, id: str, body: dict, refresh: str = "wait_for"):
+            self.docs[(index, id)].update(body.get("doc", {}))
+
+        async def delete(self, index: str, id: str, refresh: str = "wait_for"):
+            self.docs.pop((index, id), None)
+
+        async def delete_by_query(self, index: str, body: dict, refresh: bool = True):
+            to_del = [k for k in self.docs if k[0] == index]
+            for k in to_del:
+                del self.docs[k]
+
+    os_adapter = OpenSearchSeedAdapter(hosts=["https://localhost:9200"])
+    os_adapter._client = _MockOpenSearchClient()
+    os_ctx = PlatformTenantContext(
+        tenant_id="t_os",
+        app_name="app1",
+        user_id="u1",
+        app_private_namespace="app:t_os:app1",
+        write_namespace="app:t_os:app1",
+        read_namespaces=["app:t_os:app1"],
+        tbox=CompiledTBox(),
+    )
+    cue_rec = HarmonicCueAnchorRecord(
+        cue_id=HarmonicCueAnchorRecord.deterministic_id("t_os", "app1", "u1", "Vault rotation interval"),
+        tenant_id="t_os",
+        app_name="app1",
+        user_id="u1",
+        namespace="app:t_os:app1",
+        cue_text="Vault rotation interval",
+        embedding=[0.1, 0.2, 0.3],
+        linked_episode_ids=["ep-1", "ep-2"],
+    )
+    await os_adapter.upsert_cue_anchors(os_ctx, [cue_rec])
+    os_hits = await os_adapter.search_cue_anchors(os_ctx, [0.1, 0.2, 0.3], limit=5)
+    assert len(os_hits) == 1 and os_hits[0][0].linked_episode_ids == ["ep-1", "ep-2"]
+    await os_adapter.unlink_episodes_from_cues(os_ctx, ["ep-1"])
+    os_fetched = await os_adapter.get_cue_anchors_by_texts(os_ctx, ["Vault rotation interval"])
+    assert os_fetched[0].linked_episode_ids == ["ep-2"]
+
+
 
 
 

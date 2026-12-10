@@ -165,6 +165,23 @@ CREATE TABLE IF NOT EXISTS working_memory_blocks (
     PRIMARY KEY (tenant_id, app_name, user_id, label)
 );
 
+-- 7c. Memora-Inspired Harmonic Cue Anchor Index (Many-to-Many Semantic Scaffolding)
+CREATE TABLE IF NOT EXISTS harmonic_cue_anchors (
+    tenant_id          TEXT NOT NULL,
+    app_name           TEXT NOT NULL,
+    user_id            TEXT NOT NULL,
+    cue_id             TEXT NOT NULL,
+    namespace          TEXT NOT NULL,
+    cue_text           TEXT NOT NULL,
+    embedding          vector,
+    linked_episode_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, app_name, user_id, cue_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_harmonic_cues_scope
+    ON harmonic_cue_anchors (tenant_id, app_name, user_id);
+
 ALTER FUNCTION provision_tenant_memory_partitions(TEXT) SECURITY DEFINER;
 
 GRANT USAGE ON SCHEMA public TO platform_app_user;
@@ -184,6 +201,22 @@ ALTER TABLE memory_revisions FORCE ROW LEVEL SECURITY;
 
 ALTER TABLE working_memory_blocks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE working_memory_blocks FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE harmonic_cue_anchors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE harmonic_cue_anchors FORCE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS harmonic_cues_isolation_policy ON harmonic_cue_anchors;
+CREATE POLICY harmonic_cues_isolation_policy ON harmonic_cue_anchors
+    USING (
+        tenant_id = current_setting('app.tenant_id', true)
+        AND app_name = current_setting('app.app_name', true)
+        AND user_id = current_setting('app.user_id', true)
+    )
+    WITH CHECK (
+        tenant_id = current_setting('app.tenant_id', true)
+        AND app_name = current_setting('app.app_name', true)
+        AND user_id = current_setting('app.user_id', true)
+    );
 
 DROP POLICY IF EXISTS memory_revisions_tenant_policy ON memory_revisions;
 CREATE POLICY memory_revisions_tenant_policy ON memory_revisions

@@ -84,6 +84,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         custom_metadata: dict[str, Any] | None = None,
         defer_extraction: bool | None = None,
         extraction_mode: ExtractionMode | str | None = None,
+        segment_topically: bool = False,
     ) -> None:
         serialized_events = []
         for ev in events:
@@ -116,6 +117,49 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "custom_metadata": custom_metadata or {},
                 "defer_extraction": defer_extraction,
                 "extraction_mode": mode_str,
+                "segment_topically": segment_topically,
+            },
+        )
+
+    async def ingest_document(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        content: str | bytes = "",
+        content_base64: str | None = None,
+        document_title: str = "Document",
+        filename: str = "",
+        mime_type: str = "",
+        session_id: str | None = None,
+        extract_ontology: bool = True,
+        register_playbooks: bool = True,
+        share_playbooks_in_domain: bool = True,
+    ) -> dict[str, Any]:
+        """Ingests a multi-format document or SOP runbook over REST (`POST /v1/memory/documents`)."""
+        import base64
+
+        text_payload = ""
+        b64_payload = content_base64
+        if isinstance(content, bytes):
+            b64_payload = base64.b64encode(content).decode("ascii")
+        else:
+            text_payload = content
+        return await self._request(
+            "POST",
+            "/v1/memory/documents",
+            {
+                "app_name": app_name,
+                "user_id": user_id,
+                "content": text_payload,
+                "content_base64": b64_payload,
+                "document_title": document_title,
+                "filename": filename,
+                "mime_type": mime_type,
+                "session_id": session_id,
+                "extract_ontology": extract_ontology,
+                "register_playbooks": register_playbooks,
+                "share_playbooks_in_domain": share_playbooks_in_domain,
             },
         )
 
@@ -147,7 +191,43 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         query: str,
         as_of_iso: str | None = None,
         max_hops: int = 2,
+        query_mode: str = "both",
+        retrieval_strategy: str = "harmonic_rrf",
+        max_policy_steps: int = 3,
+        decompose_query: bool = False,
+        enable_relevance_filter: bool = False,
+        hydrate_parent_segments: bool = False,
     ) -> SearchMemoryResponse:
+        resp, _trace = await self.search_memory_with_trace(
+            app_name=app_name,
+            user_id=user_id,
+            query=query,
+            as_of_iso=as_of_iso,
+            max_hops=max_hops,
+            query_mode=query_mode,
+            retrieval_strategy=retrieval_strategy,
+            max_policy_steps=max_policy_steps,
+            decompose_query=decompose_query,
+            enable_relevance_filter=enable_relevance_filter,
+            hydrate_parent_segments=hydrate_parent_segments,
+        )
+        return resp
+
+    async def search_memory_with_trace(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        query: str,
+        as_of_iso: str | None = None,
+        max_hops: int = 2,
+        query_mode: str = "both",
+        retrieval_strategy: str = "harmonic_rrf",
+        max_policy_steps: int = 3,
+        decompose_query: bool = False,
+        enable_relevance_filter: bool = False,
+        hydrate_parent_segments: bool = False,
+    ) -> tuple[SearchMemoryResponse, list[dict[str, Any]]]:
         data = await self._request(
             "POST",
             "/v1/memory/search",
@@ -157,6 +237,12 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "query": query,
                 "as_of_iso": as_of_iso,
                 "max_hops": max_hops,
+                "query_mode": query_mode,
+                "retrieval_strategy": retrieval_strategy,
+                "max_policy_steps": max_policy_steps,
+                "decompose_query": decompose_query,
+                "enable_relevance_filter": enable_relevance_filter,
+                "hydrate_parent_segments": hydrate_parent_segments,
             },
         )
         entries: list[MemoryEntry] = []
@@ -171,7 +257,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                     ),
                 )
             )
-        return SearchMemoryResponse(memories=entries)
+        return SearchMemoryResponse(memories=entries), list(data.get("retrieval_trace", []))
 
     async def record_decision_trace(
         self,

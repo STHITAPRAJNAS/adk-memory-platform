@@ -76,6 +76,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
     <button onclick="showTab('blocks', this)">Working Blocks</button>
     <button onclick="showTab('revisions', this)">Memory Revisions</button>
     <button onclick="showTab('ontology', this)">Ontology Steward</button>
+    <button onclick="showTab('documents', this)">Documents &amp; Runbooks</button>
     <button onclick="showTab('metrics', this)">Metrics &amp; Health</button>
   </nav>
 
@@ -133,6 +134,20 @@ CONSOLE_HTML = """<!DOCTYPE html>
       <div class="card"><strong>Ontology Audit Log</strong><pre id="auditLog">[]</pre></div>
     </section>
 
+    <section id="tab-documents" class="tab">
+      <div class="card">
+        <strong>Hierarchical Document &amp; Procedural Runbook Ingestor</strong>
+        <div class="muted" style="margin-bottom:10px;">Splits Markdown/Text/CSV/JSON/YAML/HTML into hierarchical Harmonic Memories and auto-registers numbered SOPs into Tier-3 Procedural Playbooks.</div>
+        <div class="controls" style="margin-bottom:8px;">
+          <input id="docTitle" placeholder="Document Title (e.g. Payment Failover Runbook)" style="min-width:280px;" />
+          <input id="docFilename" placeholder="filename (e.g. runbook.md)" />
+          <button onclick="ingestDoc()">Ingest Document</button>
+        </div>
+        <textarea id="docContent" rows="8" placeholder="# Payment Router Runbook&#10;## Region Failover Procedure&#10;1. Drain us-east-1 traffic.&#10;2. Promote eu-central-1 replica." style="width:100%;"></textarea>
+        <pre id="docReport" style="margin-top:8px;">Awaiting ingestion...</pre>
+      </div>
+    </section>
+
     <section id="tab-metrics" class="tab">
       <div class="grid" id="metricsCards"></div>
       <div class="card" style="margin-top:14px;"><strong>Raw Telemetry (/v1/metrics)</strong><pre id="metricsRaw">{}</pre></div>
@@ -173,10 +188,16 @@ CONSOLE_HTML = """<!DOCTYPE html>
         const pinned = m.metadata?.pinned_cognitive ? '<span class="badge b-green">PINNED</span>' : '';
         const status = m.metadata?.reconciled_status ? `<span class="badge b-amber">${m.metadata.reconciled_status}</span>` : '';
         const exp = m.expires_at ? `<span class="badge b-red">TTL: ${m.expires_at.slice(0,10)}</span>` : '';
+        const absText = m.primary_abstraction || m.metadata?.primary_abstraction || '';
+        const absHtml = absText ? `<div style="margin-top:6px;font-size:12px;"><strong>Primary Abstraction:</strong> <span class="badge b-blue">${escapeHtml(absText)}</span></div>` : '';
+        const cues = (m.cue_anchors || m.metadata?.cue_anchors || []).map(c => `<span class="badge b-green">${escapeHtml(c)}</span>`).join(" ");
+        const cuesHtml = cues ? `<div style="margin-top:4px;font-size:12px;"><strong>Cue Anchors:</strong> ${cues}</div>` : '';
         return `<div class="card">
           <div class="row">
             <div style="flex:1;">
               <div>${pinned} ${markers} ${status} ${exp} <span class="muted">${m.author} · ${m.created_at}</span></div>
+              ${absHtml}
+              ${cuesHtml}
               <p style="margin:8px 0;">${escapeHtml(m.content_text)}</p>
               <div class="muted">ID: ${m.episode_id}</div>
             </div>
@@ -272,6 +293,22 @@ CONSOLE_HTML = """<!DOCTYPE html>
         `<div class="card"><div class="muted">${k}</div><div class="kpi">${v}</div></div>`
       ).join("") || '<div class="card muted">No metrics recorded yet.</div>';
       document.getElementById("metricsRaw").textContent = JSON.stringify(data, null, 2);
+    }
+    async function ingestDoc() {
+      const c = ctx();
+      const res = await fetch("/v1/memory/documents", {
+        method: "POST", headers: headers(),
+        body: JSON.stringify({
+          app_name: c.rawApp,
+          user_id: c.rawUser,
+          document_title: document.getElementById("docTitle").value.trim() || "Document",
+          filename: document.getElementById("docFilename").value.trim() || "document.md",
+          content: document.getElementById("docContent").value,
+        })
+      });
+      const data = await res.json();
+      document.getElementById("docReport").textContent = JSON.stringify(data, null, 2);
+      loadMemories();
     }
     function escapeHtml(str) {
       return String(str).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");

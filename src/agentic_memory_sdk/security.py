@@ -330,6 +330,7 @@ class AuthPolicyConfig:
         if name in (
             "commit_episode",
             "ingest_memory",
+            "ingest_document",
             "record_decision_trace",
             "register_playbook",
             "edit_working_memory_block",
@@ -382,6 +383,7 @@ class AuthPolicyConfig:
             seg in p
             for seg in (
                 "/v1/memory/events",
+                "/v1/memory/documents",
                 "/v1/memory/blocks",
                 "/v1/traces",
                 "/v1/playbooks",

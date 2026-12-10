@@ -135,26 +135,38 @@ class PostgresPlaybookAdapter(_PostgresPoolBase, PlaybookStoreAdapter):
         query_embedding: list[float],
         similarity_threshold: float = 0.65,
         limit: int = 2,
+        query_text: str = "",
     ) -> list[PlaybookRecord]:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT playbook_id, namespace, app_name, trigger_intent,
-                       workflow_steps, resolution_summary, success_count,
-                       1 - (embedding <=> $1::vector) AS sim
-                FROM platform_playbooks
-                WHERE tenant_id = $2
-                  AND namespace = ANY($3::text[])
-                  AND (1 - (embedding <=> $1::vector)) >= $4
+                WITH scored AS (
+                    SELECT playbook_id, namespace, app_name, trigger_intent,
+                           workflow_steps, resolution_summary, success_count,
+                           GREATEST(
+                               1 - (embedding <=> $1::vector),
+                               CASE
+                                   WHEN $6::text <> '' AND to_tsvector('english', trigger_intent || ' ' || resolution_summary) @@ websearch_to_tsquery('english', $6::text)
+                                   THEN 0.85
+                                   ELSE 0.0
+                               END
+                           ) AS sim
+                    FROM platform_playbooks
+                    WHERE tenant_id = $2
+                      AND namespace = ANY($3::text[])
+                )
+                SELECT * FROM scored
+                WHERE sim >= $4::double precision
                 ORDER BY sim DESC, success_count DESC
                 LIMIT $5
                 """,
                 str(query_embedding),
                 tenant_id,
                 read_namespaces,
-                similarity_threshold,
+                float(similarity_threshold),
                 limit,
+                query_text,
             )
             return [
                 PlaybookRecord(

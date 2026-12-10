@@ -1519,16 +1519,19 @@ class MemoryReconciliationEngine:
         cls,
         new_text: str,
         existing_episodes: list[EpisodicRecord],
+        new_primary_abstraction: str = "",
     ) -> ReconciliationDecision:
         """
-        Compares an incoming cognitive episode against existing user episodes and returns
-        a structured `ADD` | `UPDATE` | `RESOLVE` | `DELETE` | `NOOP` decision.
+        Compares an incoming cognitive episode (and its Harmonic `primary_abstraction`)
+        against existing user episodes and returns `ADD` | `UPDATE` | `RESOLVE` | `DELETE` | `NOOP`.
         """
         norm_new = " ".join(new_text.strip().lower().split())
         if not norm_new:
             return ReconciliationDecision(action="NOOP", reason="Empty content")
 
         new_tokens = cls._content_tokens(new_text)
+        new_abs_tokens = cls._content_tokens(new_primary_abstraction)
+        norm_new_abs = " ".join(new_primary_abstraction.strip().lower().split())
         has_update_cue = any(cue in norm_new for cue in cls._UPDATE_CUES)
         has_resolve_cue = any(cue in norm_new for cue in cls._RESOLVE_CUES)
 
@@ -1549,9 +1552,22 @@ class MemoryReconciliationEngine:
                     reason="Duplicate episode already stored",
                 )
             old_tokens = cls._content_tokens(ep.content_text)
-            if not old_tokens or not new_tokens:
-                continue
-            overlap = len(new_tokens & old_tokens) / max(1, min(len(new_tokens), len(old_tokens)))
+            content_overlap = (
+                len(new_tokens & old_tokens) / max(1, min(len(new_tokens), len(old_tokens)))
+                if (old_tokens and new_tokens)
+                else 0.0
+            )
+            old_abs = ep.primary_abstraction or str(ep.metadata.get("primary_abstraction", ""))
+            old_abs_tokens = cls._content_tokens(old_abs)
+            abs_overlap = (
+                len(new_abs_tokens & old_abs_tokens)
+                / max(1, min(len(new_abs_tokens), len(old_abs_tokens)))
+                if (new_abs_tokens and old_abs_tokens)
+                else 0.0
+            )
+            if norm_new_abs and norm_new_abs == " ".join(old_abs.strip().lower().split()):
+                abs_overlap = 1.0
+            overlap = max(content_overlap, abs_overlap)
             if overlap > best_overlap:
                 best_overlap = overlap
                 best_match = ep

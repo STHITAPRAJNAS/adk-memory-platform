@@ -810,12 +810,191 @@ relationships:
             )
             revs = await remote_client.get_memory_revisions(app_name=v020_app, user_id="maya_lin")
             rev_actions = {r["action"] for r in revs}
+            # --- Evaluation 8 (Scenario 11): Memora Harmonic Representation & Iterative Policy Retrieval on Live Postgres (`platform_app_user` Fail-Closed RLS) ---
+            pg_app_dsn = os.environ.get(
+                "POSTGRES_APP_DSN",
+                "postgresql://platform_app_user:platform_secret@127.0.0.1:5433/adk_memory_platform",
+            )
+            pg_app_adapter = PostgresPgVectorAdapter(dsn=pg_app_dsn, min_pool_size=1, max_pool_size=4)
+            try:
+                app_user_service = CompositeMemoryService(
+                    registry_adapter=pg_app_adapter,
+                    seed_store_adapter=pg_app_adapter,
+                    graph_adapter=neo4j_adapter,
+                    playbook_adapter=redis_adapter,
+                    embedding_adapter=embedder,
+                    extractor_adapter=extractor,
+                    sync_outbox_immediately=True,
+                )
+                # Ingest base customs fact (without word 'carrier') + 6 ORD-99002 filler turns + relative pointer under `platform_app_user`
+                await app_user_service.add_events_to_memory(
+                    app_name=v020_app,
+                    user_id="maya_lin",
+                    events=[
+                        _make_event(
+                            "ORD-88410 cleared international tariff inspection via Kuehne-Nagel-Broker-01.",
+                        )
+                    ],
+                )
+                for idx in range(6):
+                    await app_user_service.add_events_to_memory(
+                        app_name=v020_app,
+                        user_id="maya_lin",
+                        events=[
+                            _make_event(
+                                f"ORD-99002 routine warehouse carrier scan checkpoint {idx} logged normal temperature."
+                            )
+                        ],
+                    )
+                await app_user_service.add_events_to_memory(
+                    app_name=v020_app,
+                    user_id="maya_lin",
+                    events=[
+                        _make_event(
+                            "ORD-99002 uses the same tariff inspection agency as ORD-88410."
+                        )
+                    ],
+                )
+
+                # Verify fail-closed RLS on `harmonic_cue_anchors` as `platform_app_user` when `app.tenant_id` is unset
+                app_pool = await pg_app_adapter._get_pool()
+                async with app_pool.acquire() as raw_conn:
+                    unset_cue_rows = await raw_conn.fetchval(
+                        "SELECT COUNT(*) FROM harmonic_cue_anchors;"
+                    )
+                harmonic_cues_rls_fail_closed = int(unset_cue_rows or 0) == 0
+
+                # Verify `cue_only` channel + `iterative_policy` (`RE_QUERY` pointer resolution) over FastAPI / RemoteClient
+                cue_only_resp, _ = await remote_client.search_memory_with_trace(
+                    app_name=v020_app,
+                    user_id="maya_lin",
+                    query="Kuehne-Nagel-Broker-01 tariff inspection",
+                    query_mode="cue_only",
+                    retrieval_strategy="harmonic_rrf",
+                )
+                cue_only_blob = "\n".join(m.content.parts[0].text for m in cue_only_resp.memories)
+                harmonic_cue_only_dereferenced = "Kuehne-Nagel-Broker-01" in cue_only_blob
+
+                policy_resp, policy_trace = await remote_client.search_memory_with_trace(
+                    app_name=v020_app,
+                    user_id="maya_lin",
+                    query="Which agency handles ORD-99002?",
+                    query_mode="both",
+                    retrieval_strategy="iterative_policy",
+                    max_policy_steps=3,
+                )
+                policy_blob = "\n".join(m.content.parts[0].text for m in policy_resp.memories)
+                policy_actions = [step.get("action") for step in policy_trace]
+                memora_policy_pointer_resolved = (
+                    "RE_QUERY" in policy_actions and "Kuehne-Nagel-Broker-01" in policy_blob
+                )
+            finally:
+                await pg_app_adapter.close()
+
+            # --- Evaluation 9 (Scenario 12): Memora+ Topical Segmentation, Multi-Query, 1-3 Filter, Runbook Ingestion & Live Redis Cue Parity ---
+            # 1) Topical segmentation on live PostgreSQL + multi-query + parent hydration + 1-3 relevance filter over REST
+            await remote_client.add_events_to_memory(
+                app_name=v020_app,
+                user_id="maya_lin",
+                session_id="sess_topical_live",
+                segment_topically=True,
+                events=[
+                    _make_event("Cold-chain container CNT-7741 telemetry reported -68C inside Cryo-Bay-04."),
+                    _make_event("CNT-7741 backup dry-ice reserve was replenished to 98 percent capacity."),
+                    _make_event("By the way, switching gears: Maya's preferred customs notification channel is Signal-Enterprise-Alert."),
+                    _make_event("Send Signal-Enterprise-Alert summaries only for shipments above 50000 USD."),
+                ],
+            )
+            doc_ingest_live = await remote_client.ingest_document(
+                app_name=v020_app,
+                user_id="maya_lin",
+                document_title="Cryo Container Emergency Manual",
+                filename="cryo_runbook.md",
+                content=(
+                    "# Cryo Container Emergency Manual\n\n"
+                    "## Dry Ice Depletion Failover Runbook\n"
+                    "Execute immediately if container temperature rises above -55C.\n"
+                    "1. Seal Cryo-Bay-04 blast dampers automatically.\n"
+                    "2. Dispatch liquid-nitrogen mobile tanker LN2-Rapid-07.\n"
+                ),
+            )
+            mq_resp, mq_trace = await remote_client.search_memory_with_trace(
+                app_name=v020_app,
+                user_id="maya_lin",
+                query="What happened with CNT-7741, and what is Maya's customs notification channel?",
+                decompose_query=True,
+                hydrate_parent_segments=True,
+                enable_relevance_filter=True,
+            )
+            mq_blob = "\n".join(m.content.parts[0].text for m in mq_resp.memories)
+            mq_actions = [s.get("action") for s in mq_trace]
+            topical_multiquery_and_filter_verified = (
+                "DECOMPOSE_QUERY" in mq_actions
+                and "RELEVANCE_FILTER" in mq_actions
+                and "Cryo-Bay-04" in mq_blob
+                and "Signal-Enterprise-Alert" in mq_blob
+            )
+            doc_sop_resp = await remote_client.search_memory(
+                app_name=v020_app,
+                user_id="maya_lin",
+                query="Dry Ice Depletion Failover Runbook",
+            )
+            doc_sop_blob = "\n".join(m.content.parts[0].text for m in doc_sop_resp.memories)
+            doc_runbook_to_redis_playbook_verified = (
+                doc_ingest_live.get("procedural_playbooks_registered") == 1
+                and "[MATCHED_PROCEDURAL_PLAYBOOKS]" in doc_sop_blob
+                and "LN2-Rapid-07" in doc_sop_blob
+            )
+
+            # 2) Live 100%-Redis Stack Harmonic Cue-Anchor Parity (`RedisUnifiedAdapter`)
+            from agentic_composite_memory import RedisUnifiedAdapter
+
+            redis_unified = RedisUnifiedAdapter(
+                redis_url=REDIS_URL, key_prefix=f"lift_redis_{tenant_id}"
+            )
+            try:
+                redis_only_svc = CompositeMemoryService(
+                    registry_adapter=redis_unified,
+                    seed_store_adapter=redis_unified,
+                    graph_adapter=redis_unified,
+                    playbook_adapter=redis_unified,
+                    embedding_adapter=embedder,
+                    extractor_adapter=extractor,
+                    sync_outbox_immediately=True,
+                )
+                await redis_only_svc.add_events_to_memory(
+                    app_name=f"{tenant_id}:redis_ops",
+                    user_id="redis_user",
+                    events=[
+                        _make_event("Gateway edge-proxy-west-09 enforces mTLS certificate pinning via SPIFFE-Trust-Root.")
+                    ],
+                )
+                redis_cue_resp, _ = await redis_only_svc.search_memory_with_trace(
+                    app_name=f"{tenant_id}:redis_ops",
+                    user_id="redis_user",
+                    query="SPIFFE-Trust-Root certificate pinning",
+                    query_mode="cue_only",
+                )
+                redis_cue_blob = "\n".join(
+                    m.content.parts[0].text for m in redis_cue_resp.memories
+                )
+                await redis_only_svc.purge_user_lineage(
+                    f"{tenant_id}:redis_ops", "redis_user"
+                )
+                r_conn = await redis_unified._get_redis()
+                rem_redis_cues = await r_conn.hlen(redis_unified._k_cues(tenant_id))
+                redis_harmonic_cue_parity_verified = (
+                    "SPIFFE-Trust-Root" in redis_cue_blob and int(rem_redis_cues) == 0
+                )
+            finally:
+                await redis_unified.close()
+
             ui_resp = await http_client.get("/ui")
             prom_resp = await http_client.get("/metrics")
             mcp_meta = (await http_client.get("/v1/mcp/tools")).json()
 
             report = {
-                "benchmark_version": "0.2.0",
+                "benchmark_version": "0.4.0",
                 "infrastructure_stack": {
                     "episodic_and_seed_store": "PostgreSQL 16 + pgvector HNSW + BM25 GIN + RLS (:5433)",
                     "bitemporal_knowledge_graph": "Neo4j 5 Property Graph (:7687)",
@@ -900,6 +1079,18 @@ relationships:
                         "prometheus_metrics_served": prom_resp.status_code == 200 and "adk_memory_episodes_ingested_total" in prom_resp.text,
                         "mcp_tool_count": len(mcp_meta.get("tools", [])),
                     },
+                    "11_memora_harmonic_and_iterative_policy_retrieval": {
+                        "postgres_harmonic_cues_rls_fail_closed_under_app_user": harmonic_cues_rls_fail_closed,
+                        "postgres_cue_only_channel_dereferenced": harmonic_cue_only_dereferenced,
+                        "memora_control_policy_pointer_resolved": memora_policy_pointer_resolved,
+                        "policy_trace_actions": policy_actions,
+                    },
+                    "12_memora_plus_segmentation_multiquery_filter_doc_runbooks_and_redis_cues": {
+                        "topical_segmentation_multiquery_and_relevance_filter": topical_multiquery_and_filter_verified,
+                        "hierarchical_doc_runbook_to_redis_playbook": doc_runbook_to_redis_playbook_verified,
+                        "live_redis_harmonic_cue_only_and_gdpr_purge": redis_harmonic_cue_parity_verified,
+                        "multiquery_trace_actions": mq_actions,
+                    },
                 },
                 "all_assertions_passed": all(
                     [
@@ -927,7 +1118,13 @@ relationships:
                         {"ADD", "UPDATE", "RESOLVE", "EXPIRE", "MANUAL_EDIT"}.issubset(rev_actions),
                         ui_resp.status_code == 200,
                         prom_resp.status_code == 200,
-                        len(mcp_meta.get("tools", [])) == 17,
+                        len(mcp_meta.get("tools", [])) == 18,
+                        harmonic_cues_rls_fail_closed,
+                        harmonic_cue_only_dereferenced,
+                        memora_policy_pointer_resolved,
+                        topical_multiquery_and_filter_verified,
+                        doc_runbook_to_redis_playbook_verified,
+                        redis_harmonic_cue_parity_verified,
                     ]
                 ),
             }

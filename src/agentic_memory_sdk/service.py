@@ -78,8 +78,20 @@ from .governance import (
     TenantRateLimiter,
     TokenBudgetSerializer,
 )
+from .harmonic import (
+    HarmonicDistiller,
+    HarmonicDocumentProcessor,
+    HarmonicFrontierExpander,
+    HarmonicQueryDecomposer,
+    HarmonicRelevanceFilter,
+    HarmonicWeightedRRF,
+    MemoraControlPolicyRetriever,
+    TopicalConversationSegmenter,
+)
 from .models import (
     CompiledTBox,
+    DecomposedQueryPlan,
+    DocumentIngestionReport,
     DomainPackSpec,
     EpisodicRecord,
     ExtractionMode,
@@ -87,13 +99,17 @@ from .models import (
     GraphEdgeMutation,
     GraphFactReadResult,
     GraphVertexUpsert,
+    HarmonicCueAnchorRecord,
+    HarmonicQueryMode,
     MemoryRevisionRecord,
     OntologyAuditLogEntry,
     OutboxOperation,
     PlatformTenantContext,
     PlaybookRecord,
+    PolicyRetrievalStep,
     ReasoningTraceStep,
     RelationRule,
+    RetrievalStrategy,
     WorkingMemoryBlock,
 )
 from .security import MemoryObservability, MemoryRole, get_current_principal
@@ -163,6 +179,7 @@ class CompositeMemoryService(BaseMemoryService):
         self._maintenance_lock = asyncio.Lock()
         self._maintenance_last_stats: dict[str, Any] | None = None
         self._pg_lifecycle_tables_ready: bool = False
+        self.last_retrieval_trace: list[PolicyRetrievalStep] = []
 
     @classmethod
     def from_postgres_stack(
@@ -268,6 +285,22 @@ class CompositeMemoryService(BaseMemoryService):
                         ep.metadata["ephemeral_reason"] = (
                             raw_extraction.classification_reason
                         )
+            elif target_episodes and not raw_extraction.is_ephemeral_chitchat:
+                # Enrich target episodes with ontology-aware Harmonic Primary Abstraction & Cue Anchors
+                for ep in target_episodes:
+                    if ep.metadata.get("ephemeral"):
+                        continue
+                    enriched_abs, enriched_cues = HarmonicDistiller.distill(
+                        ep.content_text, payload=raw_extraction
+                    )
+                    if enriched_abs and enriched_abs != ep.primary_abstraction:
+                        ep.primary_abstraction = enriched_abs
+                        ep.metadata["primary_abstraction"] = enriched_abs
+                        ep.embedding = await self.embedder.embed(enriched_abs)
+                    if enriched_cues:
+                        merged_cues = list(dict.fromkeys([*ep.cue_anchors, *enriched_cues]))[:5]
+                        ep.cue_anchors = merged_cues
+                        ep.metadata["cue_anchors"] = merged_cues
 
             routed_entities, routed_facts = TBoxRuntimeValidator.validate_and_partition(
                 ctx, raw_extraction
@@ -402,6 +435,8 @@ class CompositeMemoryService(BaseMemoryService):
         custom_metadata: dict[str, Any] | None = None,
         defer_extraction: bool | None = None,
         extraction_mode: ExtractionMode | str | None = None,
+        segment_topically: bool = False,
+        segmenter_llm_fn: Any = None,
     ) -> None:
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
         ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
@@ -438,7 +473,6 @@ class CompositeMemoryService(BaseMemoryService):
                 continue
 
             clean_text = PIIScrubber.scrub(raw_text)
-            vec = await self.embedder.embed(clean_text)
             author = getattr(ev, "author", None) or "agent"
             is_ephemeral = SmartMemoryClassifier.is_ephemeral_turn(
                 clean_text, preceding_text=prev_text
@@ -447,6 +481,8 @@ class CompositeMemoryService(BaseMemoryService):
 
             ep_meta = dict(custom_metadata or {})
             cog_types: list[str] = []
+            primary_abs = ""
+            cue_list: list[str] = []
             if is_ephemeral:
                 ep_meta["ephemeral"] = True
             else:
@@ -458,6 +494,14 @@ class CompositeMemoryService(BaseMemoryService):
                     ep_meta["pinned_cognitive"] = True
                 if should_defer:
                     ep_meta["extraction_pending"] = True
+                primary_abs, cue_list = HarmonicDistiller.distill(clean_text)
+                if primary_abs:
+                    ep_meta["primary_abstraction"] = primary_abs
+                if cue_list:
+                    ep_meta["cue_anchors"] = list(cue_list)
+
+            # Memora Harmonic Indexing: embed the clean Primary Abstraction (keeping full lossless content_text unindexed)
+            vec = await self.embedder.embed(primary_abs if primary_abs else clean_text)
 
             now_dt = datetime.now(timezone.utc)
             explicit_exp = ep_meta.get("expires_at")
@@ -476,7 +520,9 @@ class CompositeMemoryService(BaseMemoryService):
             if not is_ephemeral:
                 existing_user_eps = await self._fetch_user_episodes_for_reconciliation(ctx)
                 reconcile_decision = MemoryReconciliationEngine.reconcile_episode(
-                    clean_text, existing_user_eps
+                    clean_text,
+                    existing_user_eps,
+                    new_primary_abstraction=primary_abs,
                 )
                 if reconcile_decision.action == "NOOP":
                     self.observability.inc("reconcile_noop")
@@ -501,6 +547,8 @@ class CompositeMemoryService(BaseMemoryService):
                 namespace=ctx.app_private_namespace,
                 author=author,
                 content_text=clean_text,
+                primary_abstraction=primary_abs,
+                cue_anchors=cue_list,
                 embedding=vec,
                 created_at=now_dt,
                 expires_at=computed_exp,
@@ -529,6 +577,72 @@ class CompositeMemoryService(BaseMemoryService):
         if not episodic_records:
             return
 
+        # 1b. Optional Topical Conversation Segmentation & Atomic-Fact <-> Parent-Segment Linking
+        if segment_topically:
+            non_ephemeral_eps = [
+                ep for ep in episodic_records if not ep.metadata.get("ephemeral")
+            ]
+            if len(non_ephemeral_eps) >= 2:
+                turn_dicts = [
+                    {
+                        "author": ep.author,
+                        "text": ep.content_text,
+                        "timestamp": ep.metadata.get("turn_timestamp"),
+                    }
+                    for ep in non_ephemeral_eps
+                ]
+                segments = await TopicalConversationSegmenter.segment_turns(
+                    turn_dicts,
+                    embedder=self.embedder,
+                    segmenter_llm_fn=segmenter_llm_fn,
+                )
+                parent_segments_to_add: list[EpisodicRecord] = []
+                for seg in segments:
+                    seg_children = [
+                        non_ephemeral_eps[i]
+                        for i in seg.turn_indices
+                        if 0 <= i < len(non_ephemeral_eps)
+                    ]
+                    if len(seg_children) < 2:
+                        continue
+                    parent_id = str(uuid.uuid4())
+                    child_ids = [c.episode_id for c in seg_children]
+                    seg_cues = HarmonicDistiller.distill_cue_anchors(
+                        seg.combined_text, primary_abstraction=seg.topic
+                    )
+                    seg_vec = await self.embedder.embed(seg.topic or seg.combined_text)
+                    parent_meta = {
+                        **(custom_metadata or {}),
+                        "is_parent_segment": True,
+                        "segment_index": seg.segment_index,
+                        "segment_topic": seg.topic,
+                        "shift_reason": seg.shift_reason,
+                        "child_episode_ids": child_ids,
+                        "primary_abstraction": seg.topic,
+                        "cue_anchors": seg_cues,
+                    }
+                    parent_ep = EpisodicRecord(
+                        episode_id=parent_id,
+                        tenant_id=ctx.tenant_id,
+                        app_name=ctx.app_name,
+                        user_id=ctx.user_id,
+                        session_id=session_id or seg_children[0].session_id,
+                        namespace=ctx.app_private_namespace,
+                        author="segment_summary",
+                        content_text=f"[TOPICAL_EPISODE: {seg.topic}]\n{seg.combined_text}",
+                        primary_abstraction=seg.topic,
+                        cue_anchors=seg_cues,
+                        embedding=seg_vec,
+                        metadata=parent_meta,
+                    )
+                    for child_ep in seg_children:
+                        child_ep.metadata["parent_segment_id"] = parent_id
+                        child_ep.metadata["segment_topic"] = seg.topic
+                    parent_segments_to_add.append(parent_ep)
+                if parent_segments_to_add:
+                    episodic_records.extend(parent_segments_to_add)
+                    self.observability.inc("topical_segments_created", len(parent_segments_to_add))
+
         # 2. Hot-Path Mode vs. Sleep-Time Deferred Mode
         vertex_upserts: list[GraphVertexUpsert] = []
         edge_mutations: list[GraphEdgeMutation] = []
@@ -555,13 +669,53 @@ class CompositeMemoryService(BaseMemoryService):
                 },
             )
 
-        # 4. Atomic ACID Commit to Seed/Episodic Store + Outbox
+        # 4. Atomic ACID Commit to Seed/Episodic Store + Outbox + Harmonic Cue Anchor Index
         await self.seed_store.commit_episodes_and_outbox(
             ctx, episodic_records, vertex_upserts, outbox_op
         )
+        await self._index_episode_cue_anchors(ctx, episodic_records)
 
         if self.sync_outbox_immediately and outbox_op is not None:
             await self.process_outbox_batch(batch_size=10)
+
+    async def _index_episode_cue_anchors(
+        self, ctx: PlatformTenantContext, episodes: Sequence[EpisodicRecord]
+    ) -> None:
+        """Embeds and persists many-to-many Harmonic Cue Anchors linking cues -> episode_ids."""
+        if not hasattr(self.seed_store, "upsert_cue_anchors"):
+            return
+        cue_to_ep_ids: dict[str, list[str]] = {}
+        cue_display: dict[str, str] = {}
+        for ep in episodes:
+            if ep.metadata.get("ephemeral"):
+                continue
+            for raw_cue in ep.cue_anchors:
+                norm = " ".join(raw_cue.strip().lower().split())
+                if not norm:
+                    continue
+                cue_display.setdefault(norm, raw_cue.strip())
+                cue_to_ep_ids.setdefault(norm, []).append(ep.episode_id)
+        if not cue_to_ep_ids:
+            return
+        norms = list(cue_to_ep_ids.keys())
+        vecs = await asyncio.gather(*(self.embedder.embed(cue_display[n]) for n in norms))
+        records = [
+            HarmonicCueAnchorRecord(
+                cue_id=HarmonicCueAnchorRecord.deterministic_id(
+                    ctx.tenant_id, ctx.app_name, ctx.user_id, cue_display[n]
+                ),
+                tenant_id=ctx.tenant_id,
+                app_name=ctx.app_name,
+                user_id=ctx.user_id,
+                namespace=ctx.app_private_namespace,
+                cue_text=cue_display[n],
+                embedding=vec,
+                linked_episode_ids=cue_to_ep_ids[n],
+            )
+            for n, vec in zip(norms, vecs)
+        ]
+        await getattr(self.seed_store, "upsert_cue_anchors")(ctx, records)
+        self.observability.inc("cue_anchors_indexed", len(records))
 
     # ========================================================================
     # ADK CONTRACT 3: Direct Memory Entry Ingestion
@@ -586,9 +740,181 @@ class CompositeMemoryService(BaseMemoryService):
             custom_metadata=custom_metadata,
         )
 
+    async def ingest_document(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        content: str | bytes = "",
+        content_base64: str | None = None,
+        document_title: str = "Document",
+        filename: str = "",
+        mime_type: str = "",
+        session_id: str | None = None,
+        extract_ontology: bool = True,
+        register_playbooks: bool = True,
+        share_playbooks_in_domain: bool = True,
+    ) -> DocumentIngestionReport:
+        """
+        Hierarchical Multi-Format Document & Runbook Ingestion (`DocumentMemoryBuilder` upgrade).
+
+        Parses Markdown, Text, HTML, CSV/TSV, JSON, YAML, Word (`.docx`), PowerPoint (`.pptx`),
+        Excel (`.xlsx`), and PDF (`.pdf`) into hierarchical `Document > H1 > H2` sections:
+          - Factual sections -> Harmonic Episodic Memories + Tier-2 Bi-Temporal Ontology Graph
+          - Procedural SOP/Runbook sections -> Harmonic Episodic Memories + Tier-3 `PlaybookRecord`s
+        """
+        import base64
+
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
+        if not self.rate_limiter.check_and_record(
+            ctx.tenant_id, ctx.app_name, max_rpm=ctx.max_rpm
+        ):
+            raise RuntimeError(
+                f"Rate limit exceeded for tenant='{ctx.tenant_id}', app='{ctx.app_name}'"
+            )
+
+        raw_input: str | bytes
+        if content_base64:
+            raw_input = base64.b64decode(content_base64)
+        else:
+            raw_input = content
+
+        fmt, entries = HarmonicDocumentProcessor.build_section_entries(
+            raw_input,
+            document_title=PIIScrubber.scrub(document_title),
+            filename=filename,
+            mime_type=mime_type,
+        )
+        if not entries:
+            return DocumentIngestionReport(
+                document_title=document_title,
+                format_detected=fmt,
+                sections_processed=0,
+                factual_memories_ingested=0,
+                procedural_playbooks_registered=0,
+            )
+
+        doc_session = session_id or f"doc_{uuid.uuid4().hex[:10]}"
+        episodic_records: list[EpisodicRecord] = []
+        sanitized_transcript: list[str] = []
+        playbook_ids: list[str] = []
+        factual_cnt = 0
+        procedural_cnt = 0
+
+        for entry in entries:
+            clean_body = PIIScrubber.scrub(entry.content_text)
+            clean_abs = PIIScrubber.scrub(entry.primary_abstraction)
+            clean_cues = [PIIScrubber.scrub(c) for c in entry.cue_anchors if c.strip()]
+            vec = await self.embedder.embed(clean_abs or clean_body)
+            ep = EpisodicRecord(
+                tenant_id=ctx.tenant_id,
+                app_name=ctx.app_name,
+                user_id=ctx.user_id,
+                session_id=doc_session,
+                namespace=ctx.app_private_namespace,
+                author="document_ingestor",
+                content_text=clean_body,
+                primary_abstraction=clean_abs,
+                cue_anchors=clean_cues,
+                embedding=vec,
+                metadata={
+                    "document_title": document_title,
+                    "filename": filename,
+                    "format": fmt,
+                    "hierarchy_path": entry.hierarchy_path,
+                    "memory_type": entry.memory_type,
+                    "primary_abstraction": clean_abs,
+                    "cue_anchors": clean_cues,
+                },
+            )
+            episodic_records.append(ep)
+            sanitized_transcript.append(clean_body)
+            await self._persist_revision(
+                MemoryRevisionRecord(
+                    tenant_id=ctx.tenant_id,
+                    app_name=ctx.app_name,
+                    user_id=ctx.user_id,
+                    memory_id=ep.episode_id,
+                    action="ADD",
+                    new_content=clean_body,
+                    reason=f"Ingested {entry.memory_type} document section '{entry.hierarchy_path}'",
+                    actor="document_ingestor",
+                )
+            )
+            self.observability.inc("episodes_ingested")
+
+            if entry.memory_type == "procedural":
+                procedural_cnt += 1
+                if register_playbooks and entry.workflow_steps:
+                    pb = await self.register_playbook(
+                        app_name=f"{ctx.tenant_id}:{ctx.app_name}",
+                        user_id=ctx.user_id,
+                        trigger_intent=PIIScrubber.scrub(entry.hierarchy_path),
+                        workflow_steps=[PIIScrubber.scrub(s) for s in entry.workflow_steps],
+                        resolution_summary=PIIScrubber.scrub(entry.summary),
+                        share_in_domain=share_playbooks_in_domain,
+                    )
+                    playbook_ids.append(pb.playbook_id)
+            else:
+                factual_cnt += 1
+
+        vertex_upserts: list[GraphVertexUpsert] = []
+        edge_mutations: list[GraphEdgeMutation] = []
+        if extract_ontology and sanitized_transcript:
+            vertex_upserts, edge_mutations = await self._extract_entities_and_edges(
+                ctx=ctx,
+                sanitized_transcript=sanitized_transcript,
+                source_ep_id=episodic_records[-1].episode_id,
+                target_episodes=None,
+            )
+
+        outbox_op = None
+        if vertex_upserts or edge_mutations:
+            outbox_op = OutboxOperation(
+                tenant_id=ctx.tenant_id,
+                operation_type="UPSERT_GRAPH_BATCH",
+                payload={
+                    "vertices": [
+                        v.model_dump(exclude={"embedding"}) for v in vertex_upserts
+                    ],
+                    "edges": [e.model_dump() for e in edge_mutations],
+                },
+            )
+
+        await self.seed_store.commit_episodes_and_outbox(
+            ctx, episodic_records, vertex_upserts, outbox_op
+        )
+        await self._index_episode_cue_anchors(ctx, episodic_records)
+        if self.sync_outbox_immediately and outbox_op is not None:
+            await self.process_outbox_batch(batch_size=10)
+
+        self.observability.inc("documents_ingested")
+        return DocumentIngestionReport(
+            document_title=document_title,
+            format_detected=fmt,
+            sections_processed=len(entries),
+            factual_memories_ingested=factual_cnt,
+            procedural_playbooks_registered=len(playbook_ids),
+            episode_ids=[ep.episode_id for ep in episodic_records],
+            playbook_ids=playbook_ids,
+        )
+
     # ========================================================================
     # ADK CONTRACT 4: Hybrid Read Path with Circuit Breaker & Token Budgeter
     # ========================================================================
+    async def _match_playbooks_hybrid(
+        self, ctx: PlatformTenantContext, query_text: str, query_vec: list[float]
+    ) -> list[PlaybookRecord]:
+        try:
+            return await self.playbook_adapter.match_playbooks(
+                ctx.tenant_id, ctx.read_namespaces, query_vec, query_text=query_text  # type: ignore[call-arg]
+            )
+        except TypeError:
+            return await self.playbook_adapter.match_playbooks(
+                ctx.tenant_id, ctx.read_namespaces, query_vec
+            )
+
     async def search_memory(
         self,
         *,
@@ -597,19 +923,208 @@ class CompositeMemoryService(BaseMemoryService):
         query: str,
         as_of_iso: str | None = None,
         max_hops: int = 2,
+        query_mode: HarmonicQueryMode | str = HarmonicQueryMode.BOTH,
+        retrieval_strategy: RetrievalStrategy | str = RetrievalStrategy.HARMONIC_RRF,
+        max_policy_steps: int = 3,
+        decompose_query: bool = False,
+        enable_relevance_filter: bool = False,
+        hydrate_parent_segments: bool = False,
+        policy_llm_fn: Any = None,
+        query_decomposer_llm_fn: Any = None,
+        relevance_filter_llm_fn: Any = None,
     ) -> SearchMemoryResponse:
+        resp, _trace = await self.search_memory_with_trace(
+            app_name=app_name,
+            user_id=user_id,
+            query=query,
+            as_of_iso=as_of_iso,
+            max_hops=max_hops,
+            query_mode=query_mode,
+            retrieval_strategy=retrieval_strategy,
+            max_policy_steps=max_policy_steps,
+            decompose_query=decompose_query,
+            enable_relevance_filter=enable_relevance_filter,
+            hydrate_parent_segments=hydrate_parent_segments,
+            policy_llm_fn=policy_llm_fn,
+            query_decomposer_llm_fn=query_decomposer_llm_fn,
+            relevance_filter_llm_fn=relevance_filter_llm_fn,
+        )
+        return resp
+
+    async def search_memory_with_trace(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        query: str,
+        as_of_iso: str | None = None,
+        max_hops: int = 2,
+        query_mode: HarmonicQueryMode | str = HarmonicQueryMode.BOTH,
+        retrieval_strategy: RetrievalStrategy | str = RetrievalStrategy.HARMONIC_RRF,
+        max_policy_steps: int = 3,
+        decompose_query: bool = False,
+        enable_relevance_filter: bool = False,
+        hydrate_parent_segments: bool = False,
+        policy_llm_fn: Any = None,
+        query_decomposer_llm_fn: Any = None,
+        relevance_filter_llm_fn: Any = None,
+    ) -> tuple[SearchMemoryResponse, list[PolicyRetrievalStep]]:
+        import time as _time
+
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
         ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
+        q_mode = HarmonicQueryMode(query_mode)
+        strategy = RetrievalStrategy(retrieval_strategy)
         q_vec = await self.embedder.embed(query)
+        retrieval_trace: list[PolicyRetrievalStep] = []
 
-        # 1. Parallel Seed Search (RRF), Verbatim Episodic Search & Semantic Playbook Lookup
-        seeds, episodes, matched_playbooks = await asyncio.gather(
-            self.seed_store.hybrid_seed_search(ctx, query, q_vec, limit=8),
-            self.seed_store.search_episodes(ctx, q_vec, limit=4),
-            self.playbook_adapter.match_playbooks(
-                ctx.tenant_id, ctx.read_namespaces, q_vec
-            ),
-        )
+        # 1. Harmonic Episodic Retrieval (Single-Pass Weighted RRF OR Memora-Control Iterative Policy)
+        if strategy == RetrievalStrategy.ITERATIVE_POLICY:
+            policy_retriever = MemoraControlPolicyRetriever(
+                seed_store=self.seed_store,
+                embedder=self.embedder,
+                max_steps=max_policy_steps,
+                policy_llm_fn=policy_llm_fn,
+            )
+            (seeds, matched_playbooks), (episodes, retrieval_trace) = await asyncio.gather(
+                asyncio.gather(
+                    self.seed_store.hybrid_seed_search(ctx, query, q_vec, limit=8),
+                    self._match_playbooks_hybrid(ctx, query, q_vec),
+                ),
+                policy_retriever.retrieve(
+                    ctx=ctx,
+                    query=query,
+                    query_mode=q_mode,
+                    top_k=6,
+                    decompose_query=decompose_query,
+                    enable_relevance_filter=enable_relevance_filter,
+                    hydrate_parent_segments=hydrate_parent_segments,
+                    query_decomposer_llm_fn=query_decomposer_llm_fn,
+                    relevance_filter_llm_fn=relevance_filter_llm_fn,
+                ),
+            )
+            # Expand Tier-2 Graph seeds for any RE_QUERY pointer targets or decomposed sub-queries
+            seen_seed_ids = {s.vertex_id for s in seeds}
+            for step in retrieval_trace:
+                if step.action == "RE_QUERY" and step.query and step.query != query:
+                    rq_vec = await self.embedder.embed(step.query)
+                    extra_seeds = await self.seed_store.hybrid_seed_search(
+                        ctx, step.query, rq_vec, limit=4
+                    )
+                    for es in extra_seeds:
+                        if es.vertex_id not in seen_seed_ids:
+                            seeds.append(es)
+                            seen_seed_ids.add(es.vertex_id)
+                elif step.action == "DECOMPOSE_QUERY" and "|" in step.query:
+                    for sub_q in [s.strip() for s in step.query.split("|") if s.strip()]:
+                        if sub_q != query:
+                            sq_vec = await self.embedder.embed(sub_q)
+                            extra_seeds = await self.seed_store.hybrid_seed_search(
+                                ctx, sub_q, sq_vec, limit=4
+                            )
+                            for es in extra_seeds:
+                                if es.vertex_id not in seen_seed_ids:
+                                    seeds.append(es)
+                                    seen_seed_ids.add(es.vertex_id)
+            self.observability.inc("policy_retrievals")
+        else:
+            plan: DecomposedQueryPlan | None = None
+            if decompose_query:
+                td = _time.perf_counter()
+                plan = await HarmonicQueryDecomposer.decompose(
+                    query, llm_fn=query_decomposer_llm_fn
+                )
+                retrieval_trace.append(
+                    PolicyRetrievalStep(
+                        step=0,
+                        action="DECOMPOSE_QUERY",
+                        query=" | ".join(plan.sub_queries),
+                        working_set_count=0,
+                        frontier_size=0,
+                        reason=f"Decomposed into {len(plan.sub_queries)} sub-queries and {len(plan.exact_phrases)} exact phrases",
+                        duration_ms=round((_time.perf_counter() - td) * 1000.0, 2),
+                    )
+                )
+
+            if plan is not None and (plan.is_compound or len(plan.sub_queries) > 1 or plan.exact_phrases):
+                ep_coro = HarmonicWeightedRRF.retrieve_multi_query(
+                    ctx=ctx,
+                    seed_store=self.seed_store,
+                    embedder=self.embedder,
+                    plan=plan,
+                    query_mode=q_mode,
+                    limit=6,
+                )
+            else:
+                ep_coro = HarmonicWeightedRRF.retrieve_episodes(
+                    ctx=ctx,
+                    seed_store=self.seed_store,
+                    embedder=self.embedder,
+                    query_text=query,
+                    query_embedding=q_vec,
+                    query_mode=q_mode,
+                    limit=5,
+                )
+
+            seeds, episodes, matched_playbooks = await asyncio.gather(
+                self.seed_store.hybrid_seed_search(ctx, query, q_vec, limit=8),
+                ep_coro,
+                self._match_playbooks_hybrid(ctx, query, q_vec),
+            )
+            if plan is not None and len(plan.sub_queries) > 1:
+                seen_seed_ids = {s.vertex_id for s in seeds}
+                for sub_q in plan.sub_queries[:4]:
+                    if sub_q != query:
+                        sq_vec = await self.embedder.embed(sub_q)
+                        extra_seeds = await self.seed_store.hybrid_seed_search(
+                            ctx, sub_q, sq_vec, limit=4
+                        )
+                        for es in extra_seeds:
+                            if es.vertex_id not in seen_seed_ids:
+                                seeds.append(es)
+                                seen_seed_ids.add(es.vertex_id)
+
+            if hydrate_parent_segments and episodes:
+                th = _time.perf_counter()
+                expander = HarmonicFrontierExpander(
+                    seed_store=self.seed_store, embedder=self.embedder
+                )
+                episodes, parent_ids = await expander.hydrate_parent_segments(ctx, episodes)
+                if parent_ids:
+                    retrieval_trace.append(
+                        PolicyRetrievalStep(
+                            step=len(retrieval_trace),
+                            action="HYDRATE_PARENTS",
+                            query=query,
+                            working_set_count=len(episodes),
+                            frontier_size=0,
+                            added_ids=parent_ids,
+                            reason=f"Hydrated {len(parent_ids)} linked parent topical conversation segment(s)",
+                            duration_ms=round((_time.perf_counter() - th) * 1000.0, 2),
+                        )
+                    )
+
+            if enable_relevance_filter and episodes:
+                tf = _time.perf_counter()
+                before_cnt = len(episodes)
+                episodes, dropped_cnt = await HarmonicRelevanceFilter.filter_and_rerank(
+                    query=query,
+                    episodes=episodes,
+                    decomposed_plan=plan,
+                    llm_fn=relevance_filter_llm_fn,
+                )
+                retrieval_trace.append(
+                    PolicyRetrievalStep(
+                        step=len(retrieval_trace),
+                        action="RELEVANCE_FILTER",
+                        query=query,
+                        working_set_count=len(episodes),
+                        frontier_size=0,
+                        reason=f"1-3 relevance filter kept {len(episodes)}/{before_cnt} memories (dropped {dropped_cnt} score=1 noise)",
+                        duration_ms=round((_time.perf_counter() - tf) * 1000.0, 2),
+                    )
+                )
+        self.last_retrieval_trace = retrieval_trace
 
         graph_facts: list[GraphFactReadResult] = []
         degraded_mode = False
@@ -731,7 +1246,7 @@ class CompositeMemoryService(BaseMemoryService):
                 )
             )
 
-        return SearchMemoryResponse(memories=entries)
+        return SearchMemoryResponse(memories=entries), retrieval_trace
 
     # ========================================================================
     # PLATFORM EXTENSIONS: Reasoning Traces, Transactional Outbox & GDPR Purge
@@ -2209,6 +2724,8 @@ class CompositeMemoryService(BaseMemoryService):
                         namespace=r["namespace"],
                         author=r["author"],
                         content_text=r["content_text"],
+                        primary_abstraction=str((meta or {}).get("primary_abstraction", "") or ""),
+                        cue_anchors=list((meta or {}).get("cue_anchors") or []),
                         created_at=r["created_at"],
                         expires_at=(meta or {}).get("expires_at"),
                         metadata=dict(meta or {}),
@@ -2266,6 +2783,9 @@ class CompositeMemoryService(BaseMemoryService):
                 if row:
                     prev_text = row["content_text"]
 
+        if action == "UPDATE" and hasattr(self.seed_store, "unlink_episodes_from_cues"):
+            await getattr(self.seed_store, "unlink_episodes_from_cues")(ctx, [target_episode_id])
+
         await self._persist_revision(
             MemoryRevisionRecord(
                 tenant_id=ctx.tenant_id,
@@ -2309,6 +2829,9 @@ class CompositeMemoryService(BaseMemoryService):
                     "namespace": ep.namespace,
                     "author": ep.author,
                     "content_text": ep.content_text,
+                    "primary_abstraction": ep.primary_abstraction
+                    or ep.metadata.get("primary_abstraction", ""),
+                    "cue_anchors": ep.cue_anchors or list(ep.metadata.get("cue_anchors") or []),
                     "created_at": ep.created_at.isoformat(),
                     "expires_at": exp_ts,
                     "metadata": ep.metadata,
@@ -2447,6 +2970,10 @@ class CompositeMemoryService(BaseMemoryService):
 
         if not found:
             raise ValueError(f"Episode '{episode_id}' not found for user '{user_id}'")
+
+        ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
+        if hasattr(self.seed_store, "unlink_episodes_from_cues"):
+            await getattr(self.seed_store, "unlink_episodes_from_cues")(ctx, [episode_id])
 
         rev = MemoryRevisionRecord(
             tenant_id=tenant_id,

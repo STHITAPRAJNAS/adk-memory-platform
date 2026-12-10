@@ -84,9 +84,9 @@ flowchart TD
     Serializer --> Context["Unified Context Window:\n1. [MATCHED_PROCEDURAL_PLAYBOOKS]\n2. [ACTIVE_ONTOLOGY_GRAPH_FACTS]\n3. Sanitized Episodic Turns"]
 ```
 
-1. **Tier 1 — Episodic & Seed Subgraph (`EpisodicRecord` & `GraphVertexUpsert`)**:
-   - Immutable raw conversation turns and tool outputs with dense embeddings, pre-scrubbed by `PIIScrubber`.
-   - Hybrid Reciprocal Rank Fusion (RRF) search combines dense vector similarity (`pgvector` HNSW) with full-text keyword matching (`tsvector` GIN) and automatically includes pinned `user:{tenant}:{user_id}` preferences across apps.
+1. **Tier 1 — Harmonic Episodic & Seed Subgraph (`EpisodicRecord`, `HarmonicCueAnchorRecord` & `GraphVertexUpsert`)**:
+   - **3-Part Harmonic Representation (Microsoft Memora Parity)**: Decouples each episode into (a) an embedded **`primary_abstraction`** (6–10 word canonical topic phrase), (b) embedded many-to-many **`cue_anchors`** (2–5 word `[Main Entity] + [Key Aspect]` hooks stored in RLS-protected `harmonic_cue_anchors` linking related episodes across sessions), and (c) the lossless unindexed **Memory Value** (`content_text`, pre-scrubbed by `PIIScrubber`).
+   - **Multi-Channel Weighted RRF (`HarmonicWeightedRRF`) & Memora-Control Policy Loop (`MemoraControlPolicyRetriever`)**: Supports `query_mode="both"` (`2.0` Primary vector + `1.0` Cue-Anchor dereferencing + `1.0` BM25 lexical hybrid), `"primary_only"`, and `"cue_only"` across all 4 storage backends (`InMemory`, `PostgreSQL + pgvector RLS`, `Redis`, `OpenSearch`), plus `retrieval_strategy="iterative_policy"` (`INIT_RETRIEVE -> EXPAND | RE_QUERY | STOP`), pre-retrieval multi-query decomposition (`decompose_query=True`), topical parent-segment hydration (`segment_topically=True`, `hydrate_parent_segments=True`), 1–3 relevance filtering (`enable_relevance_filter=True` with `p:PolicyGuardrail` pinning), and hierarchical multi-format document/runbook ingestion (`ingest_document`). Automatically includes pinned `user:{tenant}:{user_id}` preferences across apps.
 2. **Tier 2 — Bi-Temporal Semantic Subgraph (`GraphVertexUpsert` & `GraphEdgeMutation`)**:
    - Every relationship edge carries `t_valid`, `t_invalid` (`"ACTIVE"` or ISO timestamp when superseded), `t_created`, `source_episode_id`, and `confidence`.
    - **Functional Predicates (`is_functional=True`)**: When a predicate such as `DEPLOYED_IN_PRIMARY`, `OWNED_BY_PRIMARY`, or `SUBSCRIBED_TO_TIER` receives a new target, the graph adapter automatically closes `t_invalid = new_t_valid` on the superseded edge while preserving historical point-in-time queries (`as_of_iso`).
@@ -126,4 +126,4 @@ When an agent encounters novel domain concepts (e.g., a SecOps agent discovering
 | **5. Graph DB Outage / Spike** | `AsyncCircuitBreaker` + automatic fallback to Seed Index summaries (`[DEGRADED_GRAPH_FALLBACK_SUMMARIES]`) | `governance.py`, `service.py` |
 | **6. Context Window Overflow** | `TokenBudgetSerializer` ranks active facts by confidence within `max_context_tokens` | `governance.py` |
 | **7. PII & Bearer Token Leakage** | Pre-ingestion `PIIScrubber` redacts SSNs, credit cards, API keys, and `Bearer <JWT>` tokens | `governance.py` |
-| **8. Right-to-be-Forgotten (GDPR)** | Cascading lineage purge (`purge_user_lineage`) across Episodic, Seed, and Graph stores | `service.py`, `adapters/` |
+| **8. Right-to-be-Forgotten (GDPR)** | Cascading lineage purge (`purge_user_lineage`) across Episodic, Harmonic Cue Anchors, Seed, Bi-Temporal Graph, Working Memory Blocks, and Memory Revisions | `service.py`, `adapters/` |

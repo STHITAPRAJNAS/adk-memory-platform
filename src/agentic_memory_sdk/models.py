@@ -81,6 +81,32 @@ class ExtractionMode(str, Enum):
     SLEEP_TIME = "sleep_time"
 
 
+class HarmonicQueryMode(str, Enum):
+    """
+    Memora-inspired Harmonic Tier-1 indexing & retrieval channel selector:
+      - PRIMARY_ONLY: Search only `primary_abstraction` embeddings.
+      - CUE_ONLY: Search only `cue_anchors` embeddings and dereference linked episodes.
+      - BOTH: Search both `primary_abstraction` (weight=2.0) and `cue_anchors` (weight=1.0)
+        plus optional lexical/BM25 hybrid channel (weight=1.0), merged via Weighted RRF.
+    """
+
+    PRIMARY_ONLY = "primary_only"
+    CUE_ONLY = "cue_only"
+    BOTH = "both"
+
+
+class RetrievalStrategy(str, Enum):
+    """
+    Controls single-pass Weighted-RRF retrieval vs. Memora-Control iterative policy retrieval:
+      - HARMONIC_RRF: Single-pass Weighted RRF over primary abstractions, cue anchors, and hybrid search.
+      - ITERATIVE_POLICY: Multi-step control loop (`INIT_RETRIEVE` -> `EXPAND` cue frontier /
+        `RE_QUERY` relative pointers / `STOP`) returning both memories and `retrieval_trace`.
+    """
+
+    HARMONIC_RRF = "harmonic_rrf"
+    ITERATIVE_POLICY = "iterative_policy"
+
+
 class RelationRule(BaseModel):
     """TBox relationship predicate definition with domain, range, and cardinality rules."""
 
@@ -431,6 +457,18 @@ class EpisodicRecord(BaseModel):
     namespace: str
     author: str
     content_text: str
+    primary_abstraction: str = Field(
+        default="",
+        description="Concise 6-10 word entity-anchored canonical topic phrase embedded for vector search (Memora Harmonic Primary Abstraction)",
+    )
+    cue_anchors: list[str] = Field(
+        default_factory=list,
+        description="Many-to-many 2-5 word '[Main Entity] + [Key Aspect]' semantic hooks bridging related memories",
+    )
+    score: float = Field(
+        default=0.0,
+        description="Normalized Weighted-RRF or retrieval relevance score in [0.0, 1.0]",
+    )
     embedding: list[float] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     expires_at: str | None = Field(
@@ -506,6 +544,14 @@ class ExtractionPayload(BaseModel):
     classification_reason: str = Field(
         default="",
         description="Brief explanation if classified as ephemeral chitchat or special scope",
+    )
+    primary_abstraction: str = Field(
+        default="",
+        description="Concise 6-10 word self-contained topic abstraction including specific entity/domain context",
+    )
+    cue_anchors: list[str] = Field(
+        default_factory=list,
+        description="1-4 distinct 2-5 word '[Main Entity] + [Key Aspect]' semantic cue anchors covering facets beyond primary_abstraction",
     )
     entities: list[ExtractedEntity] = Field(default_factory=list)
     facts: list[ExtractedFact] = Field(default_factory=list)
@@ -690,3 +736,115 @@ class ReconciliationDecision(BaseModel):
     target_episode_id: str | None = None
     merged_content: str | None = None
     reason: str = ""
+
+
+class HarmonicCueAnchorRecord(BaseModel):
+    """
+    Memora-inspired Many-to-Many Cue Anchor Index Entry.
+    Maps a compact semantic facet (`[Main Entity] + [Key Aspect]`) and its dense embedding
+    to one or more primary `EpisodicRecord` IDs within a strictly isolated `(tenant_id, app_name, user_id)` scope.
+    """
+
+    cue_id: str
+    tenant_id: str
+    app_name: str
+    user_id: str
+    namespace: str
+    cue_text: str
+    embedding: list[float] = Field(default_factory=list)
+    linked_episode_ids: list[str] = Field(default_factory=list)
+    updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    @staticmethod
+    def deterministic_id(tenant_id: str, app_name: str, user_id: str, cue_text: str) -> str:
+        norm = " ".join(cue_text.strip().lower().split())
+        raw = f"{tenant_id}:{app_name}:{user_id}:{norm}"
+        return f"cue_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
+
+
+class PolicyRetrievalDecision(BaseModel):
+    """
+    Memora-Control iterative retrieval policy decision (`EXPAND` | `RE_QUERY` | `STOP`).
+    """
+
+    action: Literal["EXPAND", "RE_QUERY", "STOP"]
+    reason: str = ""
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    frontier_ids: list[str] = Field(default_factory=list)
+    new_query: str = ""
+
+
+class PolicyRetrievalStep(BaseModel):
+    """
+    Single step in a Memora-Control iterative policy retrieval trace for observability & auditing.
+    """
+
+    step: int
+    action: Literal[
+        "DECOMPOSE_QUERY",
+        "INIT_RETRIEVE",
+        "EXPAND",
+        "RE_QUERY",
+        "STOP",
+        "HYDRATE_PARENTS",
+        "RELEVANCE_FILTER",
+    ]
+    query: str
+    working_set_count: int
+    frontier_size: int
+    added_ids: list[str] = Field(default_factory=list)
+    reason: str = ""
+    confidence: float = 1.0
+    duration_ms: float = 0.0
+
+
+class TopicalSegment(BaseModel):
+    """
+    Coherent multi-turn topical conversation episode produced by `TopicalConversationSegmenter`.
+    """
+
+    segment_index: int
+    topic: str
+    turn_indices: list[int] = Field(default_factory=list)
+    combined_text: str
+    shift_reason: str = ""
+
+
+class DecomposedQueryPlan(BaseModel):
+    """
+    Pre-retrieval multi-query and exact-phrase decomposition plan (`HarmonicQueryDecomposer`).
+    """
+
+    original_query: str
+    sub_queries: list[str] = Field(default_factory=list)
+    exact_phrases: list[str] = Field(default_factory=list)
+    is_compound: bool = False
+
+
+class DocumentSectionEntry(BaseModel):
+    """
+    Hierarchical factual or procedural memory entry distilled from a structured document.
+    """
+
+    section_title: str
+    hierarchy_path: str
+    memory_type: Literal["factual", "procedural"] = "factual"
+    primary_abstraction: str
+    cue_anchors: list[str] = Field(default_factory=list)
+    content_text: str
+    workflow_steps: list[str] = Field(default_factory=list)
+    summary: str = ""
+
+
+class DocumentIngestionReport(BaseModel):
+    """
+    Summary report returned by `CompositeMemoryService.ingest_document`.
+    """
+
+    document_title: str
+    format_detected: str
+    sections_processed: int
+    factual_memories_ingested: int
+    procedural_playbooks_registered: int
+    episode_ids: list[str] = Field(default_factory=list)
+    playbook_ids: list[str] = Field(default_factory=list)

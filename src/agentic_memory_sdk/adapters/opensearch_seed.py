@@ -7,6 +7,7 @@ from ..governance import EntityResolutionGuard
 from ..models import (
     EpisodicRecord,
     GraphVertexUpsert,
+    HarmonicCueAnchorRecord,
     OutboxOperation,
     PlatformTenantContext,
 )
@@ -27,6 +28,7 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         http_auth: tuple[str, str] | Any = None,
         seed_index_name: str = "platform_graph_seeds",
         episodic_index_name: str = "platform_episodic_memories",
+        cue_index_name: str = "platform_harmonic_cues",
         outbox_index_name: str = "platform_graph_outbox",
         use_ssl: bool = True,
     ):
@@ -34,6 +36,7 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         self.http_auth = http_auth
         self.seed_index = seed_index_name
         self.episodic_index = episodic_index_name
+        self.cue_index = cue_index_name
         self.outbox_index = outbox_index_name
         self.use_ssl = use_ssl
         self._client: Any = None
@@ -125,6 +128,8 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                     "namespace": ep.namespace,
                     "author": ep.author,
                     "content_text": ep.content_text,
+                    "primary_abstraction": ep.primary_abstraction,
+                    "cue_anchors": ep.cue_anchors,
                     "embedding": ep.embedding,
                     "created_at": ep.created_at.isoformat(),
                     "metadata": ep.metadata,
@@ -234,9 +239,220 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         resp = await client.search(index=self.episodic_index, body=body)
         hits = resp.get("hits", {}).get("hits", [])
         return [
-            EpisodicRecord(**{**h["_source"], "embedding": []})
+            EpisodicRecord(
+                **{
+                    **h["_source"],
+                    "embedding": [],
+                    "score": float(h.get("_score") or 0.0),
+                }
+            )
             for h in hits
         ]
+
+    async def upsert_cue_anchors(
+        self, ctx: PlatformTenantContext, cues: Sequence[HarmonicCueAnchorRecord]
+    ) -> None:
+        if not cues:
+            return
+        client = self._get_client()
+        bulk_ops: list[dict[str, Any]] = []
+        for cue in cues:
+            if cue.tenant_id != ctx.tenant_id or cue.app_name != ctx.app_name:
+                raise PermissionError("OpenSearch cue write tenant/app isolation error")
+            doc_id = f"{cue.tenant_id}:{cue.cue_id}"
+            merged_ids = list(cue.linked_episode_ids)
+            try:
+                existing = await client.get(index=self.cue_index, id=doc_id)
+                prev_ids = existing.get("_source", {}).get("linked_episode_ids", [])
+                merged_ids = list(dict.fromkeys([*prev_ids, *merged_ids]))
+            except Exception:
+                pass
+            bulk_ops.append({"index": {"_index": self.cue_index, "_id": doc_id}})
+            bulk_ops.append(
+                cue.model_copy(update={"linked_episode_ids": merged_ids}).model_dump()
+            )
+        if bulk_ops:
+            await client.bulk(body=bulk_ops, refresh="wait_for")
+
+    async def search_cue_anchors(
+        self,
+        ctx: PlatformTenantContext,
+        query_embedding: list[float],
+        limit: int = 8,
+        min_similarity: float = 0.0,
+    ) -> list[tuple[HarmonicCueAnchorRecord, float]]:
+        client = self._get_client()
+        body = {
+            "size": limit,
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"term": {"tenant_id": ctx.tenant_id}},
+                        {"term": {"app_name": ctx.app_name}},
+                        {"term": {"user_id": ctx.user_id}},
+                    ],
+                    "must": [
+                        {
+                            "knn": {
+                                "embedding": {
+                                    "vector": query_embedding,
+                                    "k": limit * 2,
+                                }
+                            }
+                        }
+                    ],
+                }
+            },
+            "_source": {"excludes": ["embedding"]},
+        }
+        resp = await client.search(index=self.cue_index, body=body)
+        hits = resp.get("hits", {}).get("hits", [])
+        out: list[tuple[HarmonicCueAnchorRecord, float]] = []
+        for h in hits:
+            sim = float(h.get("_score") or 0.0)
+            if sim >= min_similarity:
+                out.append(
+                    (HarmonicCueAnchorRecord(**{**h["_source"], "embedding": []}), sim)
+                )
+        return out
+
+    async def get_cue_anchors_by_texts(
+        self, ctx: PlatformTenantContext, cue_texts: Sequence[str]
+    ) -> list[HarmonicCueAnchorRecord]:
+        if not cue_texts:
+            return []
+        client = self._get_client()
+        cids = [
+            HarmonicCueAnchorRecord.deterministic_id(
+                ctx.tenant_id, ctx.app_name, ctx.user_id, ct
+            )
+            for ct in cue_texts
+        ]
+        body = {
+            "size": len(cids),
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"term": {"tenant_id": ctx.tenant_id}},
+                        {"term": {"app_name": ctx.app_name}},
+                        {"term": {"user_id": ctx.user_id}},
+                        {"terms": {"cue_id": cids}},
+                    ]
+                }
+            },
+            "_source": {"excludes": ["embedding"]},
+        }
+        resp = await client.search(index=self.cue_index, body=body)
+        hits = resp.get("hits", {}).get("hits", [])
+        return [
+            HarmonicCueAnchorRecord(**{**h["_source"], "embedding": []}) for h in hits
+        ]
+
+    async def get_episodes_by_ids(
+        self, ctx: PlatformTenantContext, episode_ids: Sequence[str]
+    ) -> list[EpisodicRecord]:
+        if not episode_ids:
+            return []
+        client = self._get_client()
+        body = {
+            "size": len(episode_ids),
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"term": {"tenant_id": ctx.tenant_id}},
+                        {"term": {"app_name": ctx.app_name}},
+                        {"term": {"user_id": ctx.user_id}},
+                        {"terms": {"episode_id": list(episode_ids)}},
+                    ]
+                }
+            },
+            "_source": {"excludes": ["embedding"]},
+        }
+        resp = await client.search(index=self.episodic_index, body=body)
+        hits = resp.get("hits", {}).get("hits", [])
+        return [EpisodicRecord(**{**h["_source"], "embedding": []}) for h in hits]
+
+    async def hybrid_lexical_episodes(
+        self, ctx: PlatformTenantContext, query_text: str, limit: int = 8
+    ) -> list[EpisodicRecord]:
+        if not query_text.strip():
+            return []
+        client = self._get_client()
+        body = {
+            "size": limit,
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"term": {"tenant_id": ctx.tenant_id}},
+                        {"term": {"app_name": ctx.app_name}},
+                        {"term": {"user_id": ctx.user_id}},
+                    ],
+                    "must": [
+                        {
+                            "multi_match": {
+                                "query": query_text,
+                                "fields": [
+                                    "primary_abstraction^2.0",
+                                    "cue_anchors^1.5",
+                                    "content_text",
+                                ],
+                            }
+                        }
+                    ],
+                }
+            },
+            "_source": {"excludes": ["embedding"]},
+        }
+        resp = await client.search(index=self.episodic_index, body=body)
+        hits = resp.get("hits", {}).get("hits", [])
+        return [
+            EpisodicRecord(
+                **{
+                    **h["_source"],
+                    "embedding": [],
+                    "score": float(h.get("_score") or 0.0),
+                }
+            )
+            for h in hits
+        ]
+
+    async def unlink_episodes_from_cues(
+        self, ctx: PlatformTenantContext, episode_ids: Sequence[str]
+    ) -> None:
+        rm = set(episode_ids)
+        if not rm:
+            return
+        client = self._get_client()
+        body = {
+            "size": 500,
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"term": {"tenant_id": ctx.tenant_id}},
+                        {"term": {"app_name": ctx.app_name}},
+                        {"term": {"user_id": ctx.user_id}},
+                        {"terms": {"linked_episode_ids": list(rm)}},
+                    ]
+                }
+            },
+        }
+        resp = await client.search(index=self.cue_index, body=body)
+        for h in resp.get("hits", {}).get("hits", []):
+            doc_id = h["_id"]
+            rem = [
+                eid
+                for eid in h["_source"].get("linked_episode_ids", [])
+                if eid not in rm
+            ]
+            if not rem:
+                await client.delete(index=self.cue_index, id=doc_id, refresh="wait_for")
+            else:
+                await client.update(
+                    index=self.cue_index,
+                    id=doc_id,
+                    body={"doc": {"linked_episode_ids": rem}},
+                    refresh="wait_for",
+                )
 
     async def fetch_pending_outbox(self, batch_size: int = 25) -> list[OutboxOperation]:
         client = self._get_client()
@@ -319,4 +535,21 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                 body={"query": {"terms": {"episode_id": episode_ids}}},
                 refresh=True,
             )
+        try:
+            await client.delete_by_query(
+                index=self.cue_index,
+                body={
+                    "query": {
+                        "bool": {
+                            "filter": [
+                                {"term": {"tenant_id": ctx.tenant_id}},
+                                {"term": {"user_id": ctx.user_id}},
+                            ]
+                        }
+                    }
+                },
+                refresh=True,
+            )
+        except Exception:
+            pass
         return episode_ids

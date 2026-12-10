@@ -118,11 +118,14 @@ class RedisPlaybookAndWorkingAdapter(PlaybookStoreAdapter):
         query_embedding: list[float],
         similarity_threshold: float = 0.65,
         limit: int = 2,
+        query_text: str = "",
     ) -> list[PlaybookRecord]:
         """
-        Sub-5ms semantic lookup for proven Agent Playbooks matching the user's intent vector.
+        Sub-5ms semantic + lexical lookup for proven Agent Playbooks matching the user's intent.
         Strictly isolated by `tenant_id` and `read_namespaces`.
         """
+        import re
+
         candidates: list[PlaybookRecord] = []
         r = await self._get_redis()
         if r is not None:
@@ -139,9 +142,22 @@ class RedisPlaybookAndWorkingAdapter(PlaybookStoreAdapter):
                 if t_id == tenant_id and pb.namespace in read_namespaces
             ]
 
+        q_toks = (
+            {w for w in re.findall(r"[a-z0-9_\-]{3,}", query_text.lower())}
+            if query_text
+            else set()
+        )
         scored: list[tuple[float, PlaybookRecord]] = []
         for pb in candidates:
             sim = self._cosine(pb.embedding, query_embedding)
+            if q_toks:
+                leaf = pb.trigger_intent.split(" > ")[-1]
+                intent_toks = {w for w in re.findall(r"[a-z0-9_\-]{3,}", leaf.lower())}
+                hits = len(q_toks & intent_toks)
+                if hits >= 2 and intent_toks:
+                    cov = hits / len(intent_toks)
+                    if cov >= 0.50:
+                        sim = max(sim, 0.72 + 0.24 * cov)
             if sim >= similarity_threshold:
                 scored.append((sim, pb))
 

@@ -27,8 +27,8 @@ docker compose ps
 
 ## 2. Running the Test Suites (Unit + Live Docker Multi-Agent A2A)
 
-### A. Standalone Unit & Platform Integration Suite (No Docker Required)
-Tests all 3 ontology formats (JSON, Pydantic, OWL/SHACL `.ttl`), bi-temporal conflict invalidation, point-in-time historical queries (`as_of_iso`), Two-Bucket overflow quarantine, bottom-up schema evolution, PII/Bearer scrubbing, circuit-breaker degradation, GDPR purge, FastAPI + MCP co-hosting, Cloud Auth providers, and LLM/Embedding adapters:
+### A. Standalone Unit & Platform Integration Suite (22 Tests, No Docker Required)
+Tests all ontology formats (JSON, Pydantic, OWL/SHACL `.ttl`, SQL DDL, Apache Ossie YAML), bi-temporal conflict invalidation, point-in-time historical queries (`as_of_iso`), Two-Bucket overflow quarantine, bottom-up schema evolution, PII/Bearer scrubbing, circuit-breaker degradation, GDPR purge, FastAPI + MCP `2026-07-28` co-hosting, Cloud Auth providers, LLM/Embedding adapters, BYOA/RBAC security hardening, and Memora-inspired Harmonic Representation & Iterative Policy Retrieval:
 
 ```bash
 uv run --extra dev pytest tests/test_composite_memory_platform.py -v
@@ -128,4 +128,8 @@ The benchmark executes **4 collaborating agent frameworks** (**Google ADK**, **L
 | **5. Cross-App Persona Survival Under Churn** *(12 telemetry turns + session compaction)* | **100.0%** *(Degrades as turn volume grows)* | **100.0%** *(Pinned in `user:{tenant}:{user_id}`)* | **Guaranteed Cross-App Persona Retention** |
 | **6. Zero-Shot Procedural Playbook SOP Recall** *(Redis Tier-3 Playbook cache)* | **0.0%** | **100.0%** *(`[MATCHED_PROCEDURAL_PLAYBOOKS]`)* | **`+100.0%` Procedural SOP Adherence Lift** |
 | **7. Pre-Flight Hallucination Gate (`check_answerable`)** *(Detects `"return on ad spend"` gap & unanswerable queries)* | **0.0%** | **100.0%** *(`ANSWERABLE` / `PARTIAL` / `UNANSWERABLE`)* | **`+100.0%` Pre-Flight Hallucination Prevention** |
-| **8. Autonomous Schema Induction & Evolution** *(SQL DDL + Ossie YAML + Steward Certify + `min_support_count=2` promotion)* | **N/A** | **100.0% Verified** *(Promoted `ColdChainShipment`, synthesized 19 Entity Dossiers)* | **Zero-Touch Ontology Evolution** |
+| **8. Autonomous Schema Induction & Evolution** *(SQL DDL + Ossie YAML + Steward Certify + `min_support_count=2` promotion)* | **N/A** | **100.0% Verified** *(Promoted `ColdChainShipment`, synthesized Entity Dossiers)* | **Zero-Touch Ontology Evolution** |
+| **9. Layer-0 Cognitive Memory Contracts** *(`p:PolicyGuardrail` & `p:EpisodicLesson` compaction immunity + `p:WorkingHypothesis` epistemic collapse protection)* | **0.0%** | **100.0% Verified** *(Pinned in Postgres + Neo4j active fact protected)* | **Compaction-Safe Guardrails & Epistemic Safety** |
+| **10. Enterprise Parity Layers (`v0.2.x`–`v0.3.0`)** *(Cognitive reconciliation `ADD/UPDATE/RESOLVE/EXPIRE/MANUAL_EDIT`, TTL sweep, Working Blocks, `/ui`, `/metrics`, 18 MCP tools)* | **0.0%** | **100.0% Verified** *(Live Postgres revisions & TTL sweep)* | **Full Lifecycle Governance & Observability** |
+| **11. Memora Harmonic & Iterative Policy Retrieval** *(`harmonic_cue_anchors` fail-closed RLS under `platform_app_user`, `cue_only` dereferencing, `iterative_policy` relative-pointer `RE_QUERY`)* | **0.0%** *(Single-shot misses pointer target)* | **100.0% Verified** *(`INIT_RETRIEVE -> RE_QUERY -> STOP` resolves `Kuehne-Nagel-Broker-01`)* | **`+100.0%` Relative-Pointer & Multi-Cue Recall Lift** |
+| **12. Beyond-Memora Segmentation, Multi-Query, 1–3 Filter, Runbook Builder & Redis Cues** *(`segment_topically`, `decompose_query`, `enable_relevance_filter`, `ingest_document` SOP -> Redis Playbook, live Redis `cue_only` + GDPR purge)* | **0.0%** | **100.0% Verified** *(Multi-clause recall + Redis SOP auto-registration + 0 residual cues post-purge)* | **Full Multi-Backend & Multi-Format Parity** |

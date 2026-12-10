@@ -10,6 +10,7 @@ from ..models import (
     GraphEdgeMutation,
     GraphFactReadResult,
     GraphVertexUpsert,
+    HarmonicCueAnchorRecord,
     OutboxOperation,
     PlatformTenantContext,
     PlaybookRecord,
@@ -43,6 +44,7 @@ class InMemoryUnifiedAdapter(
         self.traces: dict[tuple[str, str], dict[str, Any]] = {}
         self.outbox: dict[str, OutboxOperation] = {}
         self.playbooks: dict[tuple[str, str], PlaybookRecord] = {}
+        self.cue_anchors: dict[tuple[str, str, str, str], HarmonicCueAnchorRecord] = {}
 
     @staticmethod
     def _cosine(a: list[float], b: list[float]) -> float:
@@ -215,7 +217,121 @@ class InMemoryUnifiedAdapter(
             and e.user_id == ctx.user_id
         ]
         scoped.sort(key=lambda e: self._cosine(e.embedding, query_embedding), reverse=True)
-        return scoped[:limit]
+        out: list[EpisodicRecord] = []
+        for e in scoped[:limit]:
+            ec = e.model_copy()
+            ec.score = max(0.0, self._cosine(e.embedding, query_embedding))
+            out.append(ec)
+        return out
+
+    async def upsert_cue_anchors(
+        self, ctx: PlatformTenantContext, cues: Sequence[HarmonicCueAnchorRecord]
+    ) -> None:
+        for cue in cues:
+            if cue.tenant_id != ctx.tenant_id or cue.app_name != ctx.app_name or cue.user_id != ctx.user_id:
+                raise PermissionError("Cue anchor RLS violation: mismatched tenant/app/user scope")
+            key = (ctx.tenant_id, ctx.app_name, ctx.user_id, cue.cue_id)
+            existing = self.cue_anchors.get(key)
+            if existing is not None:
+                merged_ids = list(dict.fromkeys([*existing.linked_episode_ids, *cue.linked_episode_ids]))
+                updated = existing.model_copy(
+                    update={
+                        "linked_episode_ids": merged_ids,
+                        "embedding": cue.embedding or existing.embedding,
+                        "updated_at": cue.updated_at,
+                    }
+                )
+                self.cue_anchors[key] = updated
+            else:
+                self.cue_anchors[key] = cue.model_copy(
+                    update={"linked_episode_ids": list(dict.fromkeys(cue.linked_episode_ids))}
+                )
+
+    async def search_cue_anchors(
+        self,
+        ctx: PlatformTenantContext,
+        query_embedding: list[float],
+        limit: int = 8,
+        min_similarity: float = 0.0,
+    ) -> list[tuple[HarmonicCueAnchorRecord, float]]:
+        scored: list[tuple[HarmonicCueAnchorRecord, float]] = []
+        for (t_id, a_name, u_id, _cid), cue in self.cue_anchors.items():
+            if t_id == ctx.tenant_id and a_name == ctx.app_name and u_id == ctx.user_id:
+                sim = self._cosine(cue.embedding, query_embedding)
+                if sim >= min_similarity:
+                    scored.append((cue, sim))
+        scored.sort(key=lambda pair: pair[1], reverse=True)
+        return scored[:limit]
+
+    async def get_cue_anchors_by_texts(
+        self, ctx: PlatformTenantContext, cue_texts: Sequence[str]
+    ) -> list[HarmonicCueAnchorRecord]:
+        out: list[HarmonicCueAnchorRecord] = []
+        seen: set[str] = set()
+        for ct in cue_texts:
+            cid = HarmonicCueAnchorRecord.deterministic_id(
+                ctx.tenant_id, ctx.app_name, ctx.user_id, ct
+            )
+            if cid in seen:
+                continue
+            seen.add(cid)
+            cue = self.cue_anchors.get((ctx.tenant_id, ctx.app_name, ctx.user_id, cid))
+            if cue is not None:
+                out.append(cue)
+        return out
+
+    async def get_episodes_by_ids(
+        self, ctx: PlatformTenantContext, episode_ids: Sequence[str]
+    ) -> list[EpisodicRecord]:
+        want = set(episode_ids)
+        if not want:
+            return []
+        by_id = {
+            e.episode_id: e
+            for e in self.episodes
+            if e.tenant_id == ctx.tenant_id
+            and e.app_name == ctx.app_name
+            and e.user_id == ctx.user_id
+            and e.episode_id in want
+        }
+        return [by_id[eid] for eid in episode_ids if eid in by_id]
+
+    async def hybrid_lexical_episodes(
+        self, ctx: PlatformTenantContext, query_text: str, limit: int = 8
+    ) -> list[EpisodicRecord]:
+        import re
+
+        q_terms = {w for w in re.findall(r"[a-z0-9_-]{2,}", query_text.lower())}
+        if not q_terms:
+            return []
+        scored: list[tuple[float, EpisodicRecord]] = []
+        for e in self.episodes:
+            if e.tenant_id != ctx.tenant_id or e.app_name != ctx.app_name or e.user_id != ctx.user_id:
+                continue
+            hay = " ".join([e.primary_abstraction, " ".join(e.cue_anchors), e.content_text]).lower()
+            doc_terms = set(re.findall(r"[a-z0-9_-]{2,}", hay))
+            overlap = len(q_terms & doc_terms)
+            if overlap > 0:
+                score = overlap / max(1, len(q_terms))
+                ec = e.model_copy(update={"score": score})
+                scored.append((score, ec))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [ep for _, ep in scored[:limit]]
+
+    async def unlink_episodes_from_cues(
+        self, ctx: PlatformTenantContext, episode_ids: Sequence[str]
+    ) -> None:
+        rm = set(episode_ids)
+        if not rm:
+            return
+        for key, cue in list(self.cue_anchors.items()):
+            t_id, a_name, u_id, _cid = key
+            if t_id == ctx.tenant_id and a_name == ctx.app_name and u_id == ctx.user_id:
+                kept = [eid for eid in cue.linked_episode_ids if eid not in rm]
+                if kept:
+                    self.cue_anchors[key] = cue.model_copy(update={"linked_episode_ids": kept})
+                else:
+                    del self.cue_anchors[key]
 
     async def fetch_pending_outbox(self, batch_size: int = 25) -> list[OutboxOperation]:
         pending = [op for op in self.outbox.values() if op.attempts < 5]
@@ -391,6 +507,9 @@ class InMemoryUnifiedAdapter(
         ]
         purged_set = set(purged)
         self.episodes = [e for e in self.episodes if e.episode_id not in purged_set]
+        for key in list(self.cue_anchors.keys()):
+            if key[0] == ctx.tenant_id and key[2] == ctx.user_id:
+                del self.cue_anchors[key]
         return purged
 
     async def purge_episode_lineage(
@@ -428,11 +547,27 @@ class InMemoryUnifiedAdapter(
         query_embedding: list[float],
         similarity_threshold: float = 0.85,
         limit: int = 2,
+        query_text: str = "",
     ) -> list[PlaybookRecord]:
+        import re
+
+        q_toks = (
+            {w for w in re.findall(r"[a-z0-9_\-]{3,}", query_text.lower())}
+            if query_text
+            else set()
+        )
         scored: list[tuple[float, PlaybookRecord]] = []
         for (t_id, _), pb in self.playbooks.items():
             if t_id == tenant_id and pb.namespace in read_namespaces:
                 sim = self._cosine(pb.embedding, query_embedding)
+                if q_toks:
+                    leaf = pb.trigger_intent.split(" > ")[-1]
+                    intent_toks = {w for w in re.findall(r"[a-z0-9_\-]{3,}", leaf.lower())}
+                    hits = len(q_toks & intent_toks)
+                    if hits >= 2 and intent_toks:
+                        cov = hits / len(intent_toks)
+                        if cov >= 0.50:
+                            sim = max(sim, 0.72 + 0.24 * cov)
                 if sim >= similarity_threshold:
                     scored.append((sim, pb))
         scored.sort(key=lambda item: (item[0], item[1].success_count), reverse=True)

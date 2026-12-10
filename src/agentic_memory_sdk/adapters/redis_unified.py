@@ -11,6 +11,7 @@ from ..models import (
     GraphEdgeMutation,
     GraphFactReadResult,
     GraphVertexUpsert,
+    HarmonicCueAnchorRecord,
     OutboxOperation,
     PlatformTenantContext,
     ReasoningTraceStep,
@@ -101,6 +102,9 @@ class RedisEpisodicAndSeedAdapter(
 
     def _k_episodes(self, tenant_id: str) -> str:
         return f"{self.key_prefix}:episodes:{tenant_id}"
+
+    def _k_cues(self, tenant_id: str) -> str:
+        return f"{self.key_prefix}:harmonic_cues:{tenant_id}"
 
     def _k_vertices(self, tenant_id: str) -> str:
         return f"{self.key_prefix}:vertices:{tenant_id}"
@@ -239,13 +243,148 @@ class RedisEpisodicAndSeedAdapter(
     ) -> list[EpisodicRecord]:
         r = await self._get_redis()
         raw_eps = await r.hvals(self._k_episodes(ctx.tenant_id))
-        eps: list[EpisodicRecord] = []
+        scored: list[tuple[float, EpisodicRecord]] = []
         for raw in raw_eps:
             ep = EpisodicRecord.model_validate_json(raw)
             if ep.app_name == ctx.app_name and ep.user_id == ctx.user_id:
-                eps.append(ep)
-        eps.sort(key=lambda e: self._cosine(e.embedding, query_embedding), reverse=True)
-        return eps[:limit]
+                sim = max(0.0, self._cosine(ep.embedding, query_embedding))
+                scored.append((sim, ep.model_copy(update={"score": sim})))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [ep for _s, ep in scored[:limit]]
+
+    async def upsert_cue_anchors(
+        self, ctx: PlatformTenantContext, cues: Sequence[HarmonicCueAnchorRecord]
+    ) -> None:
+        if not cues:
+            return
+        r = await self._get_redis()
+        cue_key = self._k_cues(ctx.tenant_id)
+        for cue in cues:
+            if cue.tenant_id != ctx.tenant_id:
+                raise PermissionError("Redis Harmonic cue anchor tenant mismatch")
+            existing_raw = await r.hget(cue_key, cue.cue_id)
+            if existing_raw:
+                existing = HarmonicCueAnchorRecord.model_validate_json(existing_raw)
+                merged_ids = list(
+                    dict.fromkeys([*existing.linked_episode_ids, *cue.linked_episode_ids])
+                )
+                updated = existing.model_copy(
+                    update={
+                        "embedding": cue.embedding or existing.embedding,
+                        "linked_episode_ids": merged_ids,
+                        "updated_at": cue.updated_at,
+                    }
+                )
+                await r.hset(cue_key, cue.cue_id, updated.model_dump_json())
+            else:
+                await r.hset(cue_key, cue.cue_id, cue.model_dump_json())
+
+    async def search_cue_anchors(
+        self,
+        ctx: PlatformTenantContext,
+        query_embedding: list[float],
+        limit: int = 8,
+        min_similarity: float = 0.0,
+    ) -> list[tuple[HarmonicCueAnchorRecord, float]]:
+        r = await self._get_redis()
+        raw_cues = await r.hvals(self._k_cues(ctx.tenant_id))
+        scored: list[tuple[HarmonicCueAnchorRecord, float]] = []
+        for raw in raw_cues:
+            rec = HarmonicCueAnchorRecord.model_validate_json(raw)
+            if (
+                rec.tenant_id != ctx.tenant_id
+                or rec.app_name != ctx.app_name
+                or rec.user_id != ctx.user_id
+            ):
+                continue
+            sim = self._cosine(rec.embedding, query_embedding)
+            if sim >= min_similarity:
+                scored.append((rec, sim))
+        scored.sort(key=lambda item: item[1], reverse=True)
+        return scored[:limit]
+
+    async def get_cue_anchors_by_texts(
+        self, ctx: PlatformTenantContext, cue_texts: Sequence[str]
+    ) -> list[HarmonicCueAnchorRecord]:
+        if not cue_texts:
+            return []
+        r = await self._get_redis()
+        cids = list(
+            dict.fromkeys(
+                HarmonicCueAnchorRecord.deterministic_id(
+                    ctx.tenant_id, ctx.app_name, ctx.user_id, ct
+                )
+                for ct in cue_texts
+            )
+        )
+        raw_vals = await r.hmget(self._k_cues(ctx.tenant_id), cids)
+        out: list[HarmonicCueAnchorRecord] = []
+        for raw in raw_vals:
+            if raw:
+                rec = HarmonicCueAnchorRecord.model_validate_json(raw)
+                if rec.app_name == ctx.app_name and rec.user_id == ctx.user_id:
+                    out.append(rec)
+        return out
+
+    async def get_episodes_by_ids(
+        self, ctx: PlatformTenantContext, episode_ids: Sequence[str]
+    ) -> list[EpisodicRecord]:
+        if not episode_ids:
+            return []
+        r = await self._get_redis()
+        raw_vals = await r.hmget(self._k_episodes(ctx.tenant_id), list(episode_ids))
+        out: list[EpisodicRecord] = []
+        for raw in raw_vals:
+            if raw:
+                ep = EpisodicRecord.model_validate_json(raw)
+                if ep.app_name == ctx.app_name and ep.user_id == ctx.user_id:
+                    out.append(ep)
+        return out
+
+    async def hybrid_lexical_episodes(
+        self, ctx: PlatformTenantContext, query_text: str, limit: int = 8
+    ) -> list[EpisodicRecord]:
+        q_tokens = set(re.findall(r"[a-z0-9_\-]{2,}", query_text.lower()))
+        if not q_tokens:
+            return []
+        r = await self._get_redis()
+        raw_eps = await r.hvals(self._k_episodes(ctx.tenant_id))
+        scored: list[tuple[float, EpisodicRecord]] = []
+        for raw in raw_eps:
+            ep = EpisodicRecord.model_validate_json(raw)
+            if ep.app_name != ctx.app_name or ep.user_id != ctx.user_id:
+                continue
+            doc_text = f"{ep.primary_abstraction} {' '.join(ep.cue_anchors)} {ep.content_text}".lower()
+            doc_tokens = set(re.findall(r"[a-z0-9_\-]{2,}", doc_text))
+            overlap = len(q_tokens & doc_tokens)
+            if overlap > 0:
+                lex_score = overlap / max(1.0, float(len(q_tokens)))
+                scored.append((lex_score, ep.model_copy(update={"score": lex_score})))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [ep for _s, ep in scored[:limit]]
+
+    async def unlink_episodes_from_cues(
+        self, ctx: PlatformTenantContext, episode_ids: Sequence[str]
+    ) -> None:
+        rm = set(episode_ids)
+        if not rm:
+            return
+        r = await self._get_redis()
+        cue_key = self._k_cues(ctx.tenant_id)
+        raw_map = await r.hgetall(cue_key)
+        for cid, raw in raw_map.items():
+            rec = HarmonicCueAnchorRecord.model_validate_json(raw)
+            if rec.app_name != ctx.app_name or rec.user_id != ctx.user_id:
+                continue
+            rem = [eid for eid in rec.linked_episode_ids if eid not in rm]
+            if not rem:
+                await r.hdel(cue_key, cid)
+            elif len(rem) != len(rec.linked_episode_ids):
+                await r.hset(
+                    cue_key,
+                    cid,
+                    rec.model_copy(update={"linked_episode_ids": rem}).model_dump_json(),
+                )
 
     async def fetch_pending_outbox(self, batch_size: int = 25) -> list[OutboxOperation]:
         r = await self._get_redis()
@@ -284,6 +423,15 @@ class RedisEpisodicAndSeedAdapter(
                 purged_ids.append(ep_id)
         if purged_ids:
             await r.hdel(self._k_episodes(ctx.tenant_id), *purged_ids)
+        cue_key = self._k_cues(ctx.tenant_id)
+        raw_cues = await r.hgetall(cue_key)
+        cue_del = [
+            cid
+            for cid, raw in raw_cues.items()
+            if HarmonicCueAnchorRecord.model_validate_json(raw).user_id == ctx.user_id
+        ]
+        if cue_del:
+            await r.hdel(cue_key, *cue_del)
         return purged_ids
 
 

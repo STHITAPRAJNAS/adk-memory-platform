@@ -51,6 +51,21 @@ class IngestEventsRequest(BaseModel):
     custom_metadata: dict[str, Any] = Field(default_factory=dict)
     extraction_mode: str | None = None
     defer_extraction: bool | None = None
+    segment_topically: bool = False
+
+
+class IngestDocumentRequest(BaseModel):
+    app_name: str
+    user_id: str
+    content: str = ""
+    content_base64: str | None = None
+    document_title: str = "Document"
+    filename: str = ""
+    mime_type: str = ""
+    session_id: str | None = None
+    extract_ontology: bool = True
+    register_playbooks: bool = True
+    share_playbooks_in_domain: bool = True
 
 
 class SearchMemoryRequest(BaseModel):
@@ -59,6 +74,12 @@ class SearchMemoryRequest(BaseModel):
     query: str
     as_of_iso: str | None = None
     max_hops: int = 2
+    query_mode: str = "both"
+    retrieval_strategy: str = "harmonic_rrf"
+    max_policy_steps: int = 3
+    decompose_query: bool = False
+    enable_relevance_filter: bool = False
+    hydrate_parent_segments: bool = False
 
 
 class RecordTraceRequest(BaseModel):
@@ -220,7 +241,7 @@ def create_memory_platform_app(
     try:
         _api_version = _pkg_version("agentic-composite-memory")
     except PackageNotFoundError:
-        _api_version = "0.3.0"
+        _api_version = "0.4.0"
 
     app = FastAPI(
         title="ADK Enterprise Composite Memory Platform API",
@@ -481,19 +502,57 @@ def create_memory_platform_app(
                 custom_metadata=req.custom_metadata,
                 defer_extraction=req.defer_extraction,
                 extraction_mode=req.extraction_mode,
+                segment_topically=req.segment_topically,
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
-        return {"status": "committed", "events_ingested": len(adk_events)}
+        return {
+            "status": "committed",
+            "events_ingested": len(adk_events),
+            "segment_topically": req.segment_topically,
+        }
+
+    @app.post("/v1/memory/documents")
+    async def ingest_document_endpoint(req: IngestDocumentRequest) -> dict[str, Any]:
+        """
+        Ingests a structured document or operational runbook (Markdown, Text, HTML, CSV, JSON,
+        YAML, Word `.docx`, PowerPoint `.pptx`, Excel `.xlsx`, or `.pdf`) into hierarchical
+        Harmonic Memories + Tier-2 Ontology Graph + Tier-3 Procedural Playbooks.
+        """
+        try:
+            report = await service.ingest_document(
+                app_name=req.app_name,
+                user_id=req.user_id,
+                content=req.content,
+                content_base64=req.content_base64,
+                document_title=req.document_title,
+                filename=req.filename,
+                mime_type=req.mime_type,
+                session_id=req.session_id,
+                extract_ontology=req.extract_ontology,
+                register_playbooks=req.register_playbooks,
+                share_playbooks_in_domain=req.share_playbooks_in_domain,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        return {"status": "ingested", **report.model_dump()}
 
     @app.post("/v1/memory/search")
     async def search_memory(req: SearchMemoryRequest) -> dict[str, Any]:
-        resp = await service.search_memory(
+        resp, trace = await service.search_memory_with_trace(
             app_name=req.app_name,
             user_id=req.user_id,
             query=req.query,
             as_of_iso=req.as_of_iso,
             max_hops=req.max_hops,
+            query_mode=req.query_mode,
+            retrieval_strategy=req.retrieval_strategy,
+            max_policy_steps=req.max_policy_steps,
+            decompose_query=req.decompose_query,
+            enable_relevance_filter=req.enable_relevance_filter,
+            hydrate_parent_segments=req.hydrate_parent_segments,
         )
         serialized = []
         for m in resp.memories:
@@ -509,7 +568,12 @@ def create_memory_platform_app(
                     "text": text_val,
                 }
             )
-        return {"memories": serialized}
+        return {
+            "memories": serialized,
+            "query_mode": req.query_mode,
+            "retrieval_strategy": req.retrieval_strategy,
+            "retrieval_trace": [s.model_dump() for s in trace],
+        }
 
     @app.post("/v1/memory/check-answerable")
     async def check_answerable(req: CheckAnswerableRequest) -> dict[str, Any]:

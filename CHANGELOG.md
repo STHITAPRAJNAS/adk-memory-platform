@@ -5,6 +5,27 @@ All notable changes to `agentic-composite-memory` will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-10
+
+### Added
+- **Harmonic Memory Representation (`HarmonicDistiller`, `HarmonicCueAnchorRecord`, `harmonic_cue_anchors` RLS Table)**:
+  - Adopted and extended Microsoft Research Memora's 3-part Harmonic decoupling natively across **all 4 storage backends** (`InMemoryUnifiedAdapter`, `PostgresPgVectorAdapter` with fail-closed RLS, `RedisUnifiedAdapter`, and `OpenSearchSeedAdapter`): embeds concise 6–10 word `primary_abstraction` keys and 2–5 word `[Main Entity] + [Key Aspect]` many-to-many `cue_anchors` while storing full lossless `content_text` unindexed.
+  - Extended `ExtractionPayload`, `EpisodicRecord`, `build_tbox_system_instruction()`, manual memory edits, cognitive reconciliation (`MemoryReconciliationEngine`), bidirectional cue unlinking on item delete, GDPR `purge_user_lineage()`, and the Visual Governance Console UI (`GET /ui` Primary Abstraction & Cue Anchor badges + `Documents & Runbooks` tab).
+- **Multi-Channel Weighted RRF, Cue-Graph Frontier Expander & Memora-Control Iterative Policy Retriever (`harmonic.py`)**:
+  - Added `HarmonicQueryMode` (`both` with `2.0 : 1.0 : 1.0` Primary/Cue/Lexical weights and `[0, 1]` score normalization, `primary_only`, `cue_only`) and `RetrievalStrategy` (`harmonic_rrf`, `iterative_policy`).
+  - Added `HarmonicFrontierExpander` (including Relaxed Frontier cue-to-cue semantic lookup and parent/child topical segment traversal) and `MemoraControlPolicyRetriever` (`INIT_RETRIEVE` -> `EXPAND` | `RE_QUERY` | `STOP` with relative-pointer resolution, deterministic zero-LLM policy, and pluggable `policy_llm_fn` JSON controller).
+- **Beyond-Memora Retrieval & Ingestion Extensions (`TopicalConversationSegmenter`, `HarmonicQueryDecomposer`, `HarmonicRelevanceFilter`, `HarmonicDocumentProcessor`)**:
+  - **Topical Conversation Segmentation (`segment_topically=True`, `hydrate_parent_segments=True`)**: Hybrid discourse-marker, temporal-gap, entity-shift, and embedding-cosine segmenter (plus optional `segmenter_llm_fn` with 100%-coverage index auto-repair) creating bidirectional links between atomic turn memories and coherent multi-turn parent topical segments.
+  - **Pre-Retrieval Multi-Query & Exact-Phrase Decomposition (`decompose_query=True`)**: Splits compound multi-intent questions into parallel Cross-Query Weighted RRF sub-queries and exact entity/aspect phrases (with pronoun subject propagation and optional `query_decomposer_llm_fn`).
+  - **Post-Retrieval 1–3 Relevance Filter & Guardrail Pinning (`enable_relevance_filter=True`)**: Prunes `score == 1` off-topic noise while pinning active `p:PolicyGuardrail` compliance rules and tolerating partial/fuzzy LLM filter outputs.
+  - **Hierarchical Multi-Format Document & Runbook Builder (`service.ingest_document`, `POST /v1/memory/documents`, 18th MCP tool `ingest_document`)**: Zero-hard-dependency parsers for Markdown, Text, HTML, CSV/TSV, JSON, YAML, Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), and PDF (`.pdf`) preserving `Document > H1 > H2` breadcrumbs in `primary_abstraction` and automatically registering numbered SOPs/runbooks into Tier-3 Procedural Playbooks (`PlaybookRecord`).
+- **Live Docker 12-Scenario Enterprise Agent Lift Benchmark**:
+  - Added Scenarios 11 & 12 verifying `harmonic_cue_anchors` fail-closed PostgreSQL RLS under non-superuser `platform_app_user`, `cue_only` dereferencing on both Postgres and live Redis, `iterative_policy` relative-pointer `RE_QUERY` resolution, topical segmentation, multi-query decomposition, 1–3 relevance filtering, and runbook-to-Redis-playbook ingestion.
+
+### Fixed
+- Upgraded PostgreSQL `hybrid_lexical_episodes` to disjunctive multi-term FTS (`OR` ranking over `primary_abstraction + cue_anchors + content_text`) and added hybrid lexical + semantic trigger-intent matching to `PlaybookStoreAdapter.match_playbooks`.
+- Resolved MCP Server version dynamically via `importlib.metadata` instead of a static version string in `mcp_server.py`.
+
 ## [0.3.0] - 2026-11-23
 
 ### Breaking Changes

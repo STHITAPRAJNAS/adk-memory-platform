@@ -19,12 +19,12 @@
   * Never accept secrets (`jwt_secret`, API keys) as CLI arguments (visible in `ps`/`top`); read strictly from environment variables.
   * Require `exp` claim, non-empty `tenant_id` claim, and `>= 32`-byte HS256 JWT secrets.
   * Refuse to bind `adk-memory serve-api` to `0.0.0.0` without authentication enabled unless `--allow-insecure-public-bind` is explicitly passed.
-* **Complete GDPR Purge**: `purge_user_lineage()` must erase user data across **all** stores — Episodic, Seed, Bi-Temporal Graph, Working Memory Blocks, and Memory Revision History (both in-memory and PostgreSQL).
+* **Complete GDPR Purge**: `purge_user_lineage()` must erase user data across **all** stores — Episodic, Harmonic Cue Anchors (`harmonic_cue_anchors`), Seed, Bi-Temporal Graph, Working Memory Blocks, and Memory Revision History (both in-memory and PostgreSQL).
 * **Bounded / Distributed Rate Limiting**: API rate limiters must evict stale keys with a hard `max_keys` cap and prefer Redis atomic counters when Redis is configured.
 
 ## 3. PostgreSQL Row-Level Security (RLS) & Schema Hygiene
 * **Always Test Runtime Flows as Non-Superuser (`platform_app_user`)**: Superuser `platform_admin` bypasses RLS and hides missing `set_config` bugs. Reserve `platform_admin` for `init-db` / `migrate-db` DDL only.
-* **Fail-Closed RLS Everywhere**: Every RLS policy (`episodic_memories`, `graph_seed_index`, `memory_revisions`, `working_memory_blocks`) must fail closed (return 0 rows) when `app.tenant_id` is unset.
+* **Fail-Closed RLS Everywhere**: Every RLS policy (`episodic_memories`, `harmonic_cue_anchors`, `graph_seed_index`, `memory_revisions`, `working_memory_blocks`) must fail closed (return 0 rows) when `app.tenant_id` is unset.
 * **Transaction-Scoped RLS Context**: Every SQL query touching RLS-protected tables must run inside a transaction setting `app.tenant_id` (and `app.app_name` / `app.user_id` where required).
 * **Tier-0 Auto-Partitioning & Idempotent Migrations**: Auto-provision tenant partitions on first write so unregistered Tier-0 tenants never throw raw `500` partition errors, and keep `docs/sql/001_postgres_rls_and_partitions.sql` idempotent for `adk-memory migrate-db`.
 

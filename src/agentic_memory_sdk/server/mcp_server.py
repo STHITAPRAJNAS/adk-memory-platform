@@ -47,6 +47,7 @@ class MemoryMcpServerTools:
         "check_answerable",
         "commit_episode",
         "ingest_memory",
+        "ingest_document",
         "record_decision_trace",
         "register_playbook",
         "register_domain_pack",
@@ -89,18 +90,31 @@ class MemoryMcpServerTools:
         query: str,
         as_of_timestamp: str | None = None,
         max_hops: int = 2,
+        query_mode: str = "both",
+        retrieval_strategy: str = "harmonic_rrf",
+        max_policy_steps: int = 3,
+        decompose_query: bool = False,
+        enable_relevance_filter: bool = False,
+        hydrate_parent_segments: bool = False,
     ) -> dict[str, Any]:
         """
-        Runs 3-Tier hybrid recall: Tier-3 Procedural Playbook matching + Tier-1 RRF seed search +
-        Tier-2 multi-hop bi-temporal graph expansion + verbatim episodic memories.
-        Supports point-in-time historical queries via `as_of_timestamp`.
+        Runs 3-Tier Harmonic hybrid recall: Tier-3 Procedural Playbooks + Tier-1 Harmonic Weighted RRF
+        (Primary Abstractions + Cue Anchors + Lexical Hybrid) or Memora-Control Iterative Policy
+        (`EXPAND` / `RE_QUERY` / `STOP`), with optional multi-query decomposition, parent-segment
+        hydration, and 1-3 relevance filtering + Tier-2 multi-hop bi-temporal graph expansion.
         """
-        resp = await self.service.search_memory(
+        resp, trace = await self.service.search_memory_with_trace(
             app_name=app_name,
             user_id=user_id,
             query=query,
             as_of_iso=as_of_timestamp,
             max_hops=max_hops,
+            query_mode=query_mode,
+            retrieval_strategy=retrieval_strategy,
+            max_policy_steps=max_policy_steps,
+            decompose_query=decompose_query,
+            enable_relevance_filter=enable_relevance_filter,
+            hydrate_parent_segments=hydrate_parent_segments,
         )
         blocks = []
         for m in resp.memories:
@@ -111,6 +125,9 @@ class MemoryMcpServerTools:
             "query": query,
             "as_of": as_of_timestamp,
             "max_hops": max_hops,
+            "query_mode": query_mode,
+            "retrieval_strategy": retrieval_strategy,
+            "retrieval_trace": [s.model_dump() for s in trace],
             "memories": blocks,
         }
 
@@ -186,6 +203,39 @@ class MemoryMcpServerTools:
             session_id=session_id,
             extraction_mode=extraction_mode,
         )
+
+    async def ingest_document(
+        self,
+        app_name: str,
+        user_id: str,
+        content: str = "",
+        content_base64: str | None = None,
+        document_title: str = "Document",
+        filename: str = "",
+        mime_type: str = "",
+        extract_ontology: bool = True,
+        register_playbooks: bool = True,
+        share_playbooks_in_domain: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Ingests a structured document or operational runbook (Markdown, Text, HTML, CSV,
+        JSON, YAML, `.docx`, `.pptx`, `.xlsx`, `.pdf`) into hierarchical Harmonic Memories,
+        Tier-2 Ontology Graph facts, and Tier-3 Procedural Playbooks.
+        """
+        _enforce_mcp_tool_rbac("ingest_document")
+        report = await self.service.ingest_document(
+            app_name=app_name,
+            user_id=user_id,
+            content=content,
+            content_base64=content_base64,
+            document_title=document_title,
+            filename=filename,
+            mime_type=mime_type,
+            extract_ontology=extract_ontology,
+            register_playbooks=register_playbooks,
+            share_playbooks_in_domain=share_playbooks_in_domain,
+        )
+        return {"status": "ingested", **report.model_dump()}
 
     async def record_decision_trace(
         self,
@@ -520,10 +570,17 @@ def create_mcp_server(
         )
 
     try:
+        from importlib.metadata import version as _pkg_version
+
+        _mcp_ver = _pkg_version("agentic-composite-memory")
+    except Exception:
+        _mcp_ver = "0.4.0"
+
+    try:
         mcp = _MCPServerClass(
             name,
             title="Agentic Composite Memory Platform MCP Server",
-            version="0.1.6",
+            version=_mcp_ver,
             instructions=(
                 "Enterprise multi-tenant 3-Tier Composite Memory & Stratified Ontology MCP Server. "
                 "Use `recall_context` before answering user queries, `commit_episode` to store turns, "
@@ -537,7 +594,7 @@ def create_mcp_server(
     tools = MemoryMcpServerTools(service=service, registrar=registrar)
 
     # -------------------------------------------------------------------------
-    # 1. MCP TOOLS (11 Annotated Data-Plane + Control-Plane Tools)
+    # 1. MCP TOOLS (18 Annotated Data-Plane + Control-Plane Tools)
     # -------------------------------------------------------------------------
     mcp.tool(
         name="recall_context",
@@ -604,6 +661,24 @@ def create_mcp_server(
         ),
         structured_output=True,
     )(tools.ingest_memory)
+
+    mcp.tool(
+        name="ingest_document",
+        title="Ingest Hierarchical Document & Procedural Runbook",
+        description=(
+            "Ingest Markdown, Text, HTML, CSV, JSON, YAML, Word (.docx), PowerPoint (.pptx), "
+            "Excel (.xlsx), or PDF (.pdf) documents into hierarchical Harmonic Memories, "
+            "Tier-2 Ontology Graph facts, and Tier-3 Procedural Playbooks."
+        ),
+        annotations=_ann(
+            "Ingest Hierarchical Document & Procedural Runbook",
+            read_only=False,
+            destructive=False,
+            idempotent=False,
+            open_world=False,
+        ),
+        structured_output=True,
+    )(tools.ingest_document)
 
     mcp.tool(
         name="record_decision_trace",

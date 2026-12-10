@@ -24,8 +24,9 @@ Every Data-Plane, Control-Plane, Playbook, and Maintenance capability is accessi
 | **Pre-Flight Answerability & Coverage** | `service.check_answerable(app_name, user_id, query)` | `POST /v1/memory/check-answerable` | Tool: `check_answerable` |
 | **Onboard / Register Agent App** | `registrar.register_adk_app(manifest)` | `POST /v1/apps/register` (`/v1/apps/onboard`) | Tool: `register_app_manifest` |
 | **Inspect App Compiled TBox** | `registry.resolve_context(tenant, app, user)` | `GET /v1/apps/{tenant_id}/{app_name}` | Tool: `inspect_platform_governance(app_name=...)`<br>Resource: `memory://apps/{tenant_id}/{app_name}/tbox` |
-| **Ingest Turns (Hot-Path or Sleep-Time)** | `service.add_events_to_memory(..., extraction_mode=...)` | `POST /v1/memory/events` | Tool: `commit_episode` / `ingest_memory` |
-| **3-Tier Hybrid Recall + Point-in-Time** | `service.search_memory(..., as_of_iso=..., max_hops=2)` | `POST /v1/memory/search` | Tool: `recall_context`<br>Prompt: `memory_grounded_assistant` |
+| **Ingest Turns (Hot-Path, Sleep-Time, or Topical Segmentation)** | `service.add_events_to_memory(..., extraction_mode=..., segment_topically=...)` | `POST /v1/memory/events` | Tool: `commit_episode` / `ingest_memory` |
+| **Ingest Hierarchical Documents & Runbook SOPs** | `service.ingest_document(..., content=..., filename=...)` | `POST /v1/memory/documents` | Tool: `ingest_document` |
+| **3-Tier Harmonic Recall + Iterative Policy + Point-in-Time** | `service.search_memory` / `search_memory_with_trace(..., query_mode=..., retrieval_strategy=..., decompose_query=..., enable_relevance_filter=..., hydrate_parent_segments=...)` | `POST /v1/memory/search` | Tool: `recall_context`<br>Prompt: `memory_grounded_assistant` |
 | **Record Tier-3 Reasoning Trace** | `service.record_decision_trace(...)` | `POST /v1/traces` (`/v1/traces/record`) | Tool: `record_decision_trace` |
 | **Register / Reinforce Tier-3 Playbook** | `service.register_playbook(...)` | `POST /v1/playbooks/register` | Tool: `register_playbook` |
 | **Bottom-Up Ontology Auto-Evolution** | `service.evolve_app_ontology_from_overflow(...)` | `POST /v1/ontology/evolve` (`/v1/domains/evolve/{app}`) | Tool: `evolve_app_ontology` |
@@ -195,14 +196,15 @@ Registers an agent application's `AppMemoryManifest`, compiling its `CompiledTBo
 ### 3.3 Data Plane: Ingest, 3-Tier Recall, Traces, Playbooks & Maintenance
 
 #### `POST /v1/memory/events`
-Ingests conversation turns into Tier-1 Episodic Memory (`PIIScrubber` + `SmartMemoryClassifier`) and triggers either immediate (`"hot_path"`) or deferred (`"sleep_time"`) ontology extraction.
-- **`RemoteCompositeMemoryService` method**: `await client.add_events_to_memory(app_name, user_id, events, session_id=..., extraction_mode="hot_path")`
+Ingests conversation turns into Tier-1 Harmonic Episodic Memory (`PIIScrubber` + `SmartMemoryClassifier`), optionally grouping multi-turn conversations into coherent topical episodes (`segment_topically=true`), and triggers either immediate (`"hot_path"`) or deferred (`"sleep_time"`) ontology extraction.
+- **`RemoteCompositeMemoryService` method**: `await client.add_events_to_memory(app_name, user_id, events, session_id=..., extraction_mode="hot_path", segment_topically=False)`
 ```json
 {
   "app_name": "nordstrom_global:order_concierge",
   "user_id": "shopper_maya_lin",
   "session_id": "chat_session_101",
   "extraction_mode": "hot_path",
+  "segment_topically": true,
   "events": [
     {
       "author": "user",
@@ -212,19 +214,40 @@ Ingests conversation turns into Tier-1 Episodic Memory (`PIIScrubber` + `SmartMe
 }
 ```
 
-#### `POST /v1/memory/search`
-Executes 3-Tier Hybrid Recall:
-1. Matches reusable **Tier-3 Procedural Playbooks** (`[MATCHED_PROCEDURAL_PLAYBOOKS]`).
-2. Runs **Tier-1 Hybrid RRF Seed Search** (`pgvector` cosine + BM25 full-text + pinned `user:{tenant}:{user_id}` preferences).
-3. Expands **Tier-2 Bi-Temporal Knowledge Graph** up to `max_hops` (`t_valid` / `t_invalid`, or historical `as_of_iso` time travel).
-- **`RemoteCompositeMemoryService` method**: `await client.search_memory(app_name, user_id, query, as_of_iso=None, max_hops=2)`
+#### `POST /v1/memory/documents`
+Ingests structured documents or operational runbooks (Markdown, Text, HTML, CSV/TSV, JSON, YAML, Word `.docx`, PowerPoint `.pptx`, Excel `.xlsx`, or `.pdf`, via UTF-8 `content` or `content_base64`) into hierarchical `Document > H1 > H2` Harmonic Memories, Tier-2 Ontology Graph facts, and auto-registered Tier-3 Procedural Playbooks (`PlaybookRecord`).
+- **`RemoteCompositeMemoryService` method**: `await client.ingest_document(app_name, user_id, content=..., document_title=..., filename=...)`
 ```json
 {
   "app_name": "nordstrom_global:order_concierge",
   "user_id": "shopper_maya_lin",
-  "query": "Where is ORD-88410 shipping from and what are Maya's preferences?",
+  "document_title": "Cryo Container Emergency Manual",
+  "filename": "cryo_runbook.md",
+  "content": "# Cryo Container Emergency Manual\n## Dry Ice Failover Runbook\n1. Seal blast dampers.\n2. Dispatch LN2 tanker."
+}
+```
+
+#### `POST /v1/memory/search`
+Executes 3-Tier Harmonic & Bi-Temporal Hybrid Recall:
+1. Injects pinned **Letta-style Core Working Memory Blocks** (`[WORKING_MEMORY_BLOCKS]`) and matches reusable **Tier-3 Procedural Playbooks** (`[MATCHED_PROCEDURAL_PLAYBOOKS]`).
+2. Runs **Tier-1 Harmonic Weighted RRF** (`query_mode`: `"both"` [`2.0:1.0:1.0` Primary + Cue Anchors + Lexical BM25], `"primary_only"`, or `"cue_only"`) — or, when `retrieval_strategy="iterative_policy"`, runs the **Memora-Control Iterative Policy Loop** (`INIT_RETRIEVE -> EXPAND | RE_QUERY | STOP`, up to `max_policy_steps`) across the Cue-Anchor Frontier (`HarmonicFrontierExpander`) and returns `retrieval_trace`.
+3. Expands **Tier-2 Bi-Temporal Knowledge Graph** up to `max_hops` (`t_valid` / `t_invalid`, or historical `as_of_iso` time travel).
+- **`RemoteCompositeMemoryService` methods**:
+  - `await client.search_memory(app_name, user_id, query, as_of_iso=None, max_hops=2, query_mode="both", retrieval_strategy="harmonic_rrf", max_policy_steps=3, decompose_query=False, enable_relevance_filter=False, hydrate_parent_segments=False)`
+  - `await client.search_memory_with_trace(...) -> tuple[SearchMemoryResponse, list[dict]]`
+```json
+{
+  "app_name": "nordstrom_global:order_concierge",
+  "user_id": "shopper_maya_lin",
+  "query": "Which customs agency handles ORD-99002, and what are Maya's preferences?",
   "as_of_iso": null,
-  "max_hops": 2
+  "max_hops": 2,
+  "query_mode": "both",
+  "retrieval_strategy": "iterative_policy",
+  "max_policy_steps": 3,
+  "decompose_query": true,
+  "enable_relevance_filter": true,
+  "hydrate_parent_segments": true
 }
 ```
 
@@ -280,7 +303,7 @@ Triggers Sleep-Time Memory Maintenance:
 - **`RemoteCompositeMemoryService` method**: `await client.run_memory_maintenance(min_episodes_to_compact=4, min_overflow_confidence=0.55)`
 
 #### `POST /v1/lineage/purge`
-Executes a cascading GDPR / CCPA Right-to-be-Forgotten lineage deletion across both Episodic and Bi-Temporal Graph tiers.
+Executes a cascading GDPR / CCPA Right-to-be-Forgotten lineage deletion across Episodic Memories, Harmonic Cue Anchors (`harmonic_cue_anchors`), Seed Index, Bi-Temporal Graph, Working Memory Blocks (`working_memory_blocks`), and Memory Revision History (`memory_revisions`).
 - **`RemoteCompositeMemoryService` method**: `await client.purge_user_lineage(app_name, user_id)`
 
 ---
@@ -295,20 +318,21 @@ Our MCP server (`create_mcp_server` in [`mcp_server.py`](../src/agentic_memory_s
 2. **Rich `ToolAnnotations` & `structuredContent` (`outputSchema`)**:
    - Every tool declares explicit `ToolAnnotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and `structured_output=True` so MCP hosts receive both human-readable `TextContent` and machine-typed `structuredContent`.
 3. **Full 3-Primitive Coverage**:
-   - **11 Annotated MCP Tools** (`tools/list`, `tools/call`)
+   - **18 Annotated MCP Tools** (`tools/list`, `tools/call`)
    - **4 Live MCP Resources & URI Templates** (`resources/list`, `resources/templates/list`, `resources/read`)
    - **2 MCP Workflow Prompts** (`prompts/list`, `prompts/get`)
 
 ---
 
-### 4.1 All 11 MCP Tools & Their `ToolAnnotations`
+### 4.1 All 18 MCP Tools & Their `ToolAnnotations`
 
 | Tool Name | Title | `readOnlyHint` | `destructiveHint` | `idempotentHint` | Key Arguments | Purpose |
 | :--- | :--- | :---: | :---: | :---: | :--- | :--- |
-| `recall_context` | 3-Tier Hybrid Memory Recall | `true` | `false` | `true` | `app_name`, `user_id`, `query`, `as_of_timestamp=None`, `max_hops=2` | Recalls Playbooks + RRF Seeds + 2-hop Bi-Temporal Graph + Episodes |
+| `recall_context` | 3-Tier Hybrid Memory Recall | `true` | `false` | `true` | `app_name`, `user_id`, `query`, `as_of_timestamp=None`, `max_hops=2`, `query_mode="both"`, `retrieval_strategy="harmonic_rrf"`, `max_policy_steps=3`, `decompose_query=False`, `enable_relevance_filter=False`, `hydrate_parent_segments=False` | Recalls Working Blocks + Playbooks + Harmonic RRF / Memora-Control Policy (`retrieval_trace`) + 2-hop Bi-Temporal Graph + Episodes |
 | `check_answerable` | Pre-Flight Ontology & Memory Coverage Check | `true` | `false` | `true` | `app_name`, `user_id`, `query`, `as_of_timestamp=None`, `max_hops=2` | Evaluates ontology/memory concept coverage (`ANSWERABLE`, `PARTIAL`, `UNANSWERABLE`) |
 | `commit_episode` | Commit Interaction Episode | `false` | `false` | `false` | `app_name`, `user_id`, `raw_payload`, `author="agent"`, `session_id="mcp_session"`, `extraction_mode=None` | Scrubs PII, stores episode, and runs hot-path or sleep-time extraction |
 | `ingest_memory` | Ingest Memory Turn | `false` | `false` | `false` | `app_name`, `user_id`, `text`, `author="user"`, `session_id="mcp_session"`, `extraction_mode=None` | Convenience alias for `commit_episode` using `text` |
+| `ingest_document` | Ingest Hierarchical Document & Procedural Runbook | `false` | `false` | `false` | `app_name`, `user_id`, `content=""`, `content_base64=None`, `document_title="Document"`, `filename=""`, `register_playbooks=True` | Ingests Markdown/Text/HTML/CSV/JSON/YAML/DOCX/PPTX/XLSX/PDF into Harmonic Memories, Graph facts & Tier-3 SOP Playbooks |
 | `record_decision_trace` | Record Procedural Reasoning Trace | `false` | `false` | `true` | `app_name`, `user_id`, `run_id`, `session_id`, `steps` | Writes `AgentRun -> ToolCall -> Entity` procedural graph trace |
 | `register_playbook` | Register or Reinforce Procedural Playbook | `false` | `false` | `true` | `app_name`, `user_id`, `trigger_intent`, `workflow_steps`, `resolution_summary`, `share_in_domain=True` | Codifies or increments `success_count` on a Tier-3 SOP Playbook |
 | `register_domain_pack` | Register Layer-1 Federated Domain Pack | `false` | `false` | `true` | `pack_id`, `classes=None`, `relations=None`, `sql_ddl=None`, `ossie_yaml=None`, `review_with_steward=True` | Registers a Layer-1 Domain Pack from JSON, SQL DDL, or Apache Ossie YAML |
@@ -318,7 +342,10 @@ Our MCP server (`create_mcp_server` in [`mcp_server.py`](../src/agentic_memory_s
 | `evolve_app_ontology` | Evolve App Ontology from Overflow | `false` | `false` | `true` | `app_name`, `min_confidence_to_promote=0.75`, `min_support_count=1` | Canonicalizes & promotes overflow candidates meeting confidence and support thresholds |
 | `run_memory_maintenance` | Run Sleep-Time Memory Maintenance | `false` | `false` | `true` | `min_episodes_to_compact=4`, `min_overflow_confidence=0.55` | Runs batch extraction, session compaction, pruning & dossier synthesis |
 | `inspect_platform_governance` | Inspect Platform & App Governance | `true` | `false` | `true` | `app_name=None` | Returns circuit breaker state, Domain Packs, audit count & app TBox |
-| `purge_user_lineage` | GDPR Right-to-be-Forgotten Lineage Purge | `false` | **`true`** | `true` | `app_name`, `user_id` | Cascading deletion across Episodic & Graph tiers (`destructiveHint=true` triggers host confirmation) |
+| `purge_user_lineage` | GDPR Right-to-be-Forgotten Lineage Purge | `false` | **`true`** | `true` | `app_name`, `user_id` | Cascading deletion across Episodic, Harmonic Cues, Seed, Graph, Working Blocks & Revisions (`destructiveHint=true`) |
+| `edit_working_memory_block` | Edit Core Working Memory Block (Letta-style) | `false` | `false` | `true` | `app_name`, `user_id`, `label`, `content`, `operation="replace"`, `limit_chars=2000` | Creates, replaces, or appends to a pinned Core Working Memory Block injected at recall |
+| `list_user_memories` | List User Episodic & Cognitive Memories | `true` | `false` | `true` | `app_name`, `user_id`, `include_expired=False`, `limit=50` | Lists stored episodic items including `primary_abstraction`, `cue_anchors`, cognitive markers & TTL |
+| `get_memory_revisions` | Get Immutable Memory Revisions Audit Trail | `true` | `false` | `true` | `app_name=None`, `user_id=None`, `limit=100` | Returns tenant-scoped immutable `ADD`/`UPDATE`/`RESOLVE`/`EXPIRE`/`DELETE`/`MANUAL_EDIT` revision log |
 
 ---
 
