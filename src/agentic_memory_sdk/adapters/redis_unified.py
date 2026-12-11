@@ -344,22 +344,55 @@ class RedisEpisodicAndSeedAdapter(
     async def hybrid_lexical_episodes(
         self, ctx: PlatformTenantContext, query_text: str, limit: int = 8
     ) -> list[EpisodicRecord]:
-        q_tokens = set(re.findall(r"[a-z0-9_\-]{2,}", query_text.lower()))
+        from collections import Counter
+        import math
+        from ..harmonic import HarmonicDistiller
+
+        q_tokens = {
+            w
+            for w in re.findall(r"[a-z0-9_\-]{2,}", query_text.lower())
+            if w not in HarmonicDistiller._STOPWORDS
+        }
         if not q_tokens:
             return []
         r = await self._get_redis()
         raw_eps = await r.hvals(self._k_episodes(ctx.tenant_id))
-        scored: list[tuple[float, EpisodicRecord]] = []
+        corpus: list[tuple[EpisodicRecord, Counter[str], int]] = []
+        df: Counter[str] = Counter()
         for raw in raw_eps:
             ep = EpisodicRecord.model_validate_json(raw)
             if ep.app_name != ctx.app_name or ep.user_id != ctx.user_id:
                 continue
-            doc_text = f"{ep.primary_abstraction} {' '.join(ep.cue_anchors)} {ep.content_text}".lower()
-            doc_tokens = set(re.findall(r"[a-z0-9_\-]{2,}", doc_text))
-            overlap = len(q_tokens & doc_tokens)
-            if overlap > 0:
-                lex_score = overlap / max(1.0, float(len(q_tokens)))
-                scored.append((lex_score, ep.model_copy(update={"score": lex_score})))
+            doc_text = f"{ep.author} {ep.primary_abstraction} {' '.join(ep.cue_anchors)} {ep.content_text}".lower()
+            toks = [
+                w
+                for w in re.findall(r"[a-z0-9_\-]{2,}", doc_text)
+                if w not in HarmonicDistiller._STOPWORDS
+            ]
+            if not toks:
+                continue
+            tf = Counter(toks)
+            for qt in q_tokens:
+                if qt in tf:
+                    df[qt] += 1
+            corpus.append((ep, tf, len(toks)))
+        if not corpus:
+            return []
+        n_docs = len(corpus)
+        avg_dl = sum(dl for _, _, dl in corpus) / max(1, n_docs)
+        k1, b = 1.5, 0.75
+        scored: list[tuple[float, EpisodicRecord]] = []
+        for ep, tf, dl in corpus:
+            bm25 = 0.0
+            for qt in q_tokens:
+                f = tf.get(qt, 0)
+                if f == 0:
+                    continue
+                n_q = df.get(qt, 0)
+                idf = math.log(((n_docs - n_q + 0.5) / (n_q + 0.5)) + 1.0)
+                bm25 += idf * ((f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * (dl / max(1.0, avg_dl)))))
+            if bm25 > 0.0:
+                scored.append((bm25, ep.model_copy(update={"score": bm25})))
         scored.sort(key=lambda item: item[0], reverse=True)
         return [ep for _s, ep in scored[:limit]]
 

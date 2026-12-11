@@ -27,6 +27,7 @@ from ..llm_extractors import (
     OpenAICompatibleEmbeddingAdapter,
     OpenAICompatibleOntologyExtractorAdapter,
     RuleBasedMockExtractorAdapter,
+    build_ollama_json_llm_fn,
 )
 from ..models import (
     ExtractedEntity,
@@ -241,6 +242,7 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
     else:
         embedder = DeterministicHashEmbeddingAdapter(dim=1536)
 
+    ollama_json_fn = None
     if llm_provider == "gemini":
         extractor = GeminiOntologyExtractorAdapter(
             model=os.environ.get("ADK_LLM_MODEL", "gemini-2.5-flash")
@@ -258,9 +260,22 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
             base_url=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
         )
     elif llm_provider == "ollama":
+        ollama_model = os.environ.get("ADK_LLM_MODEL", "qwen3:8b")
+        ollama_base = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+        ollama_think = os.environ.get("ADK_OLLAMA_THINK", "false").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         extractor = OllamaOntologyExtractorAdapter(
-            model=os.environ.get("ADK_LLM_MODEL", "qwen2.5:7b"),
-            base_url=os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+            model=ollama_model,
+            base_url=ollama_base,
+            think=ollama_think,
+        )
+        ollama_json_fn = build_ollama_json_llm_fn(
+            model=ollama_model,
+            base_url=ollama_base,
+            think=ollama_think,
         )
     else:
         extractor = build_default_rule_extractor()
@@ -370,6 +385,12 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
             sync_outbox_immediately=True,
         )
         registrar = PlatformOntologyRegistrar(mem)
+
+    if ollama_json_fn is not None:
+        service.policy_llm_fn = ollama_json_fn
+        service.segmenter_llm_fn = ollama_json_fn
+        service.query_decomposer_llm_fn = ollama_json_fn
+        service.relevance_filter_llm_fn = ollama_json_fn
 
     # Pre-load standard sample Domain Packs if present
     repo_root = Path(__file__).resolve().parents[3]

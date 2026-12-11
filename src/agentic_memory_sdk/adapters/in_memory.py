@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import operator
 from typing import Any, Sequence
 
 from ..governance import EntityResolutionGuard
@@ -47,13 +48,13 @@ class InMemoryUnifiedAdapter(
         self.cue_anchors: dict[tuple[str, str, str, str], HarmonicCueAnchorRecord] = {}
 
     @staticmethod
-    def _cosine(a: list[float], b: list[float]) -> float:
+    def _cosine(a: list[float], b: list[float], nb: float | None = None) -> float:
         if not a or not b or len(a) != len(b):
             return 0.0
-        dot = sum(x * y for x, y in zip(a, b))
-        na = math.sqrt(sum(x * x for x in a))
-        nb = math.sqrt(sum(y * y for y in b))
-        return dot / (na * nb) if (na and nb) else 0.0
+        dot = sum(map(operator.mul, a, b))
+        na = math.sqrt(sum(map(operator.mul, a, a)))
+        norm_b = nb if nb is not None else math.sqrt(sum(map(operator.mul, b, b)))
+        return dot / (na * norm_b) if (na and norm_b) else 0.0
 
     async def register_app(
         self,
@@ -209,18 +210,19 @@ class InMemoryUnifiedAdapter(
         query_embedding: list[float],
         limit: int = 4,
     ) -> list[EpisodicRecord]:
-        scoped = [
-            e
+        nb = math.sqrt(sum(map(operator.mul, query_embedding, query_embedding)))
+        scored = [
+            (self._cosine(e.embedding, query_embedding, nb), e)
             for e in self.episodes
             if e.tenant_id == ctx.tenant_id
             and e.app_name == ctx.app_name
             and e.user_id == ctx.user_id
         ]
-        scoped.sort(key=lambda e: self._cosine(e.embedding, query_embedding), reverse=True)
+        scored.sort(key=lambda pair: pair[0], reverse=True)
         out: list[EpisodicRecord] = []
-        for e in scoped[:limit]:
+        for sim, e in scored[:limit]:
             ec = e.model_copy()
-            ec.score = max(0.0, self._cosine(e.embedding, query_embedding))
+            ec.score = max(0.0, sim)
             out.append(ec)
         return out
 
@@ -254,10 +256,11 @@ class InMemoryUnifiedAdapter(
         limit: int = 8,
         min_similarity: float = 0.0,
     ) -> list[tuple[HarmonicCueAnchorRecord, float]]:
+        nb = math.sqrt(sum(map(operator.mul, query_embedding, query_embedding)))
         scored: list[tuple[HarmonicCueAnchorRecord, float]] = []
         for (t_id, a_name, u_id, _cid), cue in self.cue_anchors.items():
             if t_id == ctx.tenant_id and a_name == ctx.app_name and u_id == ctx.user_id:
-                sim = self._cosine(cue.embedding, query_embedding)
+                sim = self._cosine(cue.embedding, query_embedding, nb)
                 if sim >= min_similarity:
                     scored.append((cue, sim))
         scored.sort(key=lambda pair: pair[1], reverse=True)
@@ -299,22 +302,58 @@ class InMemoryUnifiedAdapter(
     async def hybrid_lexical_episodes(
         self, ctx: PlatformTenantContext, query_text: str, limit: int = 8
     ) -> list[EpisodicRecord]:
+        from collections import Counter
+        import math
         import re
+        from ..harmonic import HarmonicDistiller
 
-        q_terms = {w for w in re.findall(r"[a-z0-9_-]{2,}", query_text.lower())}
+        q_terms = [
+            w
+            for w in re.findall(r"[a-z0-9_-]{2,}", query_text.lower())
+            if w not in HarmonicDistiller._STOPWORDS
+        ]
         if not q_terms:
             return []
-        scored: list[tuple[float, EpisodicRecord]] = []
+        q_unique = set(q_terms)
+
+        corpus: list[tuple[EpisodicRecord, Counter[str], int]] = []
+        df: Counter[str] = Counter()
         for e in self.episodes:
             if e.tenant_id != ctx.tenant_id or e.app_name != ctx.app_name or e.user_id != ctx.user_id:
                 continue
-            hay = " ".join([e.primary_abstraction, " ".join(e.cue_anchors), e.content_text]).lower()
-            doc_terms = set(re.findall(r"[a-z0-9_-]{2,}", hay))
-            overlap = len(q_terms & doc_terms)
-            if overlap > 0:
-                score = overlap / max(1, len(q_terms))
-                ec = e.model_copy(update={"score": score})
-                scored.append((score, ec))
+            hay = " ".join([e.author, e.primary_abstraction, " ".join(e.cue_anchors), e.content_text]).lower()
+            toks = [
+                w
+                for w in re.findall(r"[a-z0-9_-]{2,}", hay)
+                if w not in HarmonicDistiller._STOPWORDS
+            ]
+            if not toks:
+                continue
+            tf = Counter(toks)
+            for qt in q_unique:
+                if qt in tf:
+                    df[qt] += 1
+            corpus.append((e, tf, len(toks)))
+
+        if not corpus:
+            return []
+
+        n_docs = len(corpus)
+        avg_dl = sum(dl for _, _, dl in corpus) / max(1, n_docs)
+        k1, b = 1.5, 0.75
+        scored: list[tuple[float, EpisodicRecord]] = []
+        for e, tf, dl in corpus:
+            bm25 = 0.0
+            for qt in q_unique:
+                f = tf.get(qt, 0)
+                if f == 0:
+                    continue
+                n_q = df.get(qt, 0)
+                idf = math.log(((n_docs - n_q + 0.5) / (n_q + 0.5)) + 1.0)
+                denom = f + k1 * (1.0 - b + b * (dl / max(1.0, avg_dl)))
+                bm25 += idf * ((f * (k1 + 1.0)) / denom)
+            if bm25 > 0.0:
+                scored.append((bm25, e.model_copy(update={"score": bm25})))
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [ep for _, ep in scored[:limit]]
 

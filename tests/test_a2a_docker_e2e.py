@@ -909,3 +909,227 @@ async def test_realistic_enterprise_5_agent_maturity_benchmark():
     assert checks["playbook_reinforcement_count"] >= 2
 
 
+@pytest.mark.asyncio
+async def test_live_docker_postgres_rls_neo4j_redis_with_ollama_qwen3():
+    """
+    End-to-end live LLM & neural embedding integration test using local Ollama (`qwen3:8b` + `nomic-embed-text`)
+    against live Docker PostgreSQL 16 (`platform_app_user` fail-closed RLS :5433), Neo4j 5 (:7687), and Redis 7 (:6379).
+    Skips cleanly when Docker or Ollama (`qwen3`) is offline (e.g. headless cloud CI runners without GPU).
+    """
+    import uuid
+    from agentic_memory_sdk import (
+        CompositeMemoryService,
+        DomainPackSpec,
+        Event,
+        Neo4jGraphAdapter,
+        OllamaEmbeddingAdapter,
+        OllamaOntologyExtractorAdapter,
+        PlatformOntologyRegistrar,
+        PostgresPgVectorAdapter,
+        RedisPlaybookAndWorkingAdapter,
+        RelationRule,
+        RetrievalStrategy,
+        UpperConceptType,
+        build_ollama_json_llm_fn,
+        types,
+    )
+
+    if not (
+        _port_open("127.0.0.1", 5433)
+        and _port_open("127.0.0.1", 7687)
+        and _port_open("127.0.0.1", 6379)
+    ):
+        pytest.skip("Docker Postgres (:5433), Neo4j (:7687), and Redis (:6379) not running.")
+
+    ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    if not _port_open("127.0.0.1", 11434):
+        pytest.skip("Local Ollama (:11434) is not running.")
+
+    async with httpx.AsyncClient(timeout=5.0) as hc:
+        tags_resp = await hc.get(f"{ollama_url}/api/tags")
+        models_available = [m.get("name", "") for m in tags_resp.json().get("models", [])]
+
+    qwen3_models = [m for m in models_available if m.startswith("qwen3")]
+    has_nomic = any(m.startswith("nomic-embed-text") for m in models_available)
+    if not qwen3_models or not has_nomic:
+        pytest.skip(f"Ollama missing qwen3 or nomic-embed-text (found: {models_available})")
+
+    llm_model = os.environ.get("ADK_LLM_MODEL", qwen3_models[0])
+    tenant_id = f"t_qwen3_{uuid.uuid4().hex[:6]}"
+    app_full = f"{tenant_id}:logistics_agent"
+
+    # Ensure schema is migrated via admin, then connect runtime strictly as non-superuser `platform_app_user`!
+    admin_pg = PostgresPgVectorAdapter(
+        dsn="postgresql://platform_admin:platform_secret@127.0.0.1:5433/adk_memory_platform",
+        min_pool_size=1,
+        max_pool_size=2,
+    )
+    await admin_pg.init_schema(embedding_dim=1536, default_tenant=tenant_id)
+    await admin_pg.close()
+
+    pg_app = PostgresPgVectorAdapter(
+        dsn="postgresql://platform_app_user:platform_secret@127.0.0.1:5433/adk_memory_platform",
+        min_pool_size=1,
+        max_pool_size=5,
+    )
+    neo4j = Neo4jGraphAdapter(
+        uri="bolt://127.0.0.1:7687", auth=("neo4j", "platform_secret")
+    )
+    redis_pb = RedisPlaybookAndWorkingAdapter(redis_url="redis://127.0.0.1:6379/0")
+
+    embedder = OllamaEmbeddingAdapter(
+        model="nomic-embed-text", base_url=ollama_url, target_dim=1536
+    )
+    extractor = OllamaOntologyExtractorAdapter(
+        model=llm_model, base_url=ollama_url, think=False
+    )
+    qwen3_json_fn = build_ollama_json_llm_fn(
+        model=llm_model, base_url=ollama_url, think=False
+    )
+
+    service = CompositeMemoryService(
+        registry_adapter=pg_app,
+        seed_store_adapter=pg_app,
+        graph_adapter=neo4j,
+        playbook_adapter=redis_pb,
+        embedding_adapter=embedder,
+        extractor_adapter=extractor,
+        sync_outbox_immediately=True,
+    )
+    registrar = PlatformOntologyRegistrar(pg_app)
+
+    def _ev(txt: str) -> Event:
+        return Event(
+            author="user",
+            content=types.Content(role="user", parts=[types.Part.from_text(text=txt)]),
+        )
+
+    try:
+        registrar.register_domain_pack(
+            DomainPackSpec(
+                pack_id="logistics_qwen3@1.0.0",
+                domain_name="logistics_qwen3",
+                version="1.0.0",
+                classes={
+                    "ShipmentOrder": UpperConceptType.EVENT.value,
+                    "FulfillmentCenter": UpperConceptType.LOCATION.value,
+                    "CustomsBroker": UpperConceptType.ACTOR.value,
+                },
+                relations={
+                    "SHIPPED_FROM_PRIMARY": RelationRule(
+                        predicate="SHIPPED_FROM_PRIMARY",
+                        domain_class="ShipmentOrder",
+                        range_class="FulfillmentCenter",
+                        is_functional=True,
+                        is_temporal=True,
+                    ),
+                    "CLEARED_BY_BROKER": RelationRule(
+                        predicate="CLEARED_BY_BROKER",
+                        domain_class="ShipmentOrder",
+                        range_class="CustomsBroker",
+                        is_functional=True,
+                    ),
+                },
+            )
+        )
+        await registrar.register_adk_app(
+            AppMemoryManifest(
+                tenant_id=tenant_id,
+                app_name="logistics_agent",
+                governance_tier=GovernanceTier.TIER2_DOMAIN_SHARED,
+                subscribed_domain_packs=["logistics_qwen3@1.0.0"],
+            )
+        )
+
+        # 1. Live qwen3:8b structured ontology + Harmonic extraction & bi-temporal failover in Neo4j + Postgres RLS
+        await service.add_events_to_memory(
+            app_name=app_full,
+            user_id="elena",
+            events=[
+                _ev(
+                    "ShipmentOrder ORD-77001 is shipped from primary FulfillmentCenter FC-Seattle-01 "
+                    "and cleared by CustomsBroker Expeditors-Customs-07."
+                )
+            ],
+        )
+        await service.add_events_to_memory(
+            app_name=app_full,
+            user_id="elena",
+            events=[
+                _ev(
+                    "Update: ShipmentOrder ORD-77001 has been rerouted and is now shipped from primary FulfillmentCenter FC-Dallas-03."
+                )
+            ],
+        )
+        # Filler turns + relative pointer fact for live qwen3 Memora-Control Policy `RE_QUERY`
+        for idx in range(4):
+            await service.add_events_to_memory(
+                app_name=app_full,
+                user_id="elena",
+                defer_extraction=True,
+                events=[
+                    _ev(f"ORD-88009 telemetry sensor ping {idx} nominal at 4.2 Celsius.")
+                ],
+            )
+        await service.add_events_to_memory(
+            app_name=app_full,
+            user_id="elena",
+            defer_extraction=True,
+            events=[
+                _ev("ShipmentOrder ORD-88009 uses the exact same customs broker as ORD-77001.")
+            ],
+        )
+
+        # 2. Ingest operational runbook into Postgres + live Redis Playbook cache
+        doc_rep = await service.ingest_document(
+            app_name=app_full,
+            user_id="elena",
+            document_title="Customs Inspection Hold Manual",
+            filename="customs_hold.md",
+            extract_ontology=False,
+            content=(
+                "# Customs Inspection Hold Manual\n"
+                "## Urgent Port Hold Release Runbook\n"
+                "1. Transmit signed commercial invoice to port authority.\n"
+                "2. Dispatch bonded courier Bonded-Express-12.\n"
+            ),
+        )
+        assert doc_rep.procedural_playbooks_registered == 1
+
+        # 3. Verify fail-closed Postgres RLS under `platform_app_user` on `harmonic_cue_anchors`
+        pool = await pg_app._get_pool()
+        async with pool.acquire() as raw_conn:
+            leaked_cues = await raw_conn.fetchval("SELECT COUNT(*) FROM harmonic_cue_anchors;")
+        assert int(leaked_cues or 0) == 0
+
+        # 4. Verify live `qwen3:8b` Memora-Control Policy Retriever (`policy_llm_fn=qwen3_json_fn`) resolves ORD-88009 -> ORD-77001 -> Expeditors-Customs-07
+        resp, trace = await service.search_memory_with_trace(
+            app_name=app_full,
+            user_id="elena",
+            query="Which customs broker clears ORD-88009, and where is ORD-77001 currently shipping from?",
+            retrieval_strategy=RetrievalStrategy.ITERATIVE_POLICY,
+            max_policy_steps=3,
+            policy_llm_fn=qwen3_json_fn,
+            decompose_query=True,
+            enable_relevance_filter=True,
+        )
+        recalled_blob = "\n".join(m.content.parts[0].text for m in resp.memories)
+        assert "Expeditors-Customs-07" in recalled_blob
+        assert "FC-Dallas-03" in recalled_blob
+
+        # 5. Verify neural `nomic-embed-text` semantic recall of the Redis procedural runbook
+        sop_resp = await service.search_memory(
+            app_name=app_full,
+            user_id="elena",
+            query="How do we release an urgent port customs hold?",
+        )
+        sop_blob = "\n".join(m.content.parts[0].text for m in sop_resp.memories)
+        assert "[MATCHED_PROCEDURAL_PLAYBOOKS]" in sop_blob
+        assert "Bonded-Express-12" in sop_blob
+    finally:
+        await pg_app.close()
+        await neo4j.close()
+        await redis_pb.close()
+
+
+

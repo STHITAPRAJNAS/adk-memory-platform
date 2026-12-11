@@ -574,7 +574,7 @@ def create_mcp_server(
 
         _mcp_ver = _pkg_version("agentic-composite-memory")
     except Exception:
-        _mcp_ver = "0.4.0"
+        _mcp_ver = "0.4.1"
 
     try:
         mcp = _MCPServerClass(

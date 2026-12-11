@@ -1,5 +1,5 @@
 {
-  "verified_at": "2026-12-10T19:25:14Z",
+  "verified_at": "2026-12-11T21:23:07Z",
   "surfaces_verified": [
     "1. Google ADK A2A Multi-Agent Mesh (:8090 platform_concierge -> :8091 sre_specialist & :8092 crm_specialist)",
     "2. Centralized FastAPI Memory Platform API (:8095 /v1/apps/register, /v1/memory/*, /v1/domains/packs/review, /v1/maintenance/run, /v1/audit/ontology)",
@@ -10,7 +10,7 @@
   ],
   "a2a_agent_turns": {
     "sre_active_query_reply": "[SRE Specialist] Recalled from `domain:t1:sre_infra`:\n[ACTIVE_ONTOLOGY_GRAPH_FACTS]\n- [domain:t1:sre_infra] (checkout-api) -[DEPLOYED_IN_PRIMARY]-> (us-west-2): checkout-api failed over to primary region us-west-2 [valid_from=2026-11-01T00:00:00Z]\n- [domain:t1:sre_infra] (checkout-api) -[READS_FROM]-> (aurora-payments-01): checkout-api reads from aurora-payments-01 [valid_from=2026-01-15T00:00:00Z]\n- [app:t1:sre_specialist] (checkout-api) -[RELATED_TO]-> (experimental-chaos-mesh): [ProposedPredicate=TESTED_WITH_UNREGISTERED_TOOL|Microservice->UnregisteredChaosTool] checkout-api was tested with experimental-chaos-mesh [valid_from=2026-11-01T00:00:00Z]\n\n---\nRemember: checkout-api is deployed in us-east-1 and reads from aurora-payments-01\n---\nRemember: We failed checkout-api over to us-west-2 using experimental-chaos-mesh",
-    "sre_historical_time_travel_2026_06_01_reply": "[SRE Specialist] Recalled from `domain:t1:sre_infra`:\n[ACTIVE_ONTOLOGY_GRAPH_FACTS]\n- [domain:t1:sre_infra] (checkout-api) -[DEPLOYED_IN_PRIMARY]-> (us-east-1): checkout-api primary region is us-east-1 [valid_from=2026-01-15T00:00:00Z]\n- [domain:t1:sre_infra] (checkout-api) -[READS_FROM]-> (aurora-payments-01): checkout-api reads from aurora-payments-01 [valid_from=2026-01-15T00:00:00Z]\n\n---\nRemember: checkout-api is deployed in us-east-1 and reads from aurora-payments-01\n---\nRemember: We failed checkout-api over to us-west-2 using experimental-chaos-mesh",
+    "sre_historical_time_travel_2026_06_01_reply": "[SRE Specialist] Recalled from `domain:t1:sre_infra`:\n[ACTIVE_ONTOLOGY_GRAPH_FACTS]\n- [domain:t1:sre_infra] (checkout-api) -[DEPLOYED_IN_PRIMARY]-> (us-east-1): checkout-api primary region is us-east-1 [valid_from=2026-01-15T00:00:00Z]\n- [domain:t1:sre_infra] (checkout-api) -[READS_FROM]-> (aurora-payments-01): checkout-api reads from aurora-payments-01 [valid_from=2026-01-15T00:00:00Z]\n\n---\nRemember: We failed checkout-api over to us-west-2 using experimental-chaos-mesh\n---\nRemember: checkout-api is deployed in us-east-1 and reads from aurora-payments-01",
     "crm_query_reply": "[CRM Specialist] Recalled from `domain:t1:customer_crm`:\n[ACTIVE_ONTOLOGY_GRAPH_FACTS]\n- [domain:t1:customer_crm] (Acme-Corp) -[SUBSCRIBED_TO_TIER]-> (Enterprise-Platinum): Acme-Corp is subscribed to Enterprise-Platinum tier [valid_from=2026-11-05T00:00:00Z]\n\n---\nRemember: Acme-Corp upgraded to Enterprise-Platinum",
     "cross_domain_isolation_probe_reply": "[CRM Specialist] Recalled from `domain:t1:customer_crm`:\n[ACTIVE_ONTOLOGY_GRAPH_FACTS]\n- [domain:t1:customer_crm] (Acme-Corp) -[SUBSCRIBED_TO_TIER]-> (Enterprise-Platinum): Acme-Corp is subscribed to Enterprise-Platinum tier [valid_from=2026-11-05T00:00:00Z]\n\n---\nRemember: Acme-Corp upgraded to Enterprise-Platinum"
   },
@@ -64,34 +64,34 @@
     ],
     "episodic_memories": [
       {
-        "episode_id": "715864c6-69bc-48fd-8128-b38aec4007d1",
+        "episode_id": "4231856a-6d15-45d0-a3d4-e12dee5da1cd",
         "tenant_id": "t1",
         "app_name": "sre_specialist",
         "user_id": "sre_operator",
         "namespace": "app:t1:sre_specialist",
         "author": "sre_specialist",
         "content_text": "Remember: checkout-api is deployed in us-east-1 and reads from aurora-payments-01",
-        "created_at": "2026-12-10T19:25:12.219486+00:00"
+        "created_at": "2026-12-11T21:23:04.189109+00:00"
       },
       {
-        "episode_id": "4f7cd528-e74b-42da-8a86-1f49af41f5b5",
+        "episode_id": "e4752078-4ffc-4cb7-97df-a4f1603bdafd",
         "tenant_id": "t1",
         "app_name": "sre_specialist",
         "user_id": "sre_operator",
         "namespace": "app:t1:sre_specialist",
         "author": "sre_specialist",
         "content_text": "Remember: We failed checkout-api over to us-west-2 using experimental-chaos-mesh",
-        "created_at": "2026-12-10T19:25:12.542484+00:00"
+        "created_at": "2026-12-11T21:23:04.862666+00:00"
       },
       {
-        "episode_id": "ebad1b18-5441-4116-b54a-018a0871f57c",
+        "episode_id": "cfd96c54-5131-4f5b-94de-fe46e19b815c",
         "tenant_id": "t1",
         "app_name": "crm_specialist",
         "user_id": "crm_account_exec",
         "namespace": "app:t1:crm_specialist",
         "author": "crm_specialist",
         "content_text": "Remember: Acme-Corp upgraded to Enterprise-Platinum",
-        "created_at": "2026-12-10T19:25:13.457291+00:00"
+        "created_at": "2026-12-11T21:23:06.137187+00:00"
       }
     ],
     "graph_seed_index": [
@@ -222,7 +222,7 @@
         "t_valid": "2026-01-15T00:00:00Z",
         "t_invalid": "2026-11-01T00:00:00Z",
         "confidence": 0.95,
-        "source_episode_id": "715864c6-69bc-48fd-8128-b38aec4007d1"
+        "source_episode_id": "4231856a-6d15-45d0-a3d4-e12dee5da1cd"
       },
       {
         "source": "checkout-api",
@@ -232,7 +232,7 @@
         "t_valid": "2026-01-15T00:00:00Z",
         "t_invalid": "ACTIVE",
         "confidence": 0.95,
-        "source_episode_id": "715864c6-69bc-48fd-8128-b38aec4007d1"
+        "source_episode_id": "4231856a-6d15-45d0-a3d4-e12dee5da1cd"
       },
       {
         "source": "checkout-api",
@@ -242,7 +242,7 @@
         "t_valid": "2026-11-01T00:00:00Z",
         "t_invalid": "ACTIVE",
         "confidence": 0.9,
-        "source_episode_id": "4f7cd528-e74b-42da-8a86-1f49af41f5b5"
+        "source_episode_id": "e4752078-4ffc-4cb7-97df-a4f1603bdafd"
       },
       {
         "source": "checkout-api",
@@ -252,7 +252,7 @@
         "t_valid": "2026-11-01T00:00:00Z",
         "t_invalid": "ACTIVE",
         "confidence": 0.96,
-        "source_episode_id": "4f7cd528-e74b-42da-8a86-1f49af41f5b5"
+        "source_episode_id": "e4752078-4ffc-4cb7-97df-a4f1603bdafd"
       },
       {
         "source": "Acme-Corp",
@@ -262,7 +262,7 @@
         "t_valid": "2026-11-05T00:00:00Z",
         "t_invalid": "ACTIVE",
         "confidence": 0.95,
-        "source_episode_id": "ebad1b18-5441-4116-b54a-018a0871f57c"
+        "source_episode_id": "cfd96c54-5131-4f5b-94de-fe46e19b815c"
       }
     ],
     "procedural_reasoning_trace_steps": 2
@@ -282,13 +282,13 @@
         ],
         "resolution_summary": "Standard Route53 + Aurora failover playbook for checkout-api",
         "success_count": 2,
-        "updated_at": "2026-12-10T19:25:13.999512+00:00"
+        "updated_at": "2026-12-11T21:23:06.928650+00:00"
       }
     ]
   },
   "ontology_steward_audit_log": [
     {
-      "audit_id": "aud_adce91226dce",
+      "audit_id": "aud_6033fec8f71a",
       "tenant_id": "platform",
       "target_id": "customer_crm@v2.0",
       "action": "REGISTER_DOMAIN_PACK",
@@ -331,10 +331,10 @@
       ],
       "triggered_by": "domain_steward",
       "source_episode_ids": [],
-      "timestamp": "2026-12-10T19:25:07.795586+00:00"
+      "timestamp": "2026-12-11T21:22:59.188049+00:00"
     },
     {
-      "audit_id": "aud_3dd5c07508fb",
+      "audit_id": "aud_0ee27674881e",
       "tenant_id": "platform",
       "target_id": "clinical_trials@v1.0",
       "action": "REGISTER_DOMAIN_PACK",
@@ -377,10 +377,10 @@
       ],
       "triggered_by": "domain_steward",
       "source_episode_ids": [],
-      "timestamp": "2026-12-10T19:25:07.795586+00:00"
+      "timestamp": "2026-12-11T21:22:59.188049+00:00"
     },
     {
-      "audit_id": "aud_4f53fd5dd2d8",
+      "audit_id": "aud_32881074673c",
       "tenant_id": "platform",
       "target_id": "retail_omnichannel@1.0.0",
       "action": "REGISTER_DOMAIN_PACK",
@@ -452,10 +452,10 @@
       ],
       "triggered_by": "domain_steward",
       "source_episode_ids": [],
-      "timestamp": "2026-12-10T19:25:07.795586+00:00"
+      "timestamp": "2026-12-11T21:22:59.189049+00:00"
     },
     {
-      "audit_id": "aud_a733745fedc8",
+      "audit_id": "aud_05e03c6dce4f",
       "tenant_id": "platform",
       "target_id": "sre_infra@v1.2",
       "action": "REGISTER_DOMAIN_PACK",
@@ -518,10 +518,10 @@
       ],
       "triggered_by": "domain_steward",
       "source_episode_ids": [],
-      "timestamp": "2026-12-10T19:25:07.796590+00:00"
+      "timestamp": "2026-12-11T21:22:59.189049+00:00"
     },
     {
-      "audit_id": "aud_1ed589edb97d",
+      "audit_id": "aud_d1d40e57dab9",
       "tenant_id": "platform",
       "target_id": "finops@v1.0",
       "action": "LLM_REVIEW_AND_REFINE",
@@ -549,7 +549,7 @@
       ],
       "triggered_by": "ontology_intelligence_steward",
       "source_episode_ids": [],
-      "timestamp": "2026-12-10T19:25:14.020691+00:00"
+      "timestamp": "2026-12-11T21:23:06.969612+00:00"
     }
   ]
 }

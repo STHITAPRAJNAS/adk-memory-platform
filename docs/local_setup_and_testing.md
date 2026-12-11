@@ -27,17 +27,19 @@ docker compose ps
 
 ## 2. Running the Test Suites (Unit + Live Docker Multi-Agent A2A)
 
-### A. Standalone Unit & Platform Integration Suite (22 Tests, No Docker Required)
-Tests all ontology formats (JSON, Pydantic, OWL/SHACL `.ttl`, SQL DDL, Apache Ossie YAML), bi-temporal conflict invalidation, point-in-time historical queries (`as_of_iso`), Two-Bucket overflow quarantine, bottom-up schema evolution, PII/Bearer scrubbing, circuit-breaker degradation, GDPR purge, FastAPI + MCP `2026-07-28` co-hosting, Cloud Auth providers, LLM/Embedding adapters, BYOA/RBAC security hardening, and Memora-inspired Harmonic Representation & Iterative Policy Retrieval:
+### A. Standalone Unit & Statistical Suite (24 Tests, No Docker Required)
+Tests all ontology formats (JSON, Pydantic, OWL/SHACL `.ttl`, SQL DDL, Apache Ossie YAML), bi-temporal conflict invalidation, point-in-time historical queries (`as_of_iso`), Two-Bucket overflow quarantine, bottom-up schema evolution, PII/Bearer scrubbing, circuit-breaker degradation, GDPR purge, FastAPI + MCP `2026-07-28` co-hosting, Cloud Auth providers, LLM/Embedding adapters (`qwen3:8b` `<think>` JSON parsing), BYOA/RBAC security hardening, Memora-inspired Harmonic Representation & Iterative Policy Retrieval, and Wilson/McNemar statistical helpers:
 
 ```bash
-uv run --extra dev pytest tests/test_composite_memory_platform.py -v
+uv run --extra dev pytest tests/test_composite_memory_platform.py tests/test_benchmark_stats.py -v
 ```
 
-### B. Live Docker + Multi-Agent Google ADK A2A End-to-End Suite
-Spins up live `adk-memory-postgres`, `adk-memory-neo4j`, and `adk-memory-redis` connections alongside 3 live Google ADK A2A agents (`platform_concierge`, `sre_specialist`, `crm_specialist`) and verifies cross-agent memory persistence, bi-temporal graph mutations, and single-stack Postgres/Redis parity:
+### B. Live Docker + Multi-Agent Google ADK A2A + Ollama `qwen3:8b` End-to-End Suite (4 Tests)
+Spins up live `adk-memory-postgres`, `adk-memory-neo4j`, and `adk-memory-redis` connections alongside 3 live Google ADK A2A agents (`platform_concierge`, `sre_specialist`, `crm_specialist`), single-stack Postgres/Redis parity, the 5-agent enterprise maturity benchmark, and **Test #4 (`test_live_docker_postgres_rls_neo4j_redis_with_ollama_qwen3`)**—running live local **Ollama `qwen3:8b`** ontology extraction, bi-temporal Neo4j failover, live `qwen3:8b` `MemoraControlPolicyRetriever` pointer resolution, `platform_app_user` fail-closed PostgreSQL RLS on `harmonic_cue_anchors`, and `nomic-embed-text` Redis playbook recall:
 
 ```bash
+ollama pull nomic-embed-text
+ollama pull qwen3:8b
 uv run --extra dev pytest tests/test_a2a_docker_e2e.py -v -s
 ```
 
@@ -62,11 +64,11 @@ runpy.run_path('examples/realistic_enterprise_stress_test.py', run_name='__main_
 "
 ```
 
-> **Tip: Running with a Live Gemini API Key**
-> By default, `examples/realistic_enterprise_stress_test.py` runs in deterministic offline mode (`DeterministicHashEmbeddingAdapter` + scripted enterprise extractor) so CI and local runs work without API keys. Set `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) in your environment to switch the benchmark automatically to live **Gemini 2.5 Flash** (`GeminiOntologyExtractorAdapter`) and **`text-embedding-004`** (`GeminiEmbeddingAdapter`):
+> **Tip: Running with Live Local Ollama (`qwen3:8b` + `nomic-embed-text`) or Live Gemini**
+> By default, both `examples/realistic_enterprise_stress_test.py` and `examples/enterprise_agent_lift_benchmark.py` can run offline without external API keys. Set `ADK_LLM_PROVIDER=ollama` (or `MEMORY_LIVE_OLLAMA=1`) to run against local **Ollama `qwen3:8b`** (`think=False`, structured JSON) + **`nomic-embed-text`**, or set `GOOGLE_API_KEY` for live **Gemini 2.5 Flash**:
 > ```bash
-> export GOOGLE_API_KEY="your-gemini-api-key"
-> uv run python examples/realistic_enterprise_stress_test.py
+> ADK_LLM_PROVIDER=ollama ADK_LLM_MODEL=qwen3:8b ADK_EMBEDDING_MODEL=nomic-embed-text \
+>   uv run python examples/enterprise_agent_lift_benchmark.py
 > ```
 
 ---
@@ -135,4 +137,4 @@ The benchmark executes **4 collaborating agent frameworks** (**Google ADK**, **L
 | **12. Beyond-Memora Segmentation, Multi-Query, 1–3 Filter, Runbook Builder & Redis Cues** *(`segment_topically`, `decompose_query`, `enable_relevance_filter`, `ingest_document` SOP -> Redis Playbook, live Redis `cue_only` + GDPR purge)* | **0.0%** | **100.0% Verified** *(Multi-clause recall + Redis SOP auto-registration + 0 residual cues post-purge)* | **Full Multi-Backend & Multi-Format Parity** |
 
 > [!IMPORTANT]
-> The lift table above uses hand-built synthetic scenarios with deterministic hash embeddings. It verifies that each mechanism works as designed; it does **not** measure retrieval accuracy on realistic data. On the unmodified public **LoCoMo** dataset with live neural embeddings, the Harmonic retrieval modes scored significantly **below** plain vector search. See **[LoCoMo Public Benchmark](./benchmarks_locomo.md)** and reproduce with `python benchmarks/locomo_ablation.py`.
+> The 12-scenario enterprise lift benchmark verifies architectural mechanisms against live Docker (`PostgreSQL 16 + pgvector + fail-closed RLS`, `Neo4j 5`, `Redis 7`) in both offline mode and live **Ollama `qwen3:8b` + `nomic-embed-text`** mode (`"all_assertions_passed": true`). For paired statistical evaluation on an unmodified public conversational dataset (including both the historical `v0.4.0` baseline failure and the `v0.4.1` held-out results), see **[LoCoMo Public Benchmark](./benchmarks_locomo.md)** and reproduce with `python benchmarks/locomo_ablation.py`.

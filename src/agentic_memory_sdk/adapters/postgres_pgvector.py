@@ -671,8 +671,13 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         if not query_text.strip():
             return []
         import re
+        from ..harmonic import HarmonicDistiller
 
-        terms = [t for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9_\-]*", query_text) if len(t) >= 2]
+        terms = [
+            t
+            for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9_\-]*", query_text)
+            if len(t) >= 2 and t.lower() not in HarmonicDistiller._STOPWORDS
+        ]
         or_tsquery = " OR ".join(terms[:16]) if terms else query_text
         async with self._rls_tx(ctx) as conn:
             rows = await conn.fetch(

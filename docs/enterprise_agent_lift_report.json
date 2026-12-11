@@ -1,5 +1,6 @@
 {
-  "benchmark_version": "0.4.0",
+  "benchmark_version": "0.4.1",
+  "llm_and_embedding_mode": "LIVE_OLLAMA (qwen3:8b + nomic-embed-text)",
   "infrastructure_stack": {
     "episodic_and_seed_store": "PostgreSQL 16 + pgvector HNSW + BM25 GIN + RLS (:5433)",
     "bitemporal_knowledge_graph": "Neo4j 5 Property Graph (:7687)",
@@ -13,9 +14,9 @@
     ]
   },
   "latencies_ms": {
-    "total_multi_agent_ingest_20_turns_ms": 1383.74,
-    "avg_turn_ingest_ms": 69.19,
-    "hybrid_3tier_recall_with_2hop_neo4j_and_redis_playbook_ms": 101.86
+    "total_multi_agent_ingest_20_turns_ms": 4613.2,
+    "avg_turn_ingest_ms": 230.66,
+    "hybrid_3tier_recall_with_2hop_neo4j_and_redis_playbook_ms": 138.53
   },
   "ab_comparison_metrics": {
     "1_active_state_precision_pct": {
@@ -57,8 +58,8 @@
       "sql_ddl_and_ossie_yaml_compiled": true,
       "steward_certified": true,
       "emergent_class_promoted_with_min_support_2": true,
-      "compacted_sleep_time_episodes": 12,
-      "synthesized_entity_dossiers": 73,
+      "compacted_sleep_time_episodes": 32,
+      "synthesized_entity_dossiers": 93,
       "pci_pan_redacted": true
     },
     "9_layer0_cognitive_memory_contracts": {
@@ -89,6 +90,7 @@
       "memora_control_policy_pointer_resolved": true,
       "policy_trace_actions": [
         "INIT_RETRIEVE",
+        "EXPAND",
         "RE_QUERY",
         "STOP"
       ]
@@ -99,6 +101,7 @@
       "live_redis_harmonic_cue_only_and_gdpr_purge": true,
       "multiquery_trace_actions": [
         "DECOMPOSE_QUERY",
+        "HYDRATE_PARENTS",
         "RELEVANCE_FILTER"
       ]
     }

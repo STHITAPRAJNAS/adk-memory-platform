@@ -72,6 +72,7 @@ from .llm_extractors import (
     OpenAICompatibleEmbeddingAdapter,
     OpenAICompatibleOntologyExtractorAdapter,
     RuleBasedMockExtractorAdapter,
+    build_ollama_json_llm_fn,
 )
 from .models import (
     AppMemoryManifest,
@@ -237,6 +238,7 @@ __all__ = [
     "OpenAICompatibleOntologyExtractorAdapter",
     "OllamaEmbeddingAdapter",
     "OllamaOntologyExtractorAdapter",
+    "build_ollama_json_llm_fn",
     "LocalSentenceTransformerEmbeddingAdapter",
     "DeterministicHashEmbeddingAdapter",
     "RuleBasedMockExtractorAdapter",

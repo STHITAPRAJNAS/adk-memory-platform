@@ -43,6 +43,7 @@ from collections import defaultdict
 import hashlib
 import json
 import math
+import operator
 from pathlib import Path
 import re
 import sqlite3
@@ -62,6 +63,8 @@ from agentic_memory_sdk import (  # noqa: E402
     HarmonicWeightedRRF,
     InMemoryUnifiedAdapter,
     MemoraControlPolicyRetriever,
+    OllamaOntologyExtractorAdapter,
+    build_ollama_json_llm_fn,
 )
 from agentic_memory_sdk.governance import PIIScrubber  # noqa: E402
 from agentic_memory_sdk.models import ExtractionPayload  # noqa: E402
@@ -165,11 +168,16 @@ def build_manifest(args: argparse.Namespace, dataset_path: Path) -> dict[str, An
         "source_sha256": {rel: sha256_file(REPO_ROOT / rel) for rel in FROZEN_SOURCE_FILES},
         "config": {
             "embedding_model": args.embed_model,
-            "answer_model": args.answer_model,
-            "judge_model": args.judge_model,
+            "answer_model": None if args.retrieval_only else args.answer_model,
+            "judge_model": None if args.retrieval_only else args.judge_model,
+            "policy_model": args.policy_model or None,
+            "extractor_model": args.extractor_model or None,
+            "think": bool(args.think),
+            "retrieval_only": bool(args.retrieval_only),
             "top_k": args.top_k,
             "policy_max_steps": args.policy_max_steps,
             "include_adversarial": args.include_adversarial,
+            "start_conversation": args.start_conversation,
             "limit_conversations": args.limit_conversations,
             "limit_questions": args.limit_questions,
             "temperature": 0.0,
@@ -267,6 +275,7 @@ async def ollama_chat(
     *,
     num_ctx: int,
     json_mode: bool = False,
+    think: bool = False,
 ) -> tuple[str, int]:
     payload: dict[str, Any] = {
         "model": model,
@@ -274,6 +283,8 @@ async def ollama_chat(
         "stream": False,
         "options": {"temperature": 0.0, "seed": 42, "num_ctx": num_ctx},
     }
+    if think or any(tag in model.lower() for tag in ("qwen3", "qwq", "deepseek-r1")):
+        payload["think"] = bool(think)
     if json_mode:
         payload["format"] = "json"
     last_exc: Exception | None = None
@@ -345,9 +356,9 @@ def token_f1(prediction: str, reference: str) -> float:
 
 
 def cosine(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b))
-    na = math.sqrt(sum(x * x for x in a))
-    nb = math.sqrt(sum(y * y for y in b))
+    dot = sum(map(operator.mul, a, b))
+    na = math.sqrt(sum(map(operator.mul, a, a)))
+    nb = math.sqrt(sum(map(operator.mul, b, b)))
     return dot / (na * nb) if na and nb else 0.0
 
 
@@ -391,23 +402,47 @@ async def run_retrieval(
     harmonic_texts: list[str] = []
     for t in turns:
         primary, cues = HarmonicDistiller.distill(t["clean"])
-        harmonic_texts.append(primary or t["clean"])
+        if args.extractor_model:
+            harmonic_texts.append(primary or t["clean"])
         harmonic_texts.extend(c.strip() for c in cues if c.strip())
-        harmonic_texts.append(t["clean"])
-    await embedder.embed_many(flat_texts + harmonic_texts)
+    qa_questions = [
+        str(qa["question"])
+        for qa in (sample["qa"][: args.limit_questions] if args.limit_questions else sample["qa"])
+        if int(qa.get("category", 0)) != 5 or args.include_adversarial
+    ]
+    await embedder.embed_many(flat_texts + harmonic_texts + qa_questions)
 
     # Arm A index (independent flat baseline)
     flat_index = [(t, await embedder.embed(ft)) for t, ft in zip(turns, flat_texts)]
 
     # Arms B/C: production ingestion path, one call per LoCoMo session
     store = InMemoryUnifiedAdapter()
+    extractor: OntologyExtractorAdapter = (
+        OllamaOntologyExtractorAdapter(
+            model=args.extractor_model,
+            base_url=args.ollama_url,
+            think=args.think,
+        )
+        if args.extractor_model
+        else NoOpExtractor()
+    )
+    policy_llm_fn = (
+        build_ollama_json_llm_fn(
+            model=args.policy_model,
+            base_url=args.ollama_url,
+            think=args.think,
+        )
+        if args.policy_model
+        else None
+    )
     service = CompositeMemoryService(
         registry_adapter=store,
         seed_store_adapter=store,
         graph_adapter=store,
         playbook_adapter=store,
         embedding_adapter=embedder,
-        extractor_adapter=NoOpExtractor(),
+        extractor_adapter=extractor,
+        policy_llm_fn=policy_llm_fn,
         sync_outbox_immediately=True,
     )
     t_ing = time.perf_counter()
@@ -461,7 +496,10 @@ async def run_retrieval(
 
     ctx = await service.registry.resolve_context(tenant, "conversation", user_id)
     policy = MemoraControlPolicyRetriever(
-        seed_store=store, embedder=embedder, max_steps=args.policy_max_steps
+        seed_store=store,
+        embedder=embedder,
+        policy_llm_fn=policy_llm_fn,
+        max_steps=args.policy_max_steps,
     )
 
     records: list[dict[str, Any]] = []
@@ -550,8 +588,12 @@ def render_memories(items: list[dict[str, Any]]) -> str:
     return "\n".join(f"[{it['date']}] {it['speaker']}: {it['text']}" for it in items)
 
 
+def _strip_think(raw: str) -> str:
+    return re.sub(r"<think>.*?</think>", "", raw, flags=re.S | re.I).strip()
+
+
 def parse_final_answer(raw: str) -> str:
-    text = raw.strip()
+    text = _strip_think(raw)
     m = re.search(r"FINAL ANSWER:\s*(.+)", text, re.I | re.S)
     if m:
         text = m.group(1).strip()
@@ -559,8 +601,9 @@ def parse_final_answer(raw: str) -> str:
 
 
 def parse_judge_label(raw: str) -> str | None:
+    cleaned_raw = _strip_think(raw)
     try:
-        cleaned = raw.strip()
+        cleaned = cleaned_raw
         m = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, re.S)
         if m:
             cleaned = m.group(1)
@@ -569,7 +612,7 @@ def parse_judge_label(raw: str) -> str | None:
             return label
     except (json.JSONDecodeError, AttributeError):
         pass
-    up = raw.upper()
+    up = cleaned_raw.upper()
     has_c, has_w = "CORRECT" in up, "WRONG" in up
     if has_c != has_w:
         return "CORRECT" if has_c else "WRONG"
@@ -606,7 +649,12 @@ async def run_answers(
             t0 = time.perf_counter()
             try:
                 raw, prompt_tokens = await ollama_chat(
-                    http, args.ollama_url, args.answer_model, prompt, num_ctx=args.num_ctx
+                    http,
+                    args.ollama_url,
+                    args.answer_model,
+                    prompt,
+                    num_ctx=args.num_ctx,
+                    think=args.think,
                 )
             except RuntimeError as exc:
                 raw, prompt_tokens, error = "", 0, str(exc)
@@ -661,8 +709,13 @@ async def run_judging(
                 for json_mode in (True, False):
                     try:
                         raw, _ = await ollama_chat(
-                            http, args.ollama_url, args.judge_model, prompt,
-                            num_ctx=args.num_ctx, json_mode=json_mode,
+                            http,
+                            args.ollama_url,
+                            args.judge_model,
+                            prompt,
+                            num_ctx=args.num_ctx,
+                            json_mode=json_mode,
+                            think=args.think,
                         )
                     except RuntimeError as exc:
                         judge_error = str(exc)
@@ -751,12 +804,34 @@ def build_report(
             n = len(subset)
             acc_x = sum(int(by_arm[x][q].get("llm_correct", 0)) for q in subset) / n if n else 0.0
             acc_y = sum(int(by_arm[y][q].get("llm_correct", 0)) for q in subset) / n if n else 0.0
+            ev_q = [
+                q
+                for q in subset
+                if by_arm[x][q].get("evidence_recall") is not None
+                and by_arm[y][q].get("evidence_recall") is not None
+            ]
+            ev_x = sum(float(by_arm[x][q]["evidence_recall"]) for q in ev_q) / len(ev_q) if ev_q else 0.0
+            ev_y = sum(float(by_arm[y][q]["evidence_recall"]) for q in ev_q) / len(ev_q) if ev_q else 0.0
+            ev_b = sum(
+                1
+                for q in ev_q
+                if float(by_arm[x][q]["evidence_recall"]) >= 1.0 > float(by_arm[y][q]["evidence_recall"])
+            )
+            ev_c = sum(
+                1
+                for q in ev_q
+                if float(by_arm[x][q]["evidence_recall"]) < 1.0 <= float(by_arm[y][q]["evidence_recall"])
+            )
             return {
                 "n": n,
                 "accuracy_delta_pp": round((acc_x - acc_y) * 100.0, 2),
                 f"{x}_only_correct": b,
                 f"{y}_only_correct": c,
                 "mcnemar_exact_p": round(mcnemar_exact_p(b, c), 6),
+                "evidence_recall_delta_pp": round((ev_x - ev_y) * 100.0, 2),
+                f"{x}_only_full_evidence": ev_b,
+                f"{y}_only_full_evidence": ev_c,
+                "mcnemar_full_evidence_p": round(mcnemar_exact_p(ev_b, ev_c), 6),
             }
 
         entry = {"overall": _pair(qids), "by_category": {}}
@@ -805,12 +880,16 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {o['mean_answer_prompt_tokens']} | {o['mean_retrieval_ms']} |"
         )
     lines += ["", "## Paired Comparisons (exact McNemar)", "",
-              "| Comparison | Delta (pp) | X-only correct | Y-only correct | p-value |",
-              "| :--- | ---: | ---: | ---: | ---: |"]
+              "| Comparison | Acc Delta (pp) | X-only | Y-only | Judge p-value | Recall@K Delta (pp) | Full-Hit X-only | Full-Hit Y-only | Full-Hit p-value |",
+              "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for name, entry in report["pairwise"].items():
         o = entry["overall"]
         vals = [v for k, v in o.items() if k.endswith("_only_correct")]
-        lines.append(f"| `{name}` | {o['accuracy_delta_pp']:+.2f} | {vals[0]} | {vals[1]} | {o['mcnemar_exact_p']:.4g} |")
+        ev_vals = [v for k, v in o.items() if k.endswith("_only_full_evidence")]
+        lines.append(
+            f"| `{name}` | {o['accuracy_delta_pp']:+.2f} | {vals[0]} | {vals[1]} | {o['mcnemar_exact_p']:.4g} "
+            f"| {o['evidence_recall_delta_pp']:+.2f} | {ev_vals[0]} | {ev_vals[1]} | {o['mcnemar_full_evidence_p']:.4g} |"
+        )
     lines += ["", "## By Category (LLM-Judge Accuracy)", "", "| Category | n | " + " | ".join(f"`{a}`" for a in ARMS) + " |",
               "| :--- | ---: | " + " | ".join("---:" for _ in ARMS) + " |"]
     cats = report["arms"][ARMS[0]]["by_category"].keys()
@@ -840,19 +919,27 @@ async def main_async(args: argparse.Namespace) -> None:
     else:
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-    samples = load_conversations(dataset_path)
+    all_samples = list(enumerate(load_conversations(dataset_path)))
+    indexed_samples = all_samples[args.start_conversation :]
     if args.limit_conversations:
-        samples = samples[: args.limit_conversations]
+        indexed_samples = indexed_samples[: args.limit_conversations]
+
+    cache_path = Path(args.embedding_cache) if args.embedding_cache else (out_dir / "embedding_cache.sqlite")
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as http:
         embedder = CachedOllamaEmbedder(
-            args.embed_model, args.ollama_url, out_dir / "embedding_cache.sqlite", http
+            args.embed_model, args.ollama_url, cache_path, http
         )
 
-        print(f"[1/4] Ingestion + retrieval over {len(samples)} conversation(s)...", flush=True)
+        print(
+            f"[1/4] Ingestion + retrieval over {len(indexed_samples)} conversation(s) "
+            f"(indices {[idx for idx, _ in indexed_samples]})...",
+            flush=True,
+        )
         retrievals: list[dict[str, Any]] = []
         ingest_stats: list[dict[str, Any]] = []
-        for conv_idx, sample in enumerate(samples):
+        for conv_idx, sample in indexed_samples:
             recs, stats = await run_retrieval(conv_idx, sample, embedder, args)
             retrievals.extend(recs)
             ingest_stats.append(stats)
@@ -861,13 +948,18 @@ async def main_async(args: argparse.Namespace) -> None:
             "\n".join(json.dumps(r) for r in retrievals) + "\n", encoding="utf-8"
         )
 
-        print(f"[2/4] Answering {len(retrievals)} (question, arm) pairs with {args.answer_model}...", flush=True)
-        await run_answers(retrievals, out_dir / "answers.jsonl", http, args)
-        answers = load_jsonl(out_dir / "answers.jsonl")
+        answers: dict[str, dict[str, Any]] = {}
+        judgments: dict[str, dict[str, Any]] = {}
+        if not args.retrieval_only:
+            print(f"[2/4] Answering {len(retrievals)} (question, arm) pairs with {args.answer_model}...", flush=True)
+            await run_answers(retrievals, out_dir / "answers.jsonl", http, args)
+            answers = load_jsonl(out_dir / "answers.jsonl")
 
-        print(f"[3/4] Judging with {args.judge_model}...", flush=True)
-        await run_judging(retrievals, answers, out_dir / "judgments.jsonl", http, args)
-        judgments = load_jsonl(out_dir / "judgments.jsonl")
+            print(f"[3/4] Judging with {args.judge_model}...", flush=True)
+            await run_judging(retrievals, answers, out_dir / "judgments.jsonl", http, args)
+            judgments = load_jsonl(out_dir / "judgments.jsonl")
+        else:
+            print("[2-3/4] Skipping LLM answering and judging (--retrieval-only).", flush=True)
 
     print("[4/4] Building report...", flush=True)
     report = build_report(manifest, retrievals, answers, judgments, ingest_stats)
@@ -882,13 +974,19 @@ def main() -> None:
     parser.add_argument("--run-name", default="locomo_full")
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
     parser.add_argument("--embed-model", default="nomic-embed-text")
-    parser.add_argument("--answer-model", default="qwen2.5:7b")
-    parser.add_argument("--judge-model", default="qwen2.5:7b")
+    parser.add_argument("--answer-model", default="qwen3:8b")
+    parser.add_argument("--judge-model", default="qwen3:8b")
+    parser.add_argument("--policy-model", default="")
+    parser.add_argument("--extractor-model", default="")
+    parser.add_argument("--think", action="store_true")
+    parser.add_argument("--retrieval-only", action="store_true")
+    parser.add_argument("--embedding-cache", default="")
     parser.add_argument("--top-k", type=int, default=10)
     parser.add_argument("--policy-max-steps", type=int, default=3)
     parser.add_argument("--num-ctx", type=int, default=8192)
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--include-adversarial", action="store_true")
+    parser.add_argument("--start-conversation", type=int, default=0)
     parser.add_argument("--limit-conversations", type=int, default=0)
     parser.add_argument("--limit-questions", type=int, default=0)
     args = parser.parse_args()

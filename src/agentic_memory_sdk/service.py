@@ -148,6 +148,10 @@ class CompositeMemoryService(BaseMemoryService):
         sync_outbox_immediately: bool = True,
         default_extraction_mode: ExtractionMode | str = ExtractionMode.HOT,
         playbook_adapter: PlaybookStoreAdapter | None = None,
+        policy_llm_fn: Any = None,
+        segmenter_llm_fn: Any = None,
+        query_decomposer_llm_fn: Any = None,
+        relevance_filter_llm_fn: Any = None,
     ):
         self.registry = registry_adapter
         self.seed_store = seed_store_adapter
@@ -159,6 +163,10 @@ class CompositeMemoryService(BaseMemoryService):
         self.graph_timeout_sec = graph_timeout_sec
         self.sync_outbox_immediately = sync_outbox_immediately
         self.default_extraction_mode = ExtractionMode(default_extraction_mode)
+        self.policy_llm_fn = policy_llm_fn
+        self.segmenter_llm_fn = segmenter_llm_fn
+        self.query_decomposer_llm_fn = query_decomposer_llm_fn
+        self.relevance_filter_llm_fn = relevance_filter_llm_fn
         if playbook_adapter is not None:
             self.playbook_adapter: PlaybookStoreAdapter = playbook_adapter
         elif isinstance(seed_store_adapter, PlaybookStoreAdapter):
@@ -296,7 +304,8 @@ class CompositeMemoryService(BaseMemoryService):
                     if enriched_abs and enriched_abs != ep.primary_abstraction:
                         ep.primary_abstraction = enriched_abs
                         ep.metadata["primary_abstraction"] = enriched_abs
-                        ep.embedding = await self.embedder.embed(enriched_abs)
+                    if raw_extraction.primary_abstraction.strip():
+                        ep.embedding = await self.embedder.embed(ep.primary_abstraction)
                     if enriched_cues:
                         merged_cues = list(dict.fromkeys([*ep.cue_anchors, *enriched_cues]))[:5]
                         ep.cue_anchors = merged_cues
@@ -500,8 +509,17 @@ class CompositeMemoryService(BaseMemoryService):
                 if cue_list:
                     ep_meta["cue_anchors"] = list(cue_list)
 
-            # Memora Harmonic Indexing: embed the clean Primary Abstraction (keeping full lossless content_text unindexed)
-            vec = await self.embedder.embed(primary_abs if primary_abs else clean_text)
+            # Dual-Fidelity Harmonic Indexing:
+            # 1) Keep full speaker-attributed turn semantics on `ep.embedding` so primary vector search
+            #    never suffers regex-truncation recall loss on conversational turns.
+            # 2) Index concise `primary_abstraction` + `[Entity + Aspect]` `cue_anchors` in `harmonic_cue_anchors`
+            #    so focused sub-facet queries also get noise-free dense vectors.
+            embed_input = (
+                f"{author}: {clean_text}"
+                if author and author.lower() not in ("user", "agent", "assistant", "system", "document_ingestor", "segment_summary")
+                else clean_text
+            )
+            vec = await self.embedder.embed(embed_input)
 
             now_dt = datetime.now(timezone.utc)
             explicit_exp = ep_meta.get("expires_at")
@@ -594,7 +612,7 @@ class CompositeMemoryService(BaseMemoryService):
                 segments = await TopicalConversationSegmenter.segment_turns(
                     turn_dicts,
                     embedder=self.embedder,
-                    segmenter_llm_fn=segmenter_llm_fn,
+                    segmenter_llm_fn=segmenter_llm_fn or self.segmenter_llm_fn,
                 )
                 parent_segments_to_add: list[EpisodicRecord] = []
                 for seg in segments:
@@ -978,13 +996,17 @@ class CompositeMemoryService(BaseMemoryService):
         q_vec = await self.embedder.embed(query)
         retrieval_trace: list[PolicyRetrievalStep] = []
 
+        eff_policy_llm_fn = policy_llm_fn or self.policy_llm_fn
+        eff_decomposer_llm_fn = query_decomposer_llm_fn or self.query_decomposer_llm_fn
+        eff_filter_llm_fn = relevance_filter_llm_fn or self.relevance_filter_llm_fn
+
         # 1. Harmonic Episodic Retrieval (Single-Pass Weighted RRF OR Memora-Control Iterative Policy)
         if strategy == RetrievalStrategy.ITERATIVE_POLICY:
             policy_retriever = MemoraControlPolicyRetriever(
                 seed_store=self.seed_store,
                 embedder=self.embedder,
                 max_steps=max_policy_steps,
-                policy_llm_fn=policy_llm_fn,
+                policy_llm_fn=eff_policy_llm_fn,
             )
             (seeds, matched_playbooks), (episodes, retrieval_trace) = await asyncio.gather(
                 asyncio.gather(
@@ -999,8 +1021,8 @@ class CompositeMemoryService(BaseMemoryService):
                     decompose_query=decompose_query,
                     enable_relevance_filter=enable_relevance_filter,
                     hydrate_parent_segments=hydrate_parent_segments,
-                    query_decomposer_llm_fn=query_decomposer_llm_fn,
-                    relevance_filter_llm_fn=relevance_filter_llm_fn,
+                    query_decomposer_llm_fn=eff_decomposer_llm_fn,
+                    relevance_filter_llm_fn=eff_filter_llm_fn,
                 ),
             )
             # Expand Tier-2 Graph seeds for any RE_QUERY pointer targets or decomposed sub-queries
@@ -1032,7 +1054,7 @@ class CompositeMemoryService(BaseMemoryService):
             if decompose_query:
                 td = _time.perf_counter()
                 plan = await HarmonicQueryDecomposer.decompose(
-                    query, llm_fn=query_decomposer_llm_fn
+                    query, llm_fn=eff_decomposer_llm_fn
                 )
                 retrieval_trace.append(
                     PolicyRetrievalStep(
@@ -1111,7 +1133,7 @@ class CompositeMemoryService(BaseMemoryService):
                     query=query,
                     episodes=episodes,
                     decomposed_plan=plan,
-                    llm_fn=relevance_filter_llm_fn,
+                    llm_fn=eff_filter_llm_fn,
                 )
                 retrieval_trace.append(
                     PolicyRetrievalStep(

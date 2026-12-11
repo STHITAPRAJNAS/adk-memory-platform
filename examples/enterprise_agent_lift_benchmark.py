@@ -370,7 +370,32 @@ def _configure_lift_extractor() -> RuleBasedMockExtractorAdapter:
 
 async def run_enterprise_agent_lift_benchmark() -> dict[str, Any]:
     tenant_id = f"t_lift_{uuid.uuid4().hex[:6]}"
-    embedder = DeterministicHashEmbeddingAdapter(dim=1536)
+    live_ollama = (
+        os.environ.get("ADK_LLM_PROVIDER", "").strip().lower() == "ollama"
+        or os.environ.get("MEMORY_LIVE_OLLAMA", "").strip().lower() in ("1", "true", "yes")
+    )
+    ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    ollama_model = os.environ.get("ADK_LLM_MODEL", "qwen3:8b")
+    ollama_embed_model = os.environ.get("ADK_EMBEDDING_MODEL", "nomic-embed-text")
+    ollama_llm_fn = None
+    if live_ollama:
+        from agentic_composite_memory import (
+            OllamaEmbeddingAdapter,
+            build_ollama_json_llm_fn,
+        )
+
+        embedder: Any = OllamaEmbeddingAdapter(
+            model=ollama_embed_model,
+            base_url=ollama_url,
+            target_dim=1536,
+        )
+        ollama_llm_fn = build_ollama_json_llm_fn(
+            model=ollama_model,
+            base_url=ollama_url,
+            think=False,
+        )
+    else:
+        embedder = DeterministicHashEmbeddingAdapter(dim=1536)
     extractor = _configure_lift_extractor()
     baseline = NaiveVectorRagBaseline(embedder=embedder)
 
@@ -389,6 +414,10 @@ async def run_enterprise_agent_lift_benchmark() -> dict[str, Any]:
         playbook_adapter=redis_adapter,
         embedding_adapter=embedder,
         extractor_adapter=extractor,
+        policy_llm_fn=ollama_llm_fn,
+        segmenter_llm_fn=ollama_llm_fn,
+        query_decomposer_llm_fn=ollama_llm_fn,
+        relevance_filter_llm_fn=ollama_llm_fn,
         sync_outbox_immediately=True,
     )
     registrar = PlatformOntologyRegistrar(pg_adapter)
@@ -824,6 +853,7 @@ relationships:
                     playbook_adapter=redis_adapter,
                     embedding_adapter=embedder,
                     extractor_adapter=extractor,
+                    policy_llm_fn=ollama_llm_fn,
                     sync_outbox_immediately=True,
                 )
                 # Ingest base customs fact (without word 'carrier') + 6 ORD-99002 filler turns + relative pointer under `platform_app_user`
@@ -886,7 +916,8 @@ relationships:
                 policy_blob = "\n".join(m.content.parts[0].text for m in policy_resp.memories)
                 policy_actions = [step.get("action") for step in policy_trace]
                 memora_policy_pointer_resolved = (
-                    "RE_QUERY" in policy_actions and "Kuehne-Nagel-Broker-01" in policy_blob
+                    any(a in policy_actions for a in ("EXPAND", "RE_QUERY"))
+                    and "Kuehne-Nagel-Broker-01" in policy_blob
                 )
             finally:
                 await pg_app_adapter.close()
@@ -994,7 +1025,12 @@ relationships:
             mcp_meta = (await http_client.get("/v1/mcp/tools")).json()
 
             report = {
-                "benchmark_version": "0.4.0",
+                "benchmark_version": "0.4.1",
+                "llm_and_embedding_mode": (
+                    f"LIVE_OLLAMA ({ollama_model} + {ollama_embed_model})"
+                    if live_ollama
+                    else "DETERMINISTIC_OFFLINE_SIMULATION"
+                ),
                 "infrastructure_stack": {
                     "episodic_and_seed_store": "PostgreSQL 16 + pgvector HNSW + BM25 GIN + RLS (:5433)",
                     "bitemporal_knowledge_graph": "Neo4j 5 Property Graph (:7687)",

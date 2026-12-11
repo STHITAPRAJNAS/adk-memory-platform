@@ -96,13 +96,15 @@ Either enable the **built-in multi-replica-safe Sleep-Time Maintenance Worker** 
 3. **Compacts raw session turns** into `[AUTO_SESSION_SUMMARY]` episodes (preserving `pinned_cognitive` records such as `p:UserPreference`, `p:PolicyGuardrail`, and `p:EpisodicLesson`).
 4. **Prunes noisy overflow edges** below `min_overflow_confidence` and **synthesizes Layer-3 `[Dossier: ...]` summaries**.
 
-### 4.3 Tuning Harmonic Retrieval, Memora-Control Policy & Document Ingestion (`v0.4.0`)
-> [!WARNING]
-> **Measure before you rely on Harmonic retrieval.** On the public LoCoMo benchmark, `harmonic_rrf` scored 29.7% and `iterative_policy` 34.9% versus 59.6% for plain flat vector search (n = 1,540, `p < 1e-6`). The zero-LLM `HarmonicDistiller` loses information on conversational text. Validate on a sample of your own data (the [LoCoMo runner](../benchmarks/locomo_ablation.py) is a template) before adopting these modes. See [benchmarks_locomo.md](./benchmarks_locomo.md).
+### 4.3 Tuning Harmonic Retrieval, Memora-Control Policy & Document Ingestion (`v0.4.0`+)
+> [!NOTE]
+> **Empirical Guidance from the Public LoCoMo Benchmark ([benchmarks_locomo.md](./benchmarks_locomo.md)):**
+> - With **`v0.4.1` Dual-Fidelity Harmonic + Okapi BM25** indexing, single-pass `harmonic_rrf` matches `flat_rag` Evidence Recall@10 (`0.638` vs. `0.638` across 1,307 unseen questions, $p = 1.00$) while preserving PII scrubbing, reconciliation, and cue indexing.
+> - **`iterative_policy` (`MemoraControlPolicyRetriever`)** significantly increases **Evidence Recall@10** (`0.660` vs. `0.638`, `+2.17 pp`, 25 wins vs. 1 loss, exact McNemar $p = 10^{-6}$ across 1,307 unseen questions) and **Token F1** (`0.430` vs. `0.414` on `qwen3:8b`), at **+61% prompt tokens** (`1,175` vs. `732`) and higher retrieval latency. On relative-date temporal questions, extra expanded dated turns can distract 7B/8B answerers (`49.3%` vs. `61.2%`); pair `iterative_policy` with `enable_relevance_filter=True` or Tier-2 bi-temporal graph edges for date-sensitive queries.
 
 - **Single-Pass Harmonic RRF vs. Iterative Policy (`retrieval_strategy`)**:
-  - `iterative_policy` beat single-pass `harmonic_rrf` on LoCoMo by +5.2 pp (`p < 1e-6`) at ~66% more answer prompt tokens and ~11x retrieval latency, but both remained well below flat vector search.
-  - The mechanisms are designed for indirect/relative references like *"ORD-99002 uses the same customs agency as ORD-88410"* (`RE_QUERY`) and cross-session cue sharing (`EXPAND`); those mechanisms are verified on synthetic scenarios only, not on public data.
+  - Use `retrieval_strategy="harmonic_rrf"` (default) for fast single-pass recall (~80 ms in-memory, `<15 ms` indexed `pgvector` HNSW).
+  - Use `retrieval_strategy="iterative_policy"` when queries require cross-session cue expansion (`EXPAND`) or indirect/relative pointer dereferencing like *"ORD-99002 uses the same customs agency as ORD-88410"* (`RE_QUERY`), using either the built-in zero-LLM policy or a local/cloud LLM (`build_ollama_json_llm_fn(model="qwen3:8b")`).
 - **Compound Prompts & Noise Filtering**:
   - Enable `decompose_query=True` and `enable_relevance_filter=True` for multi-part user prompts to run parallel Cross-Query Weighted RRF and drop `score == 1` off-topic hits while keeping `p:PolicyGuardrail` rules pinned.
 - **Multi-Topic Chats & Operational Runbooks**:

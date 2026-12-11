@@ -5,16 +5,23 @@ All notable changes to `agentic-composite-memory` will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.1] - 2026-12-11
 
 ### Added
-- **Public LoCoMo paired retrieval ablation (`benchmarks/locomo_ablation.py`, `benchmarks/stats.py`, `docs/benchmarks_locomo.md`)**: Runs the unmodified LoCoMo dataset (SHA-256 verified) with live local Ollama embeddings (`nomic-embed-text`) and an LLM answerer/judge (`qwen2.5:7b`), comparing `flat_rag`, `harmonic_rrf`, and `memora_policy` with Wilson 95% CIs, exact McNemar p-values, token F1, and evidence recall@K. Source-file SHA-256 hashes are frozen per run. Added `tests/test_benchmark_stats.py`.
-
-### Known Issues
-- **`v0.4.0` Harmonic retrieval underperforms plain vector search on LoCoMo**: `flat_rag` 59.6% vs. `harmonic_rrf` 29.7% (−29.9 pp) and `memora_policy` 34.9% (−24.7 pp) over 1,540 paired questions (`p < 1e-6`); evidence recall@10 0.64 vs. 0.20 / 0.25. Root cause: the zero-LLM `HarmonicDistiller` produces lossy primary abstractions and noisy cue anchors on conversational turns, and `v0.4.0` embeds `primary_abstraction` instead of the full turn text (as `v0.3.0` did). Default retrieval is likely a regression versus `v0.3.0` for conversational memory.
+- **Local Ollama `qwen3:8b` Integration Across SDK, Server & Live Docker E2E Suite (`llm_extractors.py`, `server/main.py`, `tests/test_a2a_docker_e2e.py`)**:
+  - Upgraded `OllamaOntologyExtractorAdapter` (default `model="qwen3:8b"`, `think=False`, fast `format="json"` prompt schema avoiding `llama.cpp` nested-`$defs` GBNF compile overhead, `<think>...</think>` reasoning stripping) and exported `build_ollama_json_llm_fn(model="qwen3:8b")`.
+  - Added optional service-level `policy_llm_fn`, `segmenter_llm_fn`, `query_decomposer_llm_fn`, and `relevance_filter_llm_fn` defaults on `CompositeMemoryService` (automatically wired when `ADK_LLM_PROVIDER=ollama`).
+  - Added 4th live Docker E2E test `test_live_docker_postgres_rls_neo4j_redis_with_ollama_qwen3` and `ADK_LLM_PROVIDER=ollama` support in `examples/enterprise_agent_lift_benchmark.py` and `examples/realistic_enterprise_stress_test.py`.
+- **Public LoCoMo Paired Retrieval Ablation (`benchmarks/locomo_ablation.py`, `benchmarks/stats.py`, `docs/benchmarks_locomo.md`, `tests/test_benchmark_stats.py`)**:
+  - Runs the unmodified public LoCoMo dataset (SHA-256 verified) with live Ollama embeddings (`nomic-embed-text`) and LLM answerer/judge (`qwen3:8b` / `qwen2.5:7b`), supporting `--start-conversation` held-out splits, `--retrieval-only`, `--policy-model`, shared SQLite embedding cache, frozen source SHA-256 manifests, Wilson 95% CIs, and exact two-sided McNemar $p$-values.
 
 ### Fixed
-- **Docs: `extraction_mode` value**: README, `docs/api_and_mcp_reference.md`, `docs/architecture_and_ontology_guide.md`, `docs/best_practices_guide.md`, and the MCP `commit_episode` description referenced `"hot_path"` / `ExtractionMode.HOT_PATH`; the actual value is `"hot"` / `ExtractionMode.HOT`. Passing `"hot_path"` raised `ValueError`.
+- **Eliminated `v0.4.0` Zero-LLM Harmonic Retrieval Regression on Conversational Text (`service.py`, `harmonic.py`, `in_memory.py`, `redis_unified.py`, `postgres_pgvector.py`)**:
+  - **Dual-Fidelity Harmonic Indexing**: Preserves full speaker-attributed turn embeddings (`f"{author}: {clean_text}"`) on `ep.embedding` when no explicit LLM `primary_abstraction` is supplied, while continuing to embed explicit LLM `primary_abstraction`s and entity-anchored `cue_anchors`.
+  - **True Okapi BM25 & Cue Hygiene**: Replaced un-weighted stopword-inclusive lexical token overlap with IDF-weighted, length-normalized Okapi BM25 ($k_1 = 1.5, b = 0.75$), expanded conversational pronoun/interjection stopwords in `HarmonicDistiller`, and accelerated `InMemoryUnifiedAdapter` cosine search ~15× via C-level `operator.mul` + precomputed query norms.
+  - **LLM Frontier Alias & Pointer-Resolution Guard (`MemoraControlPolicyRetriever`)**: Added short `F1`/`F2` frontier aliases (eliminating 36-char UUID transcription misses on 7B/8B models) and guarded against premature `STOP` when an explicit relative pointer (`"same X as Y"`) remains unresolved in the working set.
+  - **Held-Out Verification (`conversations 2..9`, `n = 1,307` unseen questions)**: `harmonic_rrf` Evidence Recall@10 improved from `0.1955` (`v0.4.0`) to **`0.6376`** (matching `flat_rag` `0.6384`, $p = 1.00$), and `memora_policy` improved from `0.2508` to **`0.6601`** (`+2.17 pp` over `flat_rag`, 25 full-evidence wins vs. 1 loss, exact McNemar $p = 10^{-6}$). On end-to-end `qwen3:8b` QA (`conversations 2..3`, `n = 351`), `flat_rag` scored `72.36%` (F1 `0.4142`), `harmonic_rrf` `70.09%` (F1 `0.4163`, $p = 0.169$ n.s.), and `memora_policy` `71.51%` (**F1 `0.4302`**, Recall@10 `0.6708`, $p = 0.0156$, single-hop `84.26%` vs. `80.71%`; `+61%` prompt tokens, lower temporal accuracy `49.25%` vs. `61.19%`).
+- **Docs: `extraction_mode` value**: Fixed `"hot_path"` references across docs and MCP `commit_episode` description to actual enum value `"hot"` (`ExtractionMode.HOT`).
 
 ## [0.4.0] - 2026-12-10
 

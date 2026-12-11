@@ -34,12 +34,22 @@ def _align_vector_dim(vec: list[float], target_dim: int | None) -> list[float]:
 
 
 def _extract_json_object(raw_text: str) -> str:
-    """Strips markdown code fences if an LLM wraps JSON output in ```json ... ```."""
-    cleaned = raw_text.strip()
+    """Strips `<think>...</think>` reasoning blocks and markdown code fences from LLM JSON output."""
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.S | re.I).strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
-    return cleaned.strip()
+    else:
+        fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.S)
+        if fence_match:
+            cleaned = fence_match.group(1)
+    cleaned = cleaned.strip()
+    if not cleaned.startswith("{"):
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            cleaned = cleaned[start : end + 1]
+    return cleaned
 
 
 # =============================================================================
@@ -515,26 +525,44 @@ class OllamaEmbeddingAdapter(EmbeddingAdapter):
 class OllamaOntologyExtractorAdapter(OntologyExtractorAdapter):
     """
     Local Ollama Structured Ontology Extractor (`http://127.0.0.1:11434/api/chat`)
-    using Ollama's native JSON schema enforcement (`format=ExtractionPayload.model_json_schema()`)
-    for local open-weight models (`qwen2.5`, `llama3.2`, `mistral`, `gemma2`).
+    for local open-weight models (`qwen3:8b`, `qwen2.5`, `llama3.2`, `mistral`, `gemma2`).
     """
+
+    _COMPACT_JSON_SPEC = (
+        "\nReturn STRICT JSON matching this exact top-level structure:\n"
+        '{"is_ephemeral_chitchat": false, "classification_reason": "", '
+        '"primary_abstraction": "6-10 word entity-anchored summary", '
+        '"cue_anchors": ["Entity key aspect"], '
+        '"entities": [{"canonical_name": "ID", "entity_class": "ClassName", "summary": "atomic summary", "confidence": 0.95, "scope": "domain_shared"}], '
+        '"facts": [{"source_entity": "SrcID", "source_class": "ClassName", "predicate": "PREDICATE", "target_entity": "TgtID", "target_class": "ClassName", "fact_summary": "summary", "confidence": 0.95, "scope": "domain_shared"}]}'
+    )
 
     def __init__(
         self,
-        model: str = "qwen2.5:7b",
+        model: str = "qwen3:8b",
         base_url: str = "http://127.0.0.1:11434",
         http_client: httpx.AsyncClient | None = None,
+        think: bool = False,
+        use_json_schema: bool = False,
+        timeout_sec: float = 120.0,
     ):
         self.model = model
         self.base_url = base_url.rstrip("/")
         self._http = http_client
+        self.think = think
+        self.use_json_schema = use_json_schema
+        self.timeout_sec = timeout_sec
 
     async def extract(self, transcript: str, tbox: CompiledTBox) -> ExtractionPayload:
-        sys_instruction = GeminiOntologyExtractorAdapter.build_tbox_system_instruction(tbox)
-        payload = {
+        sys_instruction = (
+            GeminiOntologyExtractorAdapter.build_tbox_system_instruction(tbox)
+            + self._COMPACT_JSON_SPEC
+        )
+        payload: dict[str, Any] = {
             "model": self.model,
             "stream": False,
-            "format": ExtractionPayload.model_json_schema(),
+            "think": self.think,
+            "format": ExtractionPayload.model_json_schema() if self.use_json_schema else "json",
             "options": {"temperature": 0.0},
             "messages": [
                 {"role": "system", "content": sys_instruction},
@@ -544,11 +572,47 @@ class OllamaOntologyExtractorAdapter(OntologyExtractorAdapter):
         if self._http is not None:
             resp = await self._http.post(f"{self.base_url}/api/chat", json=payload)
         else:
-            async with httpx.AsyncClient(timeout=60.0) as client:
+            async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
                 resp = await client.post(f"{self.base_url}/api/chat", json=payload)
         resp.raise_for_status()
         content = resp.json()["message"]["content"]
         return ExtractionPayload.model_validate_json(_extract_json_object(content))
+
+
+def build_ollama_json_llm_fn(
+    model: str = "qwen3:8b",
+    base_url: str = "http://127.0.0.1:11434",
+    think: bool = False,
+    http_client: httpx.AsyncClient | None = None,
+    timeout_sec: float = 90.0,
+):
+    """
+    Builds an async `Callable[[str], Awaitable[str]]` backed by local Ollama (`qwen3:8b`, etc.)
+    with JSON output mode and `think=False` fast non-thinking inference.
+    Plug directly into `policy_llm_fn`, `segmenter_llm_fn`, `query_decomposer_llm_fn`,
+    or `relevance_filter_llm_fn`.
+    """
+    clean_base = base_url.rstrip("/")
+
+    async def _call(prompt: str) -> str:
+        payload: dict[str, Any] = {
+            "model": model,
+            "stream": False,
+            "think": think,
+            "format": "json",
+            "options": {"temperature": 0.0},
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if http_client is not None:
+            resp = await http_client.post(f"{clean_base}/api/chat", json=payload)
+        else:
+            async with httpx.AsyncClient(timeout=timeout_sec) as client:
+                resp = await client.post(f"{clean_base}/api/chat", json=payload)
+        resp.raise_for_status()
+        raw = str(resp.json().get("message", {}).get("content", ""))
+        return _extract_json_object(raw)
+
+    return _call
 
 
 # =============================================================================

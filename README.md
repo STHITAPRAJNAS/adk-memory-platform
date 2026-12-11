@@ -97,13 +97,13 @@ from agentic_memory_sdk import CompositeMemoryService, RemoteCompositeMemoryServ
    - **Bring-Your-Own-Auth (BYOA), Service-Layer AuthZ, Rate Limiting & Observability (`security.py`)**: Plug in API Gateway / mTLS headers (`custom_request_authenticator`), OIDC/JWKS (`custom_token_verifier`), HS256 JWTs (`MEMORY_JWT_SECRET` `>= 32` bytes), or API keys with service-layer `AuthPrincipal` tenant/app/user enforcement, bounded + Redis-backed `ApiRateLimiter`, `adk-memory migrate-db` schema upgrades, and `GET /v1/metrics` + `GET /metrics` (Prometheus).
    - **Synthetic 6-Category Memory Evaluation Harness (`examples/locomo_longmemeval_harness.py`)**: Lightweight 6-scenario synthetic check covering LoCoMo/LongMemEval-inspired reasoning categories (single-hop, multi-hop, temporal updates, contradiction reconciliation, unanswerable abstention, TTL retention; not the official external datasets), supporting `--mode deterministic`, `--mode gemini`, `--mode openai`, and `--mode ollama`.
 
-8. **Harmonic Memory Representation & Beyond-Memora Retrieval Suite (`v0.4.0`)**:
+8. **Harmonic Memory Representation & Beyond-Memora Retrieval Suite (`v0.4.0`–`v0.4.1`)**:
 
-   > [!WARNING]
-   > **Measured on the public LoCoMo benchmark, the `v0.4.0` Harmonic retrieval modes underperform plain vector search.** With live `nomic-embed-text` embeddings and a `qwen2.5:7b` answerer/judge over 1,540 paired questions: `flat_rag` **59.6%**, `harmonic_rrf` **29.7%** (−29.9 pp), `memora_policy` **34.9%** (−24.7 pp); exact McNemar `p < 1e-6`. The zero-LLM `HarmonicDistiller` produces lossy abstractions and noisy cue anchors on conversational text. Because `v0.4.0` embeds `primary_abstraction` at ingestion and defaults to `retrieval_strategy="harmonic_rrf"`, default retrieval is likely a regression versus `v0.3.0` for conversational memory. Full methodology, per-category results, and limitations: **[docs/benchmarks_locomo.md](./docs/benchmarks_locomo.md)**.
+   > [!NOTE]
+   > **Public LoCoMo Benchmark (`docs/benchmarks_locomo.md`):** On unmodified public LoCoMo (`nomic-embed-text` + `qwen3:8b`), our initial `v0.4.0` zero-LLM distiller lost `-29.9 pp` vs. `flat_rag` (`0.196` vs. `0.644` Evidence Recall@10, $p < 10^{-6}$). The **`v0.4.1` Dual-Fidelity Harmonic Indexing + Okapi BM25** update completely eliminates that collapse on **1,307 unseen held-out questions (`conversations 2..9`)**: `harmonic_rrf` matches `flat_rag` (`0.638` vs. `0.638` Recall@10, $p = 1.00$), and **`memora_policy` reaches `0.660` Recall@10 (`+2.17 pp`, 25 full-evidence wins vs. 1 loss, exact McNemar $p = 10^{-6}$)** and the highest Token F1 (`0.430` vs. `0.414` on `n = 351` `qwen3:8b` end-to-end QA, `71.5%` vs. `72.4%` judge accuracy, $p = 0.743$ n.s.)—at **+61% prompt tokens** and lower temporal-question accuracy (`49.3%` vs. `61.2%`) when `enable_relevance_filter` / Tier-2 graph edges are off. See **[docs/benchmarks_locomo.md](./docs/benchmarks_locomo.md)**.
 
-   - **3-Part Harmonic Memory Decoupling Across All 4 Backends (`InMemory`, `PostgreSQL + pgvector RLS`, `Redis`, `OpenSearch`)**: Separates what is vector-indexed from what is returned to the LLM—only the concise **`primary_abstraction`** (6–10 word entity-anchored topic) and many-to-many **`cue_anchors`** (2–5 word `[Main Entity] + [Key Aspect]` hooks stored in RLS-isolated `harmonic_cue_anchors`) are embedded, while the full high-fidelity `content_text` is preserved unindexed without vector dilution.
-   - **Multi-Channel Weighted RRF (`HarmonicWeightedRRF`, `HarmonicQueryMode`)**: Configurable `query_mode="both"` (`2.0` Primary + `1.0` Cue-to-Memory dereferencing + `1.0` Hybrid Lexical BM25 with `[0, 1]` score normalization), `"primary_only"`, or `"cue_only"`.
+   - **3-Part Dual-Fidelity Harmonic Memory Across All 4 Backends (`InMemory`, `PostgreSQL + pgvector RLS`, `Redis`, `OpenSearch`)**: Preserves full speaker-attributed turn semantics on `ep.embedding` in zero-LLM mode (or embeds explicit LLM `primary_abstraction` when provided) alongside many-to-many **`cue_anchors`** (2–5 word `[Main Entity] + [Key Aspect]` hooks stored in RLS-isolated `harmonic_cue_anchors`) and lossless `content_text`.
+   - **Multi-Channel Weighted RRF (`HarmonicWeightedRRF`, `HarmonicQueryMode`)**: Configurable `query_mode="both"` (`2.5` Primary + `1.0` Cue-to-Memory dereferencing + `0.8` IDF-weighted Okapi BM25 with `[0, 1]` score normalization), `"primary_only"`, or `"cue_only"`.
    - **Cue-Graph Frontier Expander & Memora-Control Policy Loop (`HarmonicFrontierExpander`, `MemoraControlPolicyRetriever`)**: Set `retrieval_strategy="iterative_policy"` on `search_memory()` / `search_memory_with_trace()`, `POST /v1/memory/search`, or MCP `recall_context` to run multi-step `INIT_RETRIEVE -> EXPAND | RE_QUERY | STOP` reasoning—traversing shared cue anchors across sessions (`EXPAND`), resolving relative/pointer facts like *"ORD-99002 uses the same agency as ORD-88410"* (`RE_QUERY`), and returning a step-by-step `retrieval_trace` (supports both zero-LLM deterministic heuristics and pluggable `policy_llm_fn` controllers).
    - **Topical Conversation Segmentation (`TopicalConversationSegmenter`, `segment_topically=True`, `hydrate_parent_segments=True`)**: Splits multi-topic chats at discourse transitions, temporal gaps, and semantic shifts into coherent multi-turn parent episodes bidirectionally linked to atomic turn memories.
    - **Pre-Retrieval Multi-Query Decomposition (`decompose_query=True`) & Post-Retrieval 1–3 Relevance Filter (`enable_relevance_filter=True`)**: Runs parallel Cross-Query Weighted RRF across compound questions and prunes `score == 1` off-topic noise while pinning active `p:PolicyGuardrail` safety rules.
@@ -291,21 +291,21 @@ You can test the full multi-backend platform locally using the included [`docker
 # 1. Start PostgreSQL 16 (pgvector + RLS), Neo4j 5, and Redis 7
 docker compose up -d --wait
 
-# 2. Run the standalone unit & security regression test suite (22 tests)
-uv run --extra dev pytest tests/test_composite_memory_platform.py -v
+# 2. Run the standalone unit & statistical regression test suite (24 tests)
+uv run --extra dev pytest tests/test_composite_memory_platform.py tests/test_benchmark_stats.py -v
 
-# 3. Run the live Docker + Multi-Agent Google ADK A2A E2E suite
+# 3. Run the live Docker + Multi-Agent Google ADK A2A + Ollama qwen3:8b E2E suite (4 tests)
 uv run --extra dev pytest tests/test_a2a_docker_e2e.py -v -s
 
 # 4. Run the 4-Agent Omnichannel Retail Suite & 3 Consumption Patterns (SDK, FastAPI, MCP) Demo
 uv run python examples/retail_omnichannel_suite.py
 uv run python examples/three_consumption_patterns_demo.py
 
-# 5. Run the 5-Agent Enterprise Stress & Maturity Benchmark against live Docker
-uv run python examples/realistic_enterprise_stress_test.py
+# 5. Run the 5-Agent Enterprise Stress & Maturity Benchmark against live Docker (supports ADK_LLM_PROVIDER=ollama)
+ADK_LLM_PROVIDER=ollama ADK_LLM_MODEL=qwen3:8b uv run python examples/realistic_enterprise_stress_test.py
 
-# 6. Run the Head-to-Head A/B Enterprise Agent Lift Benchmark (ADK + LangGraph + FastAPI + MCP 2026-07-28)
-uv run python examples/enterprise_agent_lift_benchmark.py
+# 6. Run the Head-to-Head A/B Enterprise Agent Lift Benchmark (ADK + LangGraph + FastAPI + MCP 2026-07-28 + Ollama qwen3:8b)
+ADK_LLM_PROVIDER=ollama ADK_LLM_MODEL=qwen3:8b uv run python examples/enterprise_agent_lift_benchmark.py
 
 # 7. Test the published PyPI package in an isolated environment against live Docker
 uv run --isolated --no-project --refresh --with "agentic-composite-memory[all]" \

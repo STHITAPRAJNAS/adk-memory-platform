@@ -294,6 +294,10 @@ async def run_realistic_enterprise_maturity_benchmark(
     """
     api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
     live_gemini = bool(api_key)
+    live_ollama = (
+        os.environ.get("ADK_LLM_PROVIDER", "").strip().lower() == "ollama"
+        or os.environ.get("MEMORY_LIVE_OLLAMA", "").strip().lower() in ("1", "true", "yes")
+    )
 
     if live_gemini:
         embedder = GeminiEmbeddingAdapter(
@@ -304,6 +308,20 @@ async def run_realistic_enterprise_maturity_benchmark(
         extractor = GeminiOntologyExtractorAdapter(
             model=os.environ.get("ADK_LLM_MODEL", "gemini-2.5-flash"),
             api_key=api_key,
+        )
+    elif live_ollama:
+        from agentic_memory_sdk import OllamaEmbeddingAdapter, OllamaOntologyExtractorAdapter
+
+        ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+        embedder = OllamaEmbeddingAdapter(
+            model=os.environ.get("ADK_EMBEDDING_MODEL", "nomic-embed-text"),
+            base_url=ollama_url,
+            target_dim=1536,
+        )
+        extractor = OllamaOntologyExtractorAdapter(
+            model=os.environ.get("ADK_LLM_MODEL", "qwen3:8b"),
+            base_url=ollama_url,
+            think=False,
         )
     else:
         embedder = DeterministicHashEmbeddingAdapter(dim=1536)
@@ -596,8 +614,24 @@ async def run_realistic_enterprise_maturity_benchmark(
         )
 
         report = {
-            "llm_mode": "LIVE_GEMINI_2_5_FLASH" if live_gemini else "DETERMINISTIC_ENTERPRISE_SIMULATION",
-            "embedding_model": "text-embedding-004 (1536d)" if live_gemini else "DeterministicHashEmbeddingAdapter (1536d)",
+            "llm_mode": (
+                "LIVE_GEMINI_2_5_FLASH"
+                if live_gemini
+                else (
+                    f"LIVE_OLLAMA_{os.environ.get('ADK_LLM_MODEL', 'qwen3:8b')}"
+                    if live_ollama
+                    else "DETERMINISTIC_ENTERPRISE_SIMULATION"
+                )
+            ),
+            "embedding_model": (
+                "text-embedding-004 (1536d)"
+                if live_gemini
+                else (
+                    f"{os.environ.get('ADK_EMBEDDING_MODEL', 'nomic-embed-text')} (1536d)"
+                    if live_ollama
+                    else "DeterministicHashEmbeddingAdapter (1536d)"
+                )
+            ),
             "latency_benchmarks_ms": {
                 k: round(statistics.mean(v), 2) if v else 0.0
                 for k, v in latencies_ms.items()

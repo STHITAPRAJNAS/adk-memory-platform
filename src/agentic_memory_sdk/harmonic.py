@@ -70,11 +70,11 @@ Choose ONLY one action:
 - STOP: Working Set (W) already contains sufficient information to answer UserQuestion, or neither F nor re-querying can add missing facts.
 
 Rules:
-1. Prefer STOP when W is sufficient.
-2. Prefer EXPAND over RE_QUERY whenever Frontier (F) has relevant candidates (expansion is cheaper than re-querying).
+1. Choose STOP ONLY when W directly answers every part of UserQuestion with concrete values. An unresolved relative/pointer statement (e.g., "A uses the same X as B" when B's actual X is not yet in W) is NEVER sufficient: EXPAND a candidate in F that mentions B, or RE_QUERY for "B X" if B is not in F.
+2. Prefer EXPAND over RE_QUERY whenever Frontier (F) already contains the needed candidate (use the candidate's short ID like "F1" in `frontier_ids`).
 3. Never repeat a query already listed in RunningHistory.
 4. Output STRICT JSON matching:
-{{"action": "EXPAND" | "RE_QUERY" | "STOP", "reason": "one sentence", "confidence": 0.0-1.0, "frontier_ids": ["id1"], "new_query": ""}}
+{{"action": "EXPAND" | "RE_QUERY" | "STOP", "reason": "one sentence", "confidence": 0.0-1.0, "frontier_ids": ["F1"], "new_query": ""}}
 
 UserQuestion: {user_question}
 CurrentQuery: {current_query}
@@ -176,9 +176,99 @@ class HarmonicDistiller:
             "them",
             "his",
             "her",
+            "hers",
+            "him",
+            "he",
+            "she",
+            "it",
             "its",
             "our",
+            "ours",
             "your",
+            "yours",
+            "you",
+            "me",
+            "my",
+            "mine",
+            "we",
+            "us",
+            "to",
+            "in",
+            "on",
+            "at",
+            "by",
+            "of",
+            "as",
+            "so",
+            "up",
+            "out",
+            "no",
+            "not",
+            "all",
+            "any",
+            "hey",
+            "hi",
+            "hello",
+            "wow",
+            "yeah",
+            "yep",
+            "nope",
+            "cool",
+            "good",
+            "great",
+            "nice",
+            "awesome",
+            "thanks",
+            "thank",
+            "oh",
+            "ah",
+            "haha",
+            "lol",
+            "well",
+            "sure",
+            "okay",
+            "ok",
+            "anything",
+            "something",
+            "nothing",
+            "everything",
+        }
+    )
+    _NON_ENTITY_WORDS = frozenset(
+        {
+            "policy",
+            "guardrail",
+            "lesson",
+            "hypothesis",
+            "pending",
+            "completed",
+            "routine",
+            "hey",
+            "hi",
+            "hello",
+            "wow",
+            "yeah",
+            "yep",
+            "cool",
+            "good",
+            "great",
+            "nice",
+            "awesome",
+            "thanks",
+            "thank",
+            "love",
+            "happy",
+            "glad",
+            "sorry",
+            "sure",
+            "well",
+            "also",
+            "just",
+            "today",
+            "yesterday",
+            "tomorrow",
+            "yes",
+            "no",
         }
     )
     # Explicit identifier tokens like ORD-88410, FC-Dallas-03, payment-router-01, Project Nexus
@@ -214,9 +304,18 @@ class HarmonicDistiller:
 
         for m in cls._ID_TOKEN_RE.finditer(text):
             cand = m.group(0).strip()
-            if cand.lower() in cls._STOPWORDS or len(cand) < 3:
-                continue
-            if cand.lower() in {"policy", "guardrail", "lesson", "hypothesis", "pending", "completed", "routine"}:
+            # Strip leading conversational interjections from multi-word capitalized matches ("Hey Mel" -> "Mel")
+            parts = cand.split()
+            while parts and (
+                parts[0].lower() in cls._STOPWORDS or parts[0].lower() in cls._NON_ENTITY_WORDS
+            ):
+                parts.pop(0)
+            while parts and (
+                parts[-1].lower() in cls._STOPWORDS or parts[-1].lower() in cls._NON_ENTITY_WORDS
+            ):
+                parts.pop()
+            cand = " ".join(parts).strip()
+            if not cand or cand.lower() in cls._STOPWORDS or cand.lower() in cls._NON_ENTITY_WORDS or len(cand) < 3:
                 continue
             if cand not in anchors:
                 anchors.append(cand)
@@ -350,11 +449,9 @@ class HarmonicDistiller:
                 continue
             if ent_prefix:
                 cue_cand = f"{ent_prefix} {' '.join(chosen)}"
-            elif len(chosen) >= 2:
-                cue_cand = " ".join(chosen[:4])
-            else:
-                continue
-            raw_cues.append(cue_cand)
+                raw_cues.append(cue_cand)
+            elif payload is not None and len(chosen) >= 2:
+                raw_cues.append(" ".join(chosen[:4]))
 
         # Pair secondary entities with key aspect words for cross-entity bridging
         for sec_ent in anchors[1:3]:
@@ -517,12 +614,12 @@ class HarmonicWeightedRRF:
 
         if query_mode == HarmonicQueryMode.PRIMARY_ONLY:
             channels = [primary_eps, hybrid_eps] if hybrid_eps else [primary_eps]
-            weights = [2.0, 1.0] if hybrid_eps else [2.0]
+            weights = [2.5, 0.8] if hybrid_eps else [2.5]
         elif query_mode == HarmonicQueryMode.CUE_ONLY:
             return cls._filter_active(cue_eps)[:limit]
         else:
             channels = [primary_eps, cue_eps, hybrid_eps]
-            weights = [2.0, 1.0, 1.0]
+            weights = [2.5, 1.0, 0.8]
 
         merged = cls.merge(channels, weights=weights)
         return cls._filter_active(merged)[:limit]
@@ -836,15 +933,28 @@ class MemoraControlPolicyRetriever:
         return "\n".join(lines)
 
     @staticmethod
-    def _format_frontier(frontier: dict[str, EpisodicRecord]) -> str:
+    def _format_frontier_with_aliases(
+        frontier: dict[str, EpisodicRecord],
+    ) -> tuple[str, dict[str, str]]:
         if not frontier:
-            return "(empty - no expansion candidates)"
+            return "(empty - no expansion candidates)", {}
         lines = []
-        for eid, ep in frontier.items():
+        alias_to_id: dict[str, str] = {}
+        for idx, (eid, ep) in enumerate(frontier.items(), start=1):
+            short_id = f"F{idx}"
+            alias_to_id[short_id] = eid
+            alias_to_id[short_id.lower()] = eid
+            alias_to_id[str(idx)] = eid
+            alias_to_id[eid] = eid
             abs_tag = ep.primary_abstraction or ep.metadata.get("primary_abstraction") or "candidate"
-            snippet = ep.content_text[:110] + ("..." if len(ep.content_text) > 110 else "")
-            lines.append(f"- [{eid}] {abs_tag}: {snippet}")
-        return "\n".join(lines)
+            snippet = ep.content_text[:130] + ("..." if len(ep.content_text) > 130 else "")
+            lines.append(f"- [{short_id}] ({eid}) {abs_tag}: {snippet}")
+        return "\n".join(lines), alias_to_id
+
+    @staticmethod
+    def _format_frontier(frontier: dict[str, EpisodicRecord]) -> str:
+        text, _ = MemoraControlPolicyRetriever._format_frontier_with_aliases(frontier)
+        return text
 
     @classmethod
     def _decide_heuristic(
@@ -973,13 +1083,14 @@ class MemoraControlPolicyRetriever:
         queried_history: set[str],
     ) -> PolicyRetrievalDecision:
         if self.policy_llm_fn is not None:
+            frontier_text, alias_map = self._format_frontier_with_aliases(frontier)
             prompt = MEMORA_CONTROL_POLICY_PROMPT.format(
                 user_question=user_question,
                 current_query=current_query,
                 step=step,
                 max_steps=self.max_steps,
                 working_set_summary=self._format_working_set(working_set),
-                frontier_summary=self._format_frontier(frontier),
+                frontier_summary=frontier_text,
                 trace_summary="\n".join(
                     f"Step {t.step}: {t.action} (query='{t.query}', W={t.working_set_count}, F={t.frontier_size}) - {t.reason}"
                     for t in trace
@@ -999,9 +1110,23 @@ class MemoraControlPolicyRetriever:
                 parsed = dict(raw)
             decision = PolicyRetrievalDecision.model_validate(parsed)
             if decision.action == "EXPAND":
-                valid_ids = [fid for fid in decision.frontier_ids if fid in frontier]
+                valid_ids: list[str] = []
+                for fid in decision.frontier_ids:
+                    key = str(fid).strip().strip("[]()")
+                    mapped = alias_map.get(key) or alias_map.get(key.lower())
+                    if mapped and mapped in frontier and mapped not in valid_ids:
+                        valid_ids.append(mapped)
                 if not valid_ids and frontier:
-                    valid_ids = [next(iter(frontier.keys()))]
+                    heur = self._decide_heuristic(
+                        user_question=user_question,
+                        working_set=working_set,
+                        frontier=frontier,
+                        queried_history=queried_history,
+                    )
+                    if heur.action == "EXPAND" and heur.frontier_ids:
+                        valid_ids = [fid for fid in heur.frontier_ids if fid in frontier]
+                    else:
+                        valid_ids = [next(iter(frontier.keys()))]
                 decision.frontier_ids = valid_ids
             elif decision.action == "RE_QUERY":
                 norm_nq = " ".join(decision.new_query.strip().lower().split())
@@ -1011,6 +1136,15 @@ class MemoraControlPolicyRetriever:
                         confidence=0.80,
                         reason="Avoided duplicate or empty RE_QUERY",
                     )
+            elif decision.action == "STOP":
+                heur = self._decide_heuristic(
+                    user_question=user_question,
+                    working_set=working_set,
+                    frontier=frontier,
+                    queried_history=queried_history,
+                )
+                if "pointer" in heur.reason.lower():
+                    return heur
             return decision
 
         return self._decide_heuristic(
