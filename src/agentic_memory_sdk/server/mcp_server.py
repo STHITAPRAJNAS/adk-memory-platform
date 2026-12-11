@@ -636,7 +636,7 @@ def create_mcp_server(
         title="Commit Interaction Episode",
         description=(
             "Ingest an agent/user interaction into Episodic Memory and extract TBox-validated "
-            "entities and bi-temporal facts (supports `extraction_mode='hot_path'|'sleep_time'`)."
+            "entities and bi-temporal facts (supports `extraction_mode='hot'|'sleep_time'`)."
         ),
         annotations=_ann(
             "Commit Interaction Episode",

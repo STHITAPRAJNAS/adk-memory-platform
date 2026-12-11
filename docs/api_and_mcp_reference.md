@@ -203,14 +203,14 @@ Registers an agent application's `AppMemoryManifest`, compiling its `CompiledTBo
 ### 3.3 Data Plane: Ingest, 3-Tier Recall, Traces, Playbooks & Maintenance
 
 #### `POST /v1/memory/events`
-Ingests conversation turns into Tier-1 Harmonic Episodic Memory (`PIIScrubber` + `SmartMemoryClassifier`), optionally grouping multi-turn conversations into coherent topical episodes (`segment_topically=true`), and triggers either immediate (`"hot_path"`) or deferred (`"sleep_time"`) ontology extraction.
-- **`RemoteCompositeMemoryService` method**: `await client.add_events_to_memory(app_name, user_id, events, session_id=..., extraction_mode="hot_path", segment_topically=False)`
+Ingests conversation turns into Tier-1 Harmonic Episodic Memory (`PIIScrubber` + `SmartMemoryClassifier`), optionally grouping multi-turn conversations into coherent topical episodes (`segment_topically=true`), and triggers either immediate (`"hot"`) or deferred (`"sleep_time"`) ontology extraction.
+- **`RemoteCompositeMemoryService` method**: `await client.add_events_to_memory(app_name, user_id, events, session_id=..., extraction_mode="hot", segment_topically=False)`
 ```json
 {
   "app_name": "nordstrom_global:order_concierge",
   "user_id": "shopper_maya_lin",
   "session_id": "chat_session_101",
-  "extraction_mode": "hot_path",
+  "extraction_mode": "hot",
   "segment_topically": true,
   "events": [
     {

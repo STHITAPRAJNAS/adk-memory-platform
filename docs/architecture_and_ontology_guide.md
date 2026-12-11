@@ -99,7 +99,7 @@ flowchart TD
 ## 4. Hot-Path vs. Sleep-Time Batch Extraction (`ExtractionMode`)
 
 Enterprise agents have different latency/cost profiles:
-- **`ExtractionMode.HOT_PATH` (Default)**:
+- **`ExtractionMode.HOT` (Default)**:
   - Extracts entities and bi-temporal facts immediately during `add_events_to_memory()` (or asynchronously via `non_blocking_memory_commit_callback` after the agent responds).
 - **`ExtractionMode.SLEEP_TIME` (`defer_extraction=True`)**:
   - Hot turns only scrub PII, compute the turn embedding, and write the raw `EpisodicRecord` (`extraction_pending=True`) to PostgreSQL/Redis in **<10ms with zero LLM extraction cost**.

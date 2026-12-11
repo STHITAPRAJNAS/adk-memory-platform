@@ -85,9 +85,9 @@ This is the most important modeling decision for **Bi-Temporal Conflict Resoluti
 | Mode | Turn Write Latency | When to Use |
 | :--- | :---: | :--- |
 | **`ExtractionMode.SLEEP_TIME`** (`defer_extraction=True`) | **`~5–12 ms`** | High-throughput user-facing chat turns, voice agents, or streaming conversations where sub-15ms response time is critical and graph extraction can happen asynchronously in the background. |
-| **`ExtractionMode.HOT_PATH`** (`defer_extraction=False`) | **`~150–800 ms`** *(LLM dependent)* | Critical state-mutation turns (e.g., incident mitigation commands, order rerouting, tier upgrades) where the very next turn or a sibling A2A agent immediately needs the updated bi-temporal graph edge. |
+| **`ExtractionMode.HOT`** (`defer_extraction=False`) | **`~150–800 ms`** *(LLM dependent)* | Critical state-mutation turns (e.g., incident mitigation commands, order rerouting, tier upgrades) where the very next turn or a sibling A2A agent immediately needs the updated bi-temporal graph edge. |
 
-> **Tip**: Even if your service defaults to `ExtractionMode.HOT_PATH`, any caller can override `extraction_mode="sleep_time"` (or `"hot_path"`) **per turn** in `add_events_to_memory()`, `POST /v1/memory/events`, or the MCP `commit_episode` tool.
+> **Tip**: Even if your service defaults to `ExtractionMode.HOT`, any caller can override `extraction_mode="sleep_time"` (or `"hot"`) **per turn** in `add_events_to_memory()`, `POST /v1/memory/events`, or the MCP `commit_episode` tool.
 
 ### 4.2 Running `run_memory_maintenance()` in Production
 Either enable the **built-in multi-replica-safe Sleep-Time Maintenance Worker** (`adk-memory serve-api --enable-maintenance-worker --maintenance-interval-sec 300`, coordinated via PostgreSQL `pg_try_advisory_lock`) or trigger `POST /v1/maintenance/run` (requires `PLATFORM_ADMIN` with `tenant_id="*"`) via an external Kubernetes `CronJob` every **5–15 minutes**:
@@ -97,9 +97,12 @@ Either enable the **built-in multi-replica-safe Sleep-Time Maintenance Worker** 
 4. **Prunes noisy overflow edges** below `min_overflow_confidence` and **synthesizes Layer-3 `[Dossier: ...]` summaries**.
 
 ### 4.3 Tuning Harmonic Retrieval, Memora-Control Policy & Document Ingestion (`v0.4.0`)
+> [!WARNING]
+> **Measure before you rely on Harmonic retrieval.** On the public LoCoMo benchmark, `harmonic_rrf` scored 29.7% and `iterative_policy` 34.9% versus 59.6% for plain flat vector search (n = 1,540, `p < 1e-6`). The zero-LLM `HarmonicDistiller` loses information on conversational text. Validate on a sample of your own data (the [LoCoMo runner](../benchmarks/locomo_ablation.py) is a template) before adopting these modes. See [benchmarks_locomo.md](./benchmarks_locomo.md).
+
 - **Single-Pass Harmonic RRF vs. Iterative Policy (`retrieval_strategy`)**:
-  - Keep `retrieval_strategy="harmonic_rrf"` (`query_mode="both"`) for low-latency (`<50ms`) direct lookups.
-  - Enable `retrieval_strategy="iterative_policy"` (`max_policy_steps=3`) when queries span multiple sessions via shared cue anchors (`EXPAND`) or involve indirect/relative references like *"ORD-99002 uses the same customs agency as ORD-88410"* (`RE_QUERY`).
+  - `iterative_policy` beat single-pass `harmonic_rrf` on LoCoMo by +5.2 pp (`p < 1e-6`) at ~66% more answer prompt tokens and ~11x retrieval latency, but both remained well below flat vector search.
+  - The mechanisms are designed for indirect/relative references like *"ORD-99002 uses the same customs agency as ORD-88410"* (`RE_QUERY`) and cross-session cue sharing (`EXPAND`); those mechanisms are verified on synthetic scenarios only, not on public data.
 - **Compound Prompts & Noise Filtering**:
   - Enable `decompose_query=True` and `enable_relevance_filter=True` for multi-part user prompts to run parallel Cross-Query Weighted RRF and drop `score == 1` off-topic hits while keeping `p:PolicyGuardrail` rules pinned.
 - **Multi-Topic Chats & Operational Runbooks**:

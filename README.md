@@ -17,6 +17,7 @@ An enterprise-grade, **domain-agnostic**, multi-tenant **Composite Memory SDK, F
 - **[Real-World Usage, Retail/SRE Domain Suites & The 3 Agent Consumption Patterns (SDK, FastAPI, MCP)](./docs/real_world_usage_and_recipes.md)**
 - **[FastAPI REST, MCP Protocol (`2026-07-28` / `2025-11-25`) & CLI Reference](./docs/api_and_mcp_reference.md)**
 - **[Local Setup, Docker Stack & PyPI Testing Guide](./docs/local_setup_and_testing.md)**
+- **[LoCoMo Public Benchmark: Flat RAG vs. Harmonic RRF vs. Memora-Control Policy](./docs/benchmarks_locomo.md)**
 - **[PostgreSQL RLS + `pgvector` HNSW Partitioned DDL](./docs/sql/001_postgres_rls_and_partitions.sql)**
 
 ---
@@ -76,7 +77,7 @@ from agentic_memory_sdk import CompositeMemoryService, RemoteCompositeMemoryServ
    - **Tier 3 (Procedural Reasoning Traces & Playbooks)**: Records agent tool-call trajectories and caches high-reward reusable workflows (`[MATCHED_PROCEDURAL_PLAYBOOKS]`).
 
 3. **Hot-Path vs. Sleep-Time Batch Extraction (`ExtractionMode`)**:
-   - `ExtractionMode.HOT_PATH`: Immediate LLM/rule ontology extraction on every turn.
+   - `ExtractionMode.HOT`: Immediate LLM/rule ontology extraction on every turn.
    - `ExtractionMode.SLEEP_TIME`: Sub-10ms raw episodic write on the hot path, with background batch ontology extraction, session compaction (`[AUTO_SESSION_SUMMARY]`), and Layer-3 Entity Dossier synthesis (`[Dossier: ...]`) during `run_memory_maintenance()`.
 
 4. **Independent Per-Port or Single-Stack Database Adapters + Cloud Auth**:
@@ -97,6 +98,10 @@ from agentic_memory_sdk import CompositeMemoryService, RemoteCompositeMemoryServ
    - **Synthetic 6-Category Memory Evaluation Harness (`examples/locomo_longmemeval_harness.py`)**: Lightweight 6-scenario synthetic check covering LoCoMo/LongMemEval-inspired reasoning categories (single-hop, multi-hop, temporal updates, contradiction reconciliation, unanswerable abstention, TTL retention; not the official external datasets), supporting `--mode deterministic`, `--mode gemini`, `--mode openai`, and `--mode ollama`.
 
 8. **Harmonic Memory Representation & Beyond-Memora Retrieval Suite (`v0.4.0`)**:
+
+   > [!WARNING]
+   > **Measured on the public LoCoMo benchmark, the `v0.4.0` Harmonic retrieval modes underperform plain vector search.** With live `nomic-embed-text` embeddings and a `qwen2.5:7b` answerer/judge over 1,540 paired questions: `flat_rag` **59.6%**, `harmonic_rrf` **29.7%** (−29.9 pp), `memora_policy` **34.9%** (−24.7 pp); exact McNemar `p < 1e-6`. The zero-LLM `HarmonicDistiller` produces lossy abstractions and noisy cue anchors on conversational text. Because `v0.4.0` embeds `primary_abstraction` at ingestion and defaults to `retrieval_strategy="harmonic_rrf"`, default retrieval is likely a regression versus `v0.3.0` for conversational memory. Full methodology, per-category results, and limitations: **[docs/benchmarks_locomo.md](./docs/benchmarks_locomo.md)**.
+
    - **3-Part Harmonic Memory Decoupling Across All 4 Backends (`InMemory`, `PostgreSQL + pgvector RLS`, `Redis`, `OpenSearch`)**: Separates what is vector-indexed from what is returned to the LLM—only the concise **`primary_abstraction`** (6–10 word entity-anchored topic) and many-to-many **`cue_anchors`** (2–5 word `[Main Entity] + [Key Aspect]` hooks stored in RLS-isolated `harmonic_cue_anchors`) are embedded, while the full high-fidelity `content_text` is preserved unindexed without vector dilution.
    - **Multi-Channel Weighted RRF (`HarmonicWeightedRRF`, `HarmonicQueryMode`)**: Configurable `query_mode="both"` (`2.0` Primary + `1.0` Cue-to-Memory dereferencing + `1.0` Hybrid Lexical BM25 with `[0, 1]` score normalization), `"primary_only"`, or `"cue_only"`.
    - **Cue-Graph Frontier Expander & Memora-Control Policy Loop (`HarmonicFrontierExpander`, `MemoraControlPolicyRetriever`)**: Set `retrieval_strategy="iterative_policy"` on `search_memory()` / `search_memory_with_trace()`, `POST /v1/memory/search`, or MCP `recall_context` to run multi-step `INIT_RETRIEVE -> EXPAND | RE_QUERY | STOP` reasoning—traversing shared cue anchors across sessions (`EXPAND`), resolving relative/pointer facts like *"ORD-99002 uses the same agency as ORD-88410"* (`RE_QUERY`), and returning a step-by-step `retrieval_trace` (supports both zero-LLM deterministic heuristics and pluggable `policy_llm_fn` controllers).

@@ -5,6 +5,17 @@ All notable changes to `agentic-composite-memory` will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Public LoCoMo paired retrieval ablation (`benchmarks/locomo_ablation.py`, `benchmarks/stats.py`, `docs/benchmarks_locomo.md`)**: Runs the unmodified LoCoMo dataset (SHA-256 verified) with live local Ollama embeddings (`nomic-embed-text`) and an LLM answerer/judge (`qwen2.5:7b`), comparing `flat_rag`, `harmonic_rrf`, and `memora_policy` with Wilson 95% CIs, exact McNemar p-values, token F1, and evidence recall@K. Source-file SHA-256 hashes are frozen per run. Added `tests/test_benchmark_stats.py`.
+
+### Known Issues
+- **`v0.4.0` Harmonic retrieval underperforms plain vector search on LoCoMo**: `flat_rag` 59.6% vs. `harmonic_rrf` 29.7% (−29.9 pp) and `memora_policy` 34.9% (−24.7 pp) over 1,540 paired questions (`p < 1e-6`); evidence recall@10 0.64 vs. 0.20 / 0.25. Root cause: the zero-LLM `HarmonicDistiller` produces lossy primary abstractions and noisy cue anchors on conversational turns, and `v0.4.0` embeds `primary_abstraction` instead of the full turn text (as `v0.3.0` did). Default retrieval is likely a regression versus `v0.3.0` for conversational memory.
+
+### Fixed
+- **Docs: `extraction_mode` value**: README, `docs/api_and_mcp_reference.md`, `docs/architecture_and_ontology_guide.md`, `docs/best_practices_guide.md`, and the MCP `commit_episode` description referenced `"hot_path"` / `ExtractionMode.HOT_PATH`; the actual value is `"hot"` / `ExtractionMode.HOT`. Passing `"hot_path"` raised `ValueError`.
+
 ## [0.4.0] - 2026-12-10
 
 ### Added

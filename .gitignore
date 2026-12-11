@@ -37,3 +37,8 @@ Thumbs.db
 .adk/
 *.db
 
+# Public benchmark datasets (downloaded + SHA-256 verified at runtime; CC BY-NC licensed) & caches
+benchmarks/data/
+benchmarks/results/**/embedding_cache.sqlite
+benchmarks/results/**/*.jsonl
+

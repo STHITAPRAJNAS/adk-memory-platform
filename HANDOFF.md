@@ -1,17 +1,17 @@
 # Session Handoff — `adk-memory-platform`
 
-1. **Last Updated**: 2026-12-10 14:28 EST (`Windows`)
+1. **Last Updated**: 2026-12-11 01:10 EST (`Windows`)
 2. **Current Goal & Status**:
-   - **Releasing `v0.4.0`**: Implemented and verified the complete Microsoft Research **Memora** Harmonic Memory Representation & Memora-Control Iterative Policy Retrieval **plus 5 beyond-Memora upgrades**:
-     1. **4-Backend Harmonic Representation (`InMemory`, `PostgreSQL + pgvector` fail-closed RLS `harmonic_cue_anchors`, `RedisUnifiedAdapter`, `OpenSearchSeedAdapter`)**: Decouples embedded 6–10 word `primary_abstraction` and 2–5 word many-to-many `cue_anchors` from lossless unindexed `content_text`.
-     2. **Multi-Channel Weighted RRF (`2.0:1.0:1.0`), Cue-Graph Frontier Expander (with Relaxed Frontier & parent/child segment links), and Memora-Control Policy Loop (`INIT_RETRIEVE -> EXPAND | RE_QUERY | STOP`)**.
-     3. **Topical Conversation Segmentation (`TopicalConversationSegmenter`, `segment_topically=True`, `hydrate_parent_segments=True`)** with 100%-coverage LLM index auto-repair.
-     4. **Pre-Retrieval Multi-Query & Exact-Phrase Decomposition (`HarmonicQueryDecomposer`, `decompose_query=True`)** + **Post-Retrieval 1–3 Relevance Filter (`HarmonicRelevanceFilter`, `enable_relevance_filter=True`)** with `p:PolicyGuardrail` safety pinning.
-     5. **Hierarchical Multi-Format Document & Runbook Builder (`HarmonicDocumentProcessor`, `service.ingest_document`, `POST /v1/memory/documents`, 18th MCP tool `ingest_document`, Console UI `Documents & Runbooks` tab)** supporting Markdown, Text, HTML, CSV/TSV, JSON, YAML, `.docx`, `.pptx`, `.xlsx`, and `.pdf` with automatic Tier-3 `PlaybookRecord` SOP registration.
-   - **Full Live Verification**: `ruff check` (`0` errors), `25/25` pytest (`22` unit/security/Memora+ + `3` live Docker Google ADK A2A & single-stack Postgres/Redis cloud-auth E2E), 5-agent enterprise stress test, 4-agent retail suite, 3 consumption patterns demo, `6/6` harness, `12/12` live Docker lift benchmark (`all_assertions_passed: true`), and live TCP `adk-memory serve-api --backend docker` JWT + `platform_app_user` RLS smoke test.
+   - **Released `v0.4.0`** (PyPI + GitHub, tag `v0.4.0`): Harmonic Memory Representation, Memora-Control policy retrieval, topical segmentation, query decomposition, relevance filter, multi-format document ingestion.
+   - **New (committed locally, not yet pushed)**: Public **LoCoMo** paired ablation (`benchmarks/locomo_ablation.py`, `benchmarks/stats.py`, `tests/test_benchmark_stats.py`, `docs/benchmarks_locomo.md`, results in `benchmarks/results/locomo_full_v040/`).
+   - **Key finding (negative)**: On 1,540 LoCoMo questions with live `nomic-embed-text` + `qwen2.5:7b` answerer/judge: `flat_rag` 59.6%, `harmonic_rrf` 29.7% (−29.9 pp), `memora_policy` 34.9% (−24.7 pp), exact McNemar `p < 1e-6`; evidence recall@10 0.64 vs 0.20 / 0.25. Root cause: zero-LLM `HarmonicDistiller` produces lossy `primary_abstraction`s (which `v0.4.0` embeds instead of full turn text, unlike `v0.3.0`) and noisy cue anchors. `v0.4.0` default retrieval is likely a regression vs `v0.3.0` for conversational memory. Documented prominently in README, CHANGELOG `Known Issues`, best practices, and local setup docs.
+   - **Docs bug fixed**: `extraction_mode="hot_path"` in docs/MCP description → actual value is `"hot"`.
 3. **Recent Changes**:
-   - `adk-memory-platform/pyproject.toml`, `CHANGELOG.md`, `README.md`, `GEMINI.md`, `docs/*.md`: Bumped to `0.4.0` and synced all docs (`22` standalone tests, `18` MCP tools, new routes & parameters).
-   - `adk-memory-platform/src/agentic_memory_sdk/harmonic.py`, `models.py`, `service.py`, `security.py`, `adk_integration.py`, `server/api.py`, `server/mcp_server.py`, `server/ui_console.py`, `__init__.py`, `src/agentic_composite_memory/__init__.py`: Full implementation & 3-surface parity.
-   - `adk-memory-platform/src/agentic_memory_sdk/adapters/*` & `sql/001_postgres_rls_and_partitions.sql`: 4-backend cue-anchor parity, fail-closed Postgres RLS, disjunctive BM25 episode search, and hybrid lexical + semantic playbook matching.
+   - `adk-memory-platform/benchmarks/locomo_ablation.py`, `adk-memory-platform/benchmarks/stats.py`, `adk-memory-platform/tests/test_benchmark_stats.py`
+   - `adk-memory-platform/docs/benchmarks_locomo.md`, `README.md`, `CHANGELOG.md`, `docs/README.md`, `docs/best_practices_guide.md`, `docs/local_setup_and_testing.md`, `docs/api_and_mcp_reference.md`, `docs/architecture_and_ontology_guide.md`
+   - `adk-memory-platform/src/agentic_memory_sdk/server/mcp_server.py` (description text only)
+   - `adk-memory-platform/.gitignore` (ignores `benchmarks/data/`, embedding cache, per-question `.jsonl`)
 4. **Next Steps / Blockers**:
-   - Verify CI-gated GitHub Actions `release.yml` run publishes `agentic-composite-memory==0.4.0` to PyPI.
+   - Ask user whether to push the benchmark + docs commit.
+   - Proposed fix (`v0.4.1`): embed full `content_text` as the primary vector (restoring `v0.3.0` recall) and treat abstraction/cues as additional RRF channels; optionally LLM-generated abstractions/cues. Validate with a held-out protocol (tune on 2 LoCoMo conversations, report on the other 8) to avoid test-set overfitting.
+   - Run requires local Ollama (`nomic-embed-text`, `qwen2.5:7b`); full run ~1 h 48 min on RTX 3080.
