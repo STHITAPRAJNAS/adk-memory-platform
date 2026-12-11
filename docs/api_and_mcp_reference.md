@@ -72,9 +72,16 @@ adk-memory migrate-db --dsn postgresql://platform_admin:platform_secret@127.0.0.
 | `ADK_LLM_PROVIDER` | `gemini`, `bedrock`, `openai`, `ollama`, `mock` | Selects `OntologyExtractorAdapter` |
 | `ADK_EMBEDDING_PROVIDER` | `gemini`, `bedrock`, `openai`, `ollama`, `local`, `hash` | Selects `EmbeddingAdapter` |
 | `ADK_EMBEDDING_DIM` | `1536` (or `64` in `in_memory`) | Target vector dimension |
-| `POSTGRES_DSN` | `postgresql://user:pass@host:5432/db` | PostgreSQL connection string |
+| `POSTGRES_DSN` | `postgresql://platform_app_user:...@host:5432/db` | PostgreSQL runtime connection string (defaults to non-superuser `platform_app_user` so RLS is enforced) |
 | `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` | `bolt://localhost:7687` | Neo4j Bolt connection settings |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL |
+| `MEMORY_AUTH_ENABLED` | `true` / `false` (auto-enabled when secrets set) | Enables JWT / API-Key / BYOA RBAC & tenant isolation |
+| `MEMORY_JWT_SECRET` | `>= 32`-byte secret string | HS256 JWT verification secret (never pass via CLI args) |
+| `MEMORY_JWT_ISSUER` / `MEMORY_JWT_AUDIENCE` | Optional strings | Expected `iss` and `aud` JWT claims |
+| `MEMORY_ADMIN_API_KEY` / `MEMORY_AGENT_API_KEY` | Optional API keys | Convenience `PLATFORM_ADMIN` (`tenant_id="*"`) and `AGENT` keys |
+| `MEMORY_API_KEYS_JSON` | JSON map `{key: AuthPrincipal}` | Multi-principal static API-key map with roles & scopes |
+| `ENABLE_MAINTENANCE_WORKER` | `false` (default) / `true` | Starts built-in multi-replica-safe (`pg_try_advisory_lock`) Sleep-Time maintenance loop |
+| `MAINTENANCE_INTERVAL_SEC` | `300` | Interval in seconds between automatic Sleep-Time maintenance runs |
 
 ---
 
@@ -410,7 +417,7 @@ curl -X POST http://localhost:8095/mcp/http/ \
 ```
 
 #### Example C: Lightweight Stateless REST-to-MCP RPC (`POST /v1/mcp/call`)
-Ideal for microservices, webhook workers, or non-MCP HTTP clients that want to invoke any of the 11 MCP tools with plain JSON:
+Ideal for microservices, webhook workers, or non-MCP HTTP clients that want to invoke any of the 18 MCP tools with plain JSON:
 ```bash
 curl -X POST http://localhost:8095/v1/mcp/call \
   -H "Content-Type: application/json" \

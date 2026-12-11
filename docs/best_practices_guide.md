@@ -12,7 +12,7 @@ This guide distills architectural patterns, operational guardrails, and tuning r
 | :--- | :--- | :--- |
 | **1. Direct In-Process SDK** (`CompositeMemoryService`) | Single-service Python/ADK apps, batch ingestion workers, and latency-critical monoliths | Zero extra HTTP hop between the agent process and your database adapters (`Postgres`, `Neo4j`, `Redis`). |
 | **2. Co-Hosted FastAPI + `RemoteCompositeMemoryService`** | Horizontally scaled Kubernetes agent pods (`10–500` replicas) | Agent pods stay stateless and hold **zero DB credentials or heavy DB connection pools**; a central Memory Platform deployment manages DB pools, IAM token rotation, and the transactional outbox worker. |
-| **3. Model Context Protocol (`MCP 2026-07-28` / `2025-11-25`)** | Polyglot agent fleets (Claude Desktop, Cursor, Windsurf, Google ADK `McpToolset`, LangChain, TypeScript/Go agents) | Zero SDK coupling; agents discover all **17 annotated tools**, **4 live `memory://` resources**, and **2 prompts** dynamically over Streamable HTTP (`/mcp/http/`) or `stdio`. |
+| **3. Model Context Protocol (`MCP 2026-07-28` / `2025-11-25`)** | Polyglot agent fleets (Claude Desktop, Cursor, Windsurf, Google ADK `McpToolset`, LangChain, TypeScript/Go agents) | Zero SDK coupling; agents discover all **18 annotated tools**, **4 live `memory://` resources**, and **2 prompts** dynamically over Streamable HTTP (`/mcp/http/`) or `stdio`. |
 
 > **Best Practice — Hybrid Deployment**: Run `MEMORY_JWT_SECRET=... adk-memory serve-api --host 0.0.0.0 --backend docker` (or plug in your org's IdP/Gateway via `AuthPolicyConfig(custom_request_authenticator=...)`) as a central Kubernetes Service. Python/ADK agents can attach `RemoteCompositeMemoryService` to `Runner(memory_service=...)`, while external MCP agents connect to `http://memory-platform:8095/mcp/http/` on the **exact same pod**.
 
@@ -29,8 +29,8 @@ Because every storage port (`RegistryStoreAdapter`, `EpisodicAndSeedStoreAdapter
 | **Polyglot Enterprise Stack** | `PostgresPgVectorAdapter` + `Neo4jGraphAdapter` (or `NeptuneOpenCypherAdapter`) + `RedisPlaybookAndWorkingAdapter` | Large multi-hop enterprise knowledge graphs (`10M+` edges) requiring native Cypher traversal, `pgvector` HNSW + BM25 RRF episodic search, and `<5ms` Redis playbook caching. |
 
 ### Database Indexing & Connection Pool Checklist
-1. **PostgreSQL (`pgvector` + GIN + RLS)**:
-   - Apply [`docs/sql/001_postgres_rls_and_partitions.sql`](./sql/001_postgres_rls_and_partitions.sql) so `episodic_memories` has both an **HNSW cosine index** (`m = 16, ef_construction = 64`) and a **BM25 GIN index** (`to_tsvector('english', raw_text)`).
+1. **PostgreSQL (`pgvector` + GIN + Fail-Closed RLS)**:
+   - Apply [`docs/sql/001_postgres_rls_and_partitions.sql`](./sql/001_postgres_rls_and_partitions.sql) (via `adk-memory init-db` or `adk-memory migrate-db` as `platform_admin`) so `episodic_memories`, `harmonic_cue_anchors`, `graph_seed_index`, `memory_revisions`, and `working_memory_blocks` have HNSW/GIN indexes and fail-closed RLS policies, and connect runtime pods as non-superuser `platform_app_user` (`NOBYPASSRLS`).
    - Keep `ADK_EMBEDDING_DIM` consistent across your embedding model and DDL (e.g., `1536` for `text-embedding-3-small` / Titan v2, or `768` for `text-embedding-004`).
 2. **Neo4j / Amazon Neptune**:
    - `Neo4jGraphAdapter.initialize()` automatically creates the composite index `CREATE INDEX entity_tenant_vid IF NOT EXISTS FOR (e:Entity) ON (e.tenant_id, e.vertex_id)`. Ensure this index is online before running bulk backfills so batched `UNWIND $edges` merges execute in `<15ms`.
@@ -40,7 +40,7 @@ Because every storage port (`RegistryStoreAdapter`, `EpisodicAndSeedStoreAdapter
 ## 3. Ontology Design & Governance Best Practices (Layers 0, 1, and 2)
 
 ### 3.1 Designing Layer-1 Federated Domain Packs
-- **Always Anchor Classes to Layer 0**: Every domain class should conceptually specialize one of the built-in Layer 0 Upper Ontology roots (`Agent`, `PhysicalObject`, `ConceptualEntity`, `Event`, `TemporalEntity`, `Location`).
+- **Always Anchor Classes to Layer 0**: Every domain class should specialize one of the 12 built-in Layer 0 `UpperConceptType` classes (`p:Actor`, `p:Object`, `p:Event`, `p:Concept`, `p:SpatialLocation`, `p:QuantitativeMetric`, `p:UserPreference`, `p:PolicyGuardrail`, `p:WorkingHypothesis`, `p:EpisodicLesson`, `p:ProspectiveGoal`, `p:CandidateConcept`).
 - **Run Top-Down Steward Review Before Registering**:
   - Pass new Domain Packs through `registrar.review_and_refine_domain_pack(spec)` (or `POST /v1/domains/packs/review` / MCP `register_domain_pack(..., review_with_steward=True)`).
   - The Steward automatically normalizes predicates to `UPPER_SNAKE_CASE`, anchors unrooted classes, infers `is_functional` / `is_transitive` flags, and writes an immutable `OntologyAuditLogEntry`.
@@ -90,11 +90,21 @@ This is the most important modeling decision for **Bi-Temporal Conflict Resoluti
 > **Tip**: Even if your service defaults to `ExtractionMode.HOT_PATH`, any caller can override `extraction_mode="sleep_time"` (or `"hot_path"`) **per turn** in `add_events_to_memory()`, `POST /v1/memory/events`, or the MCP `commit_episode` tool.
 
 ### 4.2 Running `run_memory_maintenance()` in Production
-Schedule `run_memory_maintenance(min_episodes_to_compact=4, min_overflow_confidence=0.55)` via a Kubernetes `CronJob` ( calling `POST /v1/maintenance/run` or MCP `run_memory_maintenance`) every **5–15 minutes**:
+Either enable the **built-in multi-replica-safe Sleep-Time Maintenance Worker** (`adk-memory serve-api --enable-maintenance-worker --maintenance-interval-sec 300`, coordinated via PostgreSQL `pg_try_advisory_lock`) or trigger `POST /v1/maintenance/run` (requires `PLATFORM_ADMIN` with `tenant_id="*"`) via an external Kubernetes `CronJob` every **5–15 minutes**:
 1. **Drains `SLEEP_TIME` episodes** and executes batched ontology extraction.
-2. **Compacts raw session turns** into `[AUTO_SESSION_SUMMARY]` episodes (reducing vector index bloat while **never** compacting `[PINNED_PREFERENCE]` records).
-3. **Prunes noisy overflow edges** with confidence below `min_overflow_confidence`.
-4. **Synthesizes Layer-3 `[Dossier: ...]` summaries** on active entities so 1-hop recall immediately sees a consolidated profile of each entity.
+2. **Sweeps expired TTL memories** (`MemoryRetentionPolicy`) and logs `EXPIRE` revisions.
+3. **Compacts raw session turns** into `[AUTO_SESSION_SUMMARY]` episodes (preserving `pinned_cognitive` records such as `p:UserPreference`, `p:PolicyGuardrail`, and `p:EpisodicLesson`).
+4. **Prunes noisy overflow edges** below `min_overflow_confidence` and **synthesizes Layer-3 `[Dossier: ...]` summaries**.
+
+### 4.3 Tuning Harmonic Retrieval, Memora-Control Policy & Document Ingestion (`v0.4.0`)
+- **Single-Pass Harmonic RRF vs. Iterative Policy (`retrieval_strategy`)**:
+  - Keep `retrieval_strategy="harmonic_rrf"` (`query_mode="both"`) for low-latency (`<50ms`) direct lookups.
+  - Enable `retrieval_strategy="iterative_policy"` (`max_policy_steps=3`) when queries span multiple sessions via shared cue anchors (`EXPAND`) or involve indirect/relative references like *"ORD-99002 uses the same customs agency as ORD-88410"* (`RE_QUERY`).
+- **Compound Prompts & Noise Filtering**:
+  - Enable `decompose_query=True` and `enable_relevance_filter=True` for multi-part user prompts to run parallel Cross-Query Weighted RRF and drop `score == 1` off-topic hits while keeping `p:PolicyGuardrail` rules pinned.
+- **Multi-Topic Chats & Operational Runbooks**:
+  - Pass `segment_topically=True` when ingesting multi-turn batches and `hydrate_parent_segments=True` at recall when agents need the surrounding dialogue segment.
+  - Use `service.ingest_document()` (`POST /v1/memory/documents` / MCP `ingest_document`) to ingest Markdown, HTML, CSV, JSON, YAML, `.docx`, `.pptx`, `.xlsx`, or `.pdf` manuals directly into hierarchical Harmonic Memories + Tier-3 Procedural Playbooks.
 
 ---
 
@@ -112,7 +122,7 @@ Schedule `run_memory_maintenance(min_episodes_to_compact=4, min_overflow_confide
 
 1. **Write Intent-Focused `trigger_intent` Strings**:
    - When calling `register_playbook`, phrase `trigger_intent` the way an incoming incident or user query will describe the problem (e.g., *"Inventory stockout at primary fulfillment center for Diamond VIP order"* rather than *"Playbook #42"*).
-   - Why: `search_memory()` embeds the incoming `query` and matches it against stored playbook embeddings (`score >= 0.35`), injecting matching SOPs at the very top of the recalled context as `[MATCHED_PROCEDURAL_PLAYBOOKS]`.
+   - Why: `search_memory()` matches incoming queries against stored playbook embeddings (`similarity_threshold=0.65`) plus leaf-heading lexical overlap (including SOPs auto-extracted by `ingest_document()`), injecting matching workflows at the top of recalled context as `[MATCHED_PROCEDURAL_PLAYBOOKS]`.
 2. **Reinforce Successful Playbooks**:
    - Calling `register_playbook` with the same `trigger_intent` is **idempotent and reinforcing**: it increments `success_count`, boosting that playbook's ranking during recall.
 3. **Always Pass `referenced_entities` in `record_decision_trace`**:
@@ -122,13 +132,14 @@ Schedule `run_memory_maintenance(min_episodes_to_compact=4, min_overflow_confide
 
 ## 7. Multi-Tenant Security, Cloud IAM & GDPR Compliance
 
-1. **Always Prefix `app_name` with `tenant_id:` (`"{tenant_id}:{app_name}"`)**:
-   - Every SDK method, REST endpoint, and MCP tool accepts `app_name="acme_corp:sre_commander"`. This guarantees strict partition key and namespace isolation (`user:acme_corp:...`, `app:acme_corp:...`, `domain:acme_corp:...`) and sets `app.current_tenant_id` for PostgreSQL Row-Level Security (RLS).
+1. **Enforce Service-Layer AuthZ, BYOA & Fail-Closed PostgreSQL RLS**:
+   - Prefix `app_name` with `"{tenant_id}:{app_name}"` (when authenticated, bare `app_name` automatically resolves to the caller's `AuthPrincipal.tenant_id`, never a shared default tenant). Every PostgreSQL transaction sets `app.tenant_id` under non-superuser `platform_app_user`.
+   - Pass secrets strictly via environment variables (`MEMORY_JWT_SECRET` `>= 32` bytes, `MEMORY_API_KEYS_JSON`) or plug in your org's API Gateway / OIDC verifier via `AuthPolicyConfig(custom_request_authenticator=..., custom_token_verifier=...)`.
 2. **Use Zero-Static-Secret Cloud IAM Auth in Production**:
    - Use `AwsIamDatabaseAuthProvider` (for RDS/Aurora/Neptune/ElastiCache with automatic <15-minute token caching + optional STS `AssumeRole`), `GcpCloudSqlIamAuthProvider`, `AzureEntraDatabaseAuthProvider`, or `VaultOrSecretManagerAuthProvider` combined with `EnterpriseTlsConfig(verify_mode="CERT_REQUIRED")`.
 3. **PII Scrubbing & GDPR Right-to-be-Forgotten**:
    - Keep `PIIScrubber` enabled (default) so SSNs, credit cards, API keys, emails, and phone numbers are redacted (`[REDACTED_SSN]`, `[REDACTED_CARD]`, etc.) **before** any text reaches an embedding API, LLM extractor, or database disk.
-   - Bind your user-deletion webhook to `POST /v1/lineage/purge` (or `service.purge_user_lineage(app_name, user_id)` / MCP `purge_user_lineage`). It cascades across both Tier-1 episodic records and Tier-2 graph edges via `source_episode_ids` lineage pointers.
+   - Bind your user-deletion webhook to `POST /v1/lineage/purge` (or `service.purge_user_lineage(app_name, user_id)` / MCP `purge_user_lineage`). It cascades across Episodic Memories, Harmonic Cue Anchors (`harmonic_cue_anchors`), Seed Index, Bi-Temporal Graph edges, Working Memory Blocks, and Memory Revision History.
 
 ---
 

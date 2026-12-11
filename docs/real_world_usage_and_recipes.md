@@ -7,6 +7,7 @@ This guide provides complete, copy-pasteable production recipes for **`agentic-c
 4. **Database Topologies (100% PostgreSQL, 100% Redis, or Hybrid Multi-Backend)**
 5. **Enterprise Cloud Database Authentication & mTLS (AWS IAM, GCP Cloud SQL, Azure Entra ID)**
 6. **Multi-Provider LLM & Embedding Adapters (Gemini, Bedrock, OpenAI/vLLM, Ollama, Local HuggingFace)**
+7. **Harmonic Policy Retrieval, Topical Segmentation & Runbook Document Ingestion (`v0.4.0`)**
 
 ---
 
@@ -216,10 +217,10 @@ Any agent framework (ADK, LangGraph, CrewAI, AutoGen, or custom microservices) c
 import httpx
 
 async with httpx.AsyncClient(base_url="http://localhost:8095") as client:
-    # 1. Discover available MCP tools
+    # 1. Discover all 18 available MCP tools
     tools_resp = await client.get("/v1/mcp/tools")
     print("MCP Tools:", tools_resp.json()["tools"])
-    # -> ['recall_context', 'ingest_memory', 'record_trace_step', 'register_domain_pack_json']
+    # -> ['recall_context', 'check_answerable', 'commit_episode', 'ingest_memory', 'ingest_document', 'record_decision_trace', ...]
 
     # 2. Invoke `recall_context` via MCP
     call_resp = await client.post(
@@ -240,7 +241,7 @@ async with httpx.AsyncClient(base_url="http://localhost:8095") as client:
 
 ## 2. Domain-Agnostic Design & The Retail Omnichannel Example Suite
 
-The core SDK contains **zero industry-specific or payment-specific vocabulary** — Layer 0 only defines universal upper ontology primitives (`p:Actor`, `p:Object`, `p:Event`, `p:Concept`, `p:CandidateConcept`, `p:UserPreference`). All business vocabulary is loaded dynamically via **Domain Packs** in [`examples/domain_packs/`](../examples/domain_packs/):
+The core SDK contains **zero industry-specific or payment-specific vocabulary** — Layer 0 defines 12 universal world & cognitive ontology primitives (`p:Actor`, `p:Object`, `p:Event`, `p:Concept`, `p:SpatialLocation`, `p:QuantitativeMetric`, `p:UserPreference`, `p:PolicyGuardrail`, `p:WorkingHypothesis`, `p:EpisodicLesson`, `p:ProspectiveGoal`, `p:CandidateConcept`). All business vocabulary is loaded dynamically via **Domain Packs** in [`examples/domain_packs/`](../examples/domain_packs/):
 
 | Included Domain Pack | File(s) | Example Entities & Functional Relations |
 | :--- | :--- | :--- |
@@ -446,5 +447,53 @@ history = CompositeMemoryChatMessageHistory(
     user_id="maya_lin",
     session_id="thread_101",
 )
+```
+
+---
+
+## 7. Harmonic Policy Retrieval, Topical Segmentation & Multi-Format Runbook Ingestion (`v0.4.0`)
+
+```python
+# 1. Ingest a multi-topic conversation with Topical Segmentation (`segment_topically=True`)
+await remote_memory.add_events_to_memory(
+    app_name="aurora_retail:order_fulfillment_agent",
+    user_id="maya_lin",
+    session_id="chat_multi_topic",
+    segment_topically=True,
+    events=[
+        Event(author="user", content=types.Content(parts=[types.Part.from_text(text="ORD-88410 cleared customs via Kuehne-Nagel-Broker-01.")])),
+        Event(author="user", content=types.Content(parts=[types.Part.from_text(text="ORD-99002 uses the same customs broker as ORD-88410.")])),
+        Event(author="user", content=types.Content(parts=[types.Part.from_text(text="By the way, switching gears: notify me on Signal-Enterprise-Alert.")])),
+    ],
+)
+
+# 2. Ingest an operational Markdown / DOCX / PPTX / XLSX / PDF / HTML Runbook (`POST /v1/memory/documents`)
+# Numbered SOP sections are automatically registered as Tier-3 Procedural Playbooks!
+report = await remote_memory.ingest_document(
+    app_name="aurora_retail:order_fulfillment_agent",
+    user_id="maya_lin",
+    document_title="Customs Hold Manual",
+    filename="customs_runbook.md",
+    content=(
+        "# Customs Hold Manual\n"
+        "## Tariff Hold Escalation Runbook\n"
+        "1. Upload commercial invoice.\n"
+        "2. Page trade compliance lead.\n"
+    ),
+)
+
+# 3. Memora-Control Iterative Policy (`INIT_RETRIEVE -> EXPAND | RE_QUERY | STOP`) + Multi-Query + 1-3 Filter
+resp, trace = await remote_memory.search_memory_with_trace(
+    app_name="aurora_retail:order_fulfillment_agent",
+    user_id="maya_lin",
+    query="Which broker handles ORD-99002, and what is the Tariff Hold Escalation Runbook?",
+    query_mode="both",
+    retrieval_strategy="iterative_policy",
+    max_policy_steps=3,
+    decompose_query=True,
+    enable_relevance_filter=True,
+    hydrate_parent_segments=True,
+)
+print("Policy Trace:", [step["action"] for step in trace])
 ```
 
