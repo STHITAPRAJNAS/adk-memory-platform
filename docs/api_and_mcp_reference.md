@@ -237,7 +237,7 @@ Ingests structured documents or operational runbooks (Markdown, Text, HTML, CSV/
 #### `POST /v1/memory/search`
 Executes 3-Tier Harmonic & Bi-Temporal Hybrid Recall:
 1. Injects pinned **Letta-style Core Working Memory Blocks** (`[WORKING_MEMORY_BLOCKS]`) and matches reusable **Tier-3 Procedural Playbooks** (`[MATCHED_PROCEDURAL_PLAYBOOKS]`).
-2. Runs **Tier-1 Harmonic Weighted RRF** (`query_mode`: `"both"` [`2.0:1.0:1.0` Primary + Cue Anchors + Lexical BM25], `"primary_only"`, or `"cue_only"`) — or, when `retrieval_strategy="iterative_policy"`, runs the **Memora-Control Iterative Policy Loop** (`INIT_RETRIEVE -> EXPAND | RE_QUERY | STOP`, up to `max_policy_steps`) across the Cue-Anchor Frontier (`HarmonicFrontierExpander`) and returns `retrieval_trace`.
+2. Runs **Tier-1 Dual-Fidelity Weighted RRF** (`query_mode`: `"both"` [`2.5:1.0:0.8` Primary + Cue Anchors + Okapi BM25], `"primary_only"`, or `"cue_only"`) — or, when `retrieval_strategy="iterative_policy"`, runs the **Iterative Frontier Policy Loop** (`INIT_RETRIEVE -> EXPAND | RE_QUERY | STOP`, up to `max_policy_steps`) across the Cue & Session-Adjacency Frontier (`HarmonicFrontierExpander`) and returns `retrieval_trace`.
 3. Expands **Tier-2 Bi-Temporal Knowledge Graph** up to `max_hops` (`t_valid` / `t_invalid`, or historical `as_of_iso` time travel).
 - **`RemoteCompositeMemoryService` methods**:
   - `await client.search_memory(app_name, user_id, query, as_of_iso=None, max_hops=2, query_mode="both", retrieval_strategy="harmonic_rrf", max_policy_steps=3, decompose_query=False, enable_relevance_filter=False, hydrate_parent_segments=False)`
@@ -335,7 +335,7 @@ Our MCP server (`create_mcp_server` in [`mcp_server.py`](../src/agentic_memory_s
 
 | Tool Name | Title | `readOnlyHint` | `destructiveHint` | `idempotentHint` | Key Arguments | Purpose |
 | :--- | :--- | :---: | :---: | :---: | :--- | :--- |
-| `recall_context` | 3-Tier Hybrid Memory Recall | `true` | `false` | `true` | `app_name`, `user_id`, `query`, `as_of_timestamp=None`, `max_hops=2`, `query_mode="both"`, `retrieval_strategy="harmonic_rrf"`, `max_policy_steps=3`, `decompose_query=False`, `enable_relevance_filter=False`, `hydrate_parent_segments=False` | Recalls Working Blocks + Playbooks + Harmonic RRF / Memora-Control Policy (`retrieval_trace`) + 2-hop Bi-Temporal Graph + Episodes |
+| `recall_context` | 3-Tier Hybrid Memory Recall | `true` | `false` | `true` | `app_name`, `user_id`, `query`, `as_of_timestamp=None`, `max_hops=2`, `query_mode="both"`, `retrieval_strategy="harmonic_rrf"`, `max_policy_steps=3`, `decompose_query=False`, `enable_relevance_filter=False`, `hydrate_parent_segments=False` | Recalls Working Blocks + Playbooks + Weighted RRF / Iterative Frontier Policy (`retrieval_trace`) + 2-hop Bi-Temporal Graph + Episodes |
 | `check_answerable` | Pre-Flight Ontology & Memory Coverage Check | `true` | `false` | `true` | `app_name`, `user_id`, `query`, `as_of_timestamp=None`, `max_hops=2` | Evaluates ontology/memory concept coverage (`ANSWERABLE`, `PARTIAL`, `UNANSWERABLE`) |
 | `commit_episode` | Commit Interaction Episode | `false` | `false` | `false` | `app_name`, `user_id`, `raw_payload`, `author="agent"`, `session_id="mcp_session"`, `extraction_mode=None` | Scrubs PII, stores episode, and runs hot-path or sleep-time extraction |
 | `ingest_memory` | Ingest Memory Turn | `false` | `false` | `false` | `app_name`, `user_id`, `text`, `author="user"`, `session_id="mcp_session"`, `extraction_mode=None` | Convenience alias for `commit_episode` using `text` |

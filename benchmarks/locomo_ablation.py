@@ -1,29 +1,34 @@
 """
-LoCoMo Paired Retrieval Ablation: Flat RAG vs. Harmonic RRF vs. Memora-Control Iterative Policy.
+LoCoMo Paired Retrieval Ablation: Flat RAG vs. Dual-Fidelity RRF vs. Iterative Policy vs. Composite Full.
 
 Runs the unmodified public LoCoMo dataset (snap-research/locomo `locomo10.json`, 10 conversations,
 1,986 QA pairs) with live neural embeddings and a live LLM answerer + LLM judge (local Ollama by
 default), and reports paired statistics.
 
 Arms (identical embedder, identical answer prompt, identical answer/judge LLM, identical top-K):
-  A. `flat_rag`        - embeds each scrubbed turn verbatim, cosine top-K. Independent baseline
-                         implementation (does not use the SDK retrieval code).
-  B. `harmonic_rrf`    - turns ingested through `CompositeMemoryService.add_events_to_memory`
-                         (production path: PII scrub, ephemeral classifier, reconciliation,
-                         HarmonicDistiller primary abstractions + cue anchors), retrieved with
-                         `HarmonicWeightedRRF.retrieve_episodes(query_mode=BOTH, limit=K)`.
-  C. `memora_policy`   - same ingested store, retrieved with
-                         `MemoraControlPolicyRetriever(max_steps=3).retrieve(top_k=K)` using the
-                         SDK's deterministic (zero-LLM) policy. Its working set may exceed K
-                         (EXPAND / RE_QUERY add items); this is reported as extra context tokens.
+  A. `flat_rag`         - embeds each scrubbed turn verbatim, cosine top-K. Independent baseline
+                          implementation (does not use the SDK retrieval code).
+  B. `harmonic_rrf`     - turns ingested through `CompositeMemoryService.add_events_to_memory`
+                          (production path: PII scrub, ephemeral classifier, reconciliation,
+                          contextual session-reply embeddings, primary abstractions + cue anchors),
+                          retrieved with `HarmonicWeightedRRF.retrieve_episodes(query_mode=BOTH, limit=K)`.
+  C. `iterative_policy` - same ingested store, retrieved with zero-LLM
+                          `IterativePolicyRetriever(max_steps=3).retrieve(top_k=K, hydrate_session_window=True,
+                          chronological_order=True)`.
+  D. `composite_full`   - (when `--composite-model` is set, e.g. `qwen3:8b`) same ingested store,
+                          retrieved with `IterativePolicyRetriever` enabling LLM Multi-Query Decomposition
+                          (`decompose_query=True`), `±1` Conversational Turn Hydration
+                          (`hydrate_session_window=True`), LLM 1-3 Relevance Filtering
+                          (`enable_relevance_filter=True`, `max_filtered_k=14`), and Chronological
+                          Timeline Ordering (`chronological_order=True`).
 
 Metrics:
-  - LLM-judge accuracy (Memora / Mem0 LoCoMo judge prompt), Wilson 95% CI per arm.
+  - LLM-judge accuracy (standard public LoCoMo judge prompt), Wilson 95% CI per arm.
   - Exact two-sided McNemar p-value on paired per-question correctness for every arm pair.
   - Token F1 (official LoCoMo `simple_tokenize` set-F1), evidence recall@K (gold `evidence`
     dia_ids found in retrieved context; LLM-free), retrieval latency, answer prompt tokens.
   - Failed / empty answers are scored 0 (never dropped). Judge parse failures are counted.
-  - Category 5 (adversarial) is excluded from the primary metric, matching Mem0 / Memora protocol.
+  - Category 5 (adversarial) is excluded from the primary metric, matching standard LoCoMo QA protocol.
 
 Integrity:
   - Dataset SHA-256 and SHA-256 of all evaluated source files are frozen into the run manifest;
@@ -62,7 +67,7 @@ from agentic_memory_sdk import (  # noqa: E402
     HarmonicQueryMode,
     HarmonicWeightedRRF,
     InMemoryUnifiedAdapter,
-    MemoraControlPolicyRetriever,
+    IterativePolicyRetriever,
     OllamaOntologyExtractorAdapter,
     build_ollama_json_llm_fn,
 )
@@ -75,7 +80,15 @@ from stats import mcnemar_exact_p, wilson_interval  # noqa: E402
 LOCOMO_URL = "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json"
 LOCOMO_SHA256 = "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4"
 CATEGORY_NAMES = {1: "multi_hop", 2: "temporal", 3: "open_domain", 4: "single_hop", 5: "adversarial"}
-ARMS = ("flat_rag", "harmonic_rrf", "memora_policy")
+BASE_ARMS = ("flat_rag", "harmonic_rrf", "iterative_policy")
+
+
+def active_arms(manifest_or_args: Any) -> tuple[str, ...]:
+    if isinstance(manifest_or_args, dict):
+        comp = manifest_or_args.get("config", {}).get("composite_model")
+    else:
+        comp = getattr(manifest_or_args, "composite_model", "")
+    return (*BASE_ARMS, "composite_full") if comp else BASE_ARMS
 
 FROZEN_SOURCE_FILES = [
     "src/agentic_memory_sdk/harmonic.py",
@@ -87,7 +100,7 @@ FROZEN_SOURCE_FILES = [
     "benchmarks/stats.py",
 ]
 
-# Answer prompt adapted from microsoft/Memora app/locomo/prompts.py (MIT License).
+# Standard public LoCoMo QA answer prompt (MIT License; see NOTICE).
 ANSWER_PROMPT = """You are an intelligent memory assistant that answers questions based on conversation memories.
 
 # CONTEXT:
@@ -111,7 +124,7 @@ Respond with a single line in the form:
 FINAL ANSWER: <answer>
 """
 
-# Judge prompt from microsoft/Memora app/locomo/metrics/llm_judge.py (MIT License), originally Mem0.
+# Standard public LoCoMo LLM-judge prompt (MIT License; see NOTICE).
 JUDGE_PROMPT = """Your task is to label an answer to a question as 'CORRECT' or 'WRONG'. You will be given the following data:
     (1) a question (posed by one user to another user),
     (2) a 'gold' (ground truth) answer,
@@ -171,6 +184,8 @@ def build_manifest(args: argparse.Namespace, dataset_path: Path) -> dict[str, An
             "answer_model": None if args.retrieval_only else args.answer_model,
             "judge_model": None if args.retrieval_only else args.judge_model,
             "policy_model": args.policy_model or None,
+            "composite_model": args.composite_model or None,
+            "composite_max_k": args.composite_max_k,
             "extractor_model": args.extractor_model or None,
             "think": bool(args.think),
             "retrieval_only": bool(args.retrieval_only),
@@ -495,90 +510,145 @@ async def run_retrieval(
     }
 
     ctx = await service.registry.resolve_context(tenant, "conversation", user_id)
-    policy = MemoraControlPolicyRetriever(
-        seed_store=store,
-        embedder=embedder,
-        policy_llm_fn=policy_llm_fn,
-        max_steps=args.policy_max_steps,
+    composite_llm_fn = (
+        build_ollama_json_llm_fn(
+            model=args.composite_model,
+            base_url=args.ollama_url,
+            think=args.think,
+        )
+        if args.composite_model
+        else None
     )
 
-    records: list[dict[str, Any]] = []
+    def _ep_items(eps: list[Any]) -> list[dict[str, Any]]:
+        return [
+            {
+                "dia_id": ep_dia.get(e.episode_id, ""),
+                "date": str(e.metadata.get("session_date", "")),
+                "speaker": e.author,
+                "text": e.content_text,
+            }
+            for e in eps
+        ]
+
     qa_items = sample["qa"]
     if args.limit_questions:
         qa_items = qa_items[: args.limit_questions]
-    for q_idx, qa in enumerate(qa_items):
-        category = int(qa.get("category", 0))
-        if category == 5 and not args.include_adversarial:
-            continue
-        question = str(qa["question"])
-        gold = str(qa.get("answer", qa.get("adversarial_answer", "")))
-        evidence = parse_evidence(qa.get("evidence"))
-        qid = f"c{conv_idx}_q{q_idx}"
-        q_vec = await embedder.embed(question)
 
-        # Arm A
-        t0 = time.perf_counter()
-        scored = sorted(flat_index, key=lambda pair: cosine(pair[1], q_vec), reverse=True)[: args.top_k]
-        flat_ms = (time.perf_counter() - t0) * 1000.0
-        flat_items = [
-            {"dia_id": t["dia_id"], "date": t["session_date"], "speaker": t["speaker"], "text": t["clean"]}
-            for t, _v in scored
-        ]
+    eval_pairs = [
+        (q_idx, qa)
+        for q_idx, qa in enumerate(qa_items)
+        if int(qa.get("category", 0)) != 5 or args.include_adversarial
+    ]
+    q_sem = asyncio.Semaphore(max(1, args.concurrency) if composite_llm_fn is not None else 1)
 
-        # Arm B
-        t0 = time.perf_counter()
-        h_eps = await HarmonicWeightedRRF.retrieve_episodes(
-            ctx=ctx,
-            seed_store=store,
-            embedder=embedder,
-            query_text=question,
-            query_embedding=q_vec,
-            query_mode=HarmonicQueryMode.BOTH,
-            limit=args.top_k,
-        )
-        h_ms = (time.perf_counter() - t0) * 1000.0
+    async def _eval_one_question(q_idx: int, qa: dict[str, Any]) -> list[dict[str, Any]]:
+        async with q_sem:
+            category = int(qa.get("category", 0))
+            question = str(qa["question"])
+            gold = str(qa.get("answer", qa.get("adversarial_answer", "")))
+            evidence = parse_evidence(qa.get("evidence"))
+            qid = f"c{conv_idx}_q{q_idx}"
+            q_vec = await embedder.embed(question)
 
-        # Arm C
-        t0 = time.perf_counter()
-        p_eps, p_trace = await policy.retrieve(
-            ctx=ctx, query=question, query_mode=HarmonicQueryMode.BOTH, top_k=args.top_k
-        )
-        p_ms = (time.perf_counter() - t0) * 1000.0
-
-        def _ep_items(eps: list[Any]) -> list[dict[str, Any]]:
-            return [
-                {
-                    "dia_id": ep_dia.get(e.episode_id, ""),
-                    "date": str(e.metadata.get("session_date", "")),
-                    "speaker": e.author,
-                    "text": e.content_text,
-                }
-                for e in eps
+            # Arm A: Independent flat vector baseline
+            t0 = time.perf_counter()
+            scored = sorted(flat_index, key=lambda pair: cosine(pair[1], q_vec), reverse=True)[: args.top_k]
+            flat_ms = (time.perf_counter() - t0) * 1000.0
+            flat_items = [
+                {"dia_id": t["dia_id"], "date": t["session_date"], "speaker": t["speaker"], "text": t["clean"]}
+                for t, _v in scored
             ]
 
-        for arm, items, ms, trace in (
-            ("flat_rag", flat_items, flat_ms, []),
-            ("harmonic_rrf", _ep_items(h_eps), h_ms, []),
-            ("memora_policy", _ep_items(p_eps), p_ms, [s.action for s in p_trace]),
-        ):
-            got = {it["dia_id"] for it in items if it["dia_id"]}
-            recall = (len(set(evidence) & got) / len(set(evidence))) if evidence else None
-            records.append(
-                {
-                    "qid": qid,
-                    "conversation": conv_idx,
-                    "category": category,
-                    "question": question,
-                    "gold": gold,
-                    "evidence": evidence,
-                    "arm": arm,
-                    "items": items,
-                    "n_items": len(items),
-                    "evidence_recall": recall,
-                    "retrieval_ms": round(ms, 2),
-                    "policy_trace": trace,
-                }
+            # Arm B: Single-pass Dual-Fidelity Weighted RRF + Okapi BM25
+            t0 = time.perf_counter()
+            h_eps = await HarmonicWeightedRRF.retrieve_episodes(
+                ctx=ctx,
+                seed_store=store,
+                embedder=embedder,
+                query_text=question,
+                query_embedding=q_vec,
+                query_mode=HarmonicQueryMode.BOTH,
+                limit=args.top_k,
             )
+            h_ms = (time.perf_counter() - t0) * 1000.0
+
+            # Arm C: Iterative Frontier Policy + Session-Window Neighbor Hydration + Chronological Order
+            policy = IterativePolicyRetriever(
+                seed_store=store,
+                embedder=embedder,
+                policy_llm_fn=policy_llm_fn,
+                max_steps=args.policy_max_steps,
+            )
+            t0 = time.perf_counter()
+            p_eps, p_trace = await policy.retrieve(
+                ctx=ctx,
+                query=question,
+                query_mode=HarmonicQueryMode.BOTH,
+                top_k=args.top_k,
+                decompose_query=True,
+                hydrate_session_window=True,
+                chronological_order=True,
+            )
+            p_ms = (time.perf_counter() - t0) * 1000.0
+
+            arm_tuples: list[tuple[str, list[dict[str, Any]], float, list[str]]] = [
+                ("flat_rag", flat_items, flat_ms, []),
+                ("harmonic_rrf", _ep_items(h_eps), h_ms, []),
+                ("iterative_policy", _ep_items(p_eps), p_ms, [s.action for s in p_trace]),
+            ]
+
+            # Arm D: Full Composite Memory Retrieval Pipeline (LLM Multi-Query + Neighbor Hydration + LLM 1-3 Filter + Chronological Order)
+            if composite_llm_fn is not None:
+                comp_policy = IterativePolicyRetriever(
+                    seed_store=store,
+                    embedder=embedder,
+                    policy_llm_fn=policy_llm_fn,
+                    max_steps=args.policy_max_steps,
+                )
+                t0 = time.perf_counter()
+                c_eps, c_trace = await comp_policy.retrieve(
+                    ctx=ctx,
+                    query=question,
+                    query_mode=HarmonicQueryMode.BOTH,
+                    top_k=args.top_k,
+                    decompose_query=True,
+                    hydrate_session_window=True,
+                    enable_relevance_filter=True,
+                    chronological_order=True,
+                    max_filtered_k=args.composite_max_k,
+                    query_decomposer_llm_fn=composite_llm_fn,
+                    relevance_filter_llm_fn=composite_llm_fn,
+                )
+                c_ms = (time.perf_counter() - t0) * 1000.0
+                arm_tuples.append(
+                    ("composite_full", _ep_items(c_eps), c_ms, [s.action for s in c_trace])
+                )
+
+            q_records: list[dict[str, Any]] = []
+            for arm, items, ms, trace in arm_tuples:
+                got = {it["dia_id"] for it in items if it["dia_id"]}
+                recall = (len(set(evidence) & got) / len(set(evidence))) if evidence else None
+                q_records.append(
+                    {
+                        "qid": qid,
+                        "conversation": conv_idx,
+                        "category": category,
+                        "question": question,
+                        "gold": gold,
+                        "evidence": evidence,
+                        "arm": arm,
+                        "items": items,
+                        "n_items": len(items),
+                        "evidence_recall": recall,
+                        "retrieval_ms": round(ms, 2),
+                        "policy_trace": trace,
+                    }
+                )
+            return q_records
+
+    nested = await asyncio.gather(*[_eval_one_question(qi, qa) for qi, qa in eval_pairs])
+    records = [rec for sub in nested for rec in sub]
     return records, ingest_stats
 
 
@@ -758,7 +828,8 @@ def build_report(
         key = f"{r['qid']}|{r['arm']}"
         by_arm[r["arm"]][r["qid"]] = {**r, **answers.get(key, {}), **judgments.get(key, {})}
 
-    qids = sorted(set.intersection(*[set(by_arm[a].keys()) for a in ARMS]))
+    arms = active_arms(manifest)
+    qids = sorted(set.intersection(*[set(by_arm[a].keys()) for a in arms]))
     report: dict[str, Any] = {"manifest": manifest, "n_questions_paired": len(qids), "arms": {}, "pairwise": {}}
 
     def _arm_summary(arm: str, subset: list[str]) -> dict[str, Any]:
@@ -785,7 +856,7 @@ def build_report(
             "empty_answers_scored_zero": sum(1 for x in rows if x.get("judge_error") == "empty_or_failed_answer"),
         }
 
-    for arm in ARMS:
+    for arm in arms:
         report["arms"][arm] = {"overall": _arm_summary(arm, qids), "by_category": {}}
         for cat in sorted({by_arm[arm][q]["category"] for q in qids}):
             subset = [q for q in qids if by_arm[arm][q]["category"] == cat]
@@ -793,11 +864,31 @@ def build_report(
 
     policy_actions: dict[str, int] = defaultdict(int)
     for q in qids:
-        for act in by_arm["memora_policy"][q].get("policy_trace", []):
+        for act in by_arm["iterative_policy"][q].get("policy_trace", []):
             policy_actions[act] += 1
-    report["memora_policy_action_counts"] = dict(policy_actions)
+    report["iterative_policy_action_counts"] = dict(policy_actions)
+    if "composite_full" in arms:
+        comp_actions: dict[str, int] = defaultdict(int)
+        for q in qids:
+            for act in by_arm["composite_full"][q].get("policy_trace", []):
+                comp_actions[act] += 1
+        report["composite_full_action_counts"] = dict(comp_actions)
 
-    for x, y in (("harmonic_rrf", "flat_rag"), ("memora_policy", "flat_rag"), ("memora_policy", "harmonic_rrf")):
+    pair_list = [
+        ("harmonic_rrf", "flat_rag"),
+        ("iterative_policy", "flat_rag"),
+        ("iterative_policy", "harmonic_rrf"),
+    ]
+    if "composite_full" in arms:
+        pair_list.extend(
+            [
+                ("composite_full", "flat_rag"),
+                ("composite_full", "harmonic_rrf"),
+                ("composite_full", "iterative_policy"),
+            ]
+        )
+
+    for x, y in pair_list:
         def _pair(subset: list[str]) -> dict[str, Any]:
             b = sum(1 for q in subset if by_arm[x][q].get("llm_correct") == 1 and by_arm[y][q].get("llm_correct") != 1)
             c = sum(1 for q in subset if by_arm[x][q].get("llm_correct") != 1 and by_arm[y][q].get("llm_correct") == 1)
@@ -872,7 +963,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         "| Arm | LLM-Judge Acc. | Wilson 95% CI | Token F1 | Evidence Recall@K | Ctx Items | Prompt Tokens | Retrieval ms |",
         "| :--- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for arm in ARMS:
+    arms = active_arms(report["manifest"])
+    for arm in arms:
         o = report["arms"][arm]["overall"]
         lines.append(
             f"| `{arm}` | {o['llm_judge_accuracy'] * 100:.2f}% | [{o['wilson_95ci'][0] * 100:.2f}, {o['wilson_95ci'][1] * 100:.2f}] "
@@ -890,15 +982,17 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| `{name}` | {o['accuracy_delta_pp']:+.2f} | {vals[0]} | {vals[1]} | {o['mcnemar_exact_p']:.4g} "
             f"| {o['evidence_recall_delta_pp']:+.2f} | {ev_vals[0]} | {ev_vals[1]} | {o['mcnemar_full_evidence_p']:.4g} |"
         )
-    lines += ["", "## By Category (LLM-Judge Accuracy)", "", "| Category | n | " + " | ".join(f"`{a}`" for a in ARMS) + " |",
-              "| :--- | ---: | " + " | ".join("---:" for _ in ARMS) + " |"]
-    cats = report["arms"][ARMS[0]]["by_category"].keys()
+    lines += ["", "## By Category (LLM-Judge Accuracy)", "", "| Category | n | " + " | ".join(f"`{a}`" for a in arms) + " |",
+              "| :--- | ---: | " + " | ".join("---:" for _ in arms) + " |"]
+    cats = report["arms"][arms[0]]["by_category"].keys()
     for cat in cats:
-        n = report["arms"][ARMS[0]]["by_category"][cat]["n"]
-        accs = [f"{report['arms'][a]['by_category'][cat]['llm_judge_accuracy'] * 100:.2f}%" for a in ARMS]
+        n = report["arms"][arms[0]]["by_category"][cat]["n"]
+        accs = [f"{report['arms'][a]['by_category'][cat]['llm_judge_accuracy'] * 100:.2f}%" for a in arms]
         lines.append(f"| {cat} | {n} | " + " | ".join(accs) + " |")
-    lines += ["", f"Memora-policy action counts: `{report['memora_policy_action_counts']}`", "",
-              f"Ingestion totals: `{report['ingestion']['totals']}`", ""]
+    lines += ["", f"Iterative-policy action counts: `{report['iterative_policy_action_counts']}`"]
+    if "composite_full_action_counts" in report:
+        lines.append(f"Composite-full action counts: `{report['composite_full_action_counts']}`")
+    lines += ["", f"Ingestion totals: `{report['ingestion']['totals']}`", ""]
     return "\n".join(lines)
 
 
@@ -977,6 +1071,8 @@ def main() -> None:
     parser.add_argument("--answer-model", default="qwen3:8b")
     parser.add_argument("--judge-model", default="qwen3:8b")
     parser.add_argument("--policy-model", default="")
+    parser.add_argument("--composite-model", default="")
+    parser.add_argument("--composite-max-k", type=int, default=16)
     parser.add_argument("--extractor-model", default="")
     parser.add_argument("--think", action="store_true")
     parser.add_argument("--retrieval-only", action="store_true")

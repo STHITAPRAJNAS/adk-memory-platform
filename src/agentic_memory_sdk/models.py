@@ -83,11 +83,11 @@ class ExtractionMode(str, Enum):
 
 class HarmonicQueryMode(str, Enum):
     """
-    Memora-inspired Harmonic Tier-1 indexing & retrieval channel selector:
-      - PRIMARY_ONLY: Search only `primary_abstraction` embeddings.
+    Dual-Fidelity Cue-Anchored Tier-1 indexing & retrieval channel selector:
+      - PRIMARY_ONLY: Search only primary episode embeddings.
       - CUE_ONLY: Search only `cue_anchors` embeddings and dereference linked episodes.
-      - BOTH: Search both `primary_abstraction` (weight=2.0) and `cue_anchors` (weight=1.0)
-        plus optional lexical/BM25 hybrid channel (weight=1.0), merged via Weighted RRF.
+      - BOTH: Search both primary embeddings and `cue_anchors` plus lexical Okapi BM25
+        hybrid channel, merged via Weighted Reciprocal Rank Fusion (RRF).
     """
 
     PRIMARY_ONLY = "primary_only"
@@ -97,9 +97,9 @@ class HarmonicQueryMode(str, Enum):
 
 class RetrievalStrategy(str, Enum):
     """
-    Controls single-pass Weighted-RRF retrieval vs. Memora-Control iterative policy retrieval:
-      - HARMONIC_RRF: Single-pass Weighted RRF over primary abstractions, cue anchors, and hybrid search.
-      - ITERATIVE_POLICY: Multi-step control loop (`INIT_RETRIEVE` -> `EXPAND` cue frontier /
+    Controls single-pass Weighted-RRF retrieval vs. multi-step iterative policy retrieval:
+      - HARMONIC_RRF: Single-pass Weighted RRF over primary embeddings, cue anchors, and Okapi BM25.
+      - ITERATIVE_POLICY: Multi-step control loop (`INIT_RETRIEVE` -> `EXPAND` cue/session frontier /
         `RE_QUERY` relative pointers / `STOP`) returning both memories and `retrieval_trace`.
     """
 
@@ -459,7 +459,7 @@ class EpisodicRecord(BaseModel):
     content_text: str
     primary_abstraction: str = Field(
         default="",
-        description="Concise 6-10 word entity-anchored canonical topic phrase embedded for vector search (Memora Harmonic Primary Abstraction)",
+        description="Concise 6-10 word entity-anchored canonical topic phrase distilled for indexing",
     )
     cue_anchors: list[str] = Field(
         default_factory=list,
@@ -740,7 +740,7 @@ class ReconciliationDecision(BaseModel):
 
 class HarmonicCueAnchorRecord(BaseModel):
     """
-    Memora-inspired Many-to-Many Cue Anchor Index Entry.
+    Many-to-Many Cue Anchor Index Entry.
     Maps a compact semantic facet (`[Main Entity] + [Key Aspect]`) and its dense embedding
     to one or more primary `EpisodicRecord` IDs within a strictly isolated `(tenant_id, app_name, user_id)` scope.
     """
@@ -764,7 +764,7 @@ class HarmonicCueAnchorRecord(BaseModel):
 
 class PolicyRetrievalDecision(BaseModel):
     """
-    Memora-Control iterative retrieval policy decision (`EXPAND` | `RE_QUERY` | `STOP`).
+    Iterative retrieval policy decision (`EXPAND` | `RE_QUERY` | `STOP`).
     """
 
     action: Literal["EXPAND", "RE_QUERY", "STOP"]
@@ -776,7 +776,7 @@ class PolicyRetrievalDecision(BaseModel):
 
 class PolicyRetrievalStep(BaseModel):
     """
-    Single step in a Memora-Control iterative policy retrieval trace for observability & auditing.
+    Single step in an iterative policy retrieval trace for observability & auditing.
     """
 
     step: int
@@ -787,6 +787,7 @@ class PolicyRetrievalStep(BaseModel):
         "RE_QUERY",
         "STOP",
         "HYDRATE_PARENTS",
+        "HYDRATE_NEIGHBORS",
         "RELEVANCE_FILTER",
     ]
     query: str

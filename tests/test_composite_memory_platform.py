@@ -3042,14 +3042,14 @@ async def test_v022_security_hardening_tenant_smuggling_mcp_rbac_jwt_claims_and_
 
 
 @pytest.mark.asyncio
-async def test_memora_harmonic_representation_cue_anchors_weighted_rrf_and_iterative_policy_retriever():
+async def test_harmonic_representation_cue_anchors_weighted_rrf_and_iterative_policy_retriever():
     """
-    Validates Microsoft Memora-inspired Harmonic Memory Representation & Iterative Policy Retrieval:
-      1. Harmonic 3-part decoupling: `primary_abstraction` (6-10 word embedded index),
+    Validates Dual-Fidelity Cue-Anchored Memory Representation & Iterative Policy Retrieval:
+      1. 3-part decoupling: `primary_abstraction` (6-10 word embedded index when explicitly extracted),
          `cue_anchors` (2-5 word `[Main Entity] + [Key Aspect]` many-to-many hooks),
-         and lossless unindexed `content_text` (Memory Value).
+         and lossless `content_text` (Memory Value).
       2. Multi-channel Weighted RRF (`PRIMARY_ONLY`, `CUE_ONLY`, `BOTH`) and cue-to-episode dereferencing.
-      3. Memora-Control Iterative Policy Retriever (`INIT_RETRIEVE` -> `EXPAND` | `RE_QUERY` | `STOP`):
+      3. IterativePolicyRetriever (`INIT_RETRIEVE` -> `EXPAND` | `RE_QUERY` | `STOP`):
          - Relative/pointer resolution (`"Mike went to the same university as Sarah"` -> `RE_QUERY` `"Sarah university"` -> finds `"Stanford University"`).
          - Cue-anchor frontier `EXPAND` across multi-session memories sharing a cue anchor.
          - Pluggable custom `policy_llm_fn` JSON controller.
@@ -3074,7 +3074,7 @@ async def test_memora_harmonic_representation_cue_anchors_weighted_rrf_and_itera
         extractor_adapter=extractor,
     )
     registrar = PlatformOntologyRegistrar(store)
-    await registrar.register_adk_app(AppMemoryManifest(tenant_id="t_memora", app_name="research_agent"))
+    await registrar.register_adk_app(AppMemoryManifest(tenant_id="t_harmonic", app_name="research_agent"))
     await registrar.register_adk_app(AppMemoryManifest(tenant_id="t_other", app_name="research_agent"))
 
     # 1. Ingest multi-clause memory with explicit LLM-style Harmonic abstraction + cues
@@ -3116,12 +3116,12 @@ async def test_memora_harmonic_representation_cue_anchors_weighted_rrf_and_itera
         "requiring 8 additional H100 nodes in us-west-2."
     )
     await service.add_events_to_memory(
-        app_name="t_memora:research_agent",
+        app_name="t_harmonic:research_agent",
         user_id="alice",
         events=[_make_event(long_value_1)],
     )
     await service.add_events_to_memory(
-        app_name="t_memora:research_agent",
+        app_name="t_harmonic:research_agent",
         user_id="alice",
         events=[_make_event(long_value_2)],
     )
@@ -3134,7 +3134,7 @@ async def test_memora_harmonic_representation_cue_anchors_weighted_rrf_and_itera
     )
 
     # Verify Harmonic decoupling: embedding matches primary_abstraction (NOT raw verbose content_text!)
-    alice_eps = [e for e in store.episodes if e.tenant_id == "t_memora" and e.user_id == "alice"]
+    alice_eps = [e for e in store.episodes if e.tenant_id == "t_harmonic" and e.user_id == "alice"]
     assert len(alice_eps) == 2
     assert alice_eps[0].primary_abstraction == "Jane updated Project Nexus sprint timeline"
     assert "Project Nexus resource constraints" in alice_eps[0].cue_anchors
@@ -3144,7 +3144,7 @@ async def test_memora_harmonic_representation_cue_anchors_weighted_rrf_and_itera
 
     # Verify CUE_ONLY mode dereferences shared cue -> BOTH linked primary episodes (zero cross-tenant leak!)
     cue_only_resp = await service.search_memory(
-        app_name="t_memora:research_agent",
+        app_name="t_harmonic:research_agent",
         user_id="alice",
         query="Project Nexus resource constraints",
         query_mode=HarmonicQueryMode.CUE_ONLY,
@@ -3154,11 +3154,11 @@ async def test_memora_harmonic_representation_cue_anchors_weighted_rrf_and_itera
     assert "8 additional H100 nodes" in cue_only_blob
     assert "TOP-SECRET-OTHER-TENANT-999" not in cue_only_blob
 
-    # 2. Memora-Control Iterative Policy Retriever: Cue-Frontier EXPAND
+    # 2. IterativePolicyRetriever: Cue-Frontier EXPAND
     # Query matches Memory 1 ("Jane updated Project Nexus sprint timeline") and asks about H100 nodes
     # which lives in Memory 2 (reachable in Frontier F via shared cue "Project Nexus resource constraints"!)
     exp_resp, exp_trace = await service.search_memory_with_trace(
-        app_name="t_memora:research_agent",
+        app_name="t_harmonic:research_agent",
         user_id="alice",
         query="Jane Project Nexus timeline H100 nodes",
         retrieval_strategy=RetrievalStrategy.ITERATIVE_POLICY,
@@ -3169,28 +3169,28 @@ async def test_memora_harmonic_representation_cue_anchors_weighted_rrf_and_itera
     assert exp_trace[0].action == "INIT_RETRIEVE"
     assert any(s.action in ("EXPAND", "STOP") for s in exp_trace[1:])
 
-    # 3. Memora-Control Iterative Policy Retriever: Relative / Pointer Resolution (`RE_QUERY`)
+    # 3. IterativePolicyRetriever: Relative / Pointer Resolution (`RE_QUERY`)
     # Ingest 6 filler episodes so initial top-5 for "Mike university" retrieves Mike's pointer
     # without accidentally pulling Sarah's unrelated Stanford episode in Step 0!
     await service.add_events_to_memory(
-        app_name="t_memora:research_agent",
+        app_name="t_harmonic:research_agent",
         user_id="bob",
-        events=[_make_event("Sarah graduated from Stanford University with honors in robotics.")],
+        events=[_make_event("Sarah earned her degree at Stanford with honors in robotics.")],
     )
     for idx in range(6):
         await service.add_events_to_memory(
-            app_name="t_memora:research_agent",
+            app_name="t_harmonic:research_agent",
             user_id="bob",
-            events=[_make_event(f"Mike completed quarterly engineering sprint {idx} review notes.")],
+            events=[_make_event(f"Mike completed university recruiting sprint {idx} review notes.")],
         )
     await service.add_events_to_memory(
-        app_name="t_memora:research_agent",
+        app_name="t_harmonic:research_agent",
         user_id="bob",
         events=[_make_event("Mike went to the same university as Sarah.")],
     )
 
     ptr_resp, ptr_trace = await service.search_memory_with_trace(
-        app_name="t_memora:research_agent",
+        app_name="t_harmonic:research_agent",
         user_id="bob",
         query="Which university did Mike attend?",
         query_mode=HarmonicQueryMode.PRIMARY_ONLY,
@@ -3200,7 +3200,7 @@ async def test_memora_harmonic_representation_cue_anchors_weighted_rrf_and_itera
     ptr_blob = "\n".join(m.content.parts[0].text for m in ptr_resp.memories)
     trace_actions = [s.action for s in ptr_trace]
     assert "RE_QUERY" in trace_actions
-    assert "Stanford University" in ptr_blob
+    assert "Stanford" in ptr_blob
     assert "TOP-SECRET-OTHER-TENANT-999" not in ptr_blob
 
     # 4. Pluggable custom LLM Policy Controller (`policy_llm_fn`)
@@ -3209,43 +3209,43 @@ async def test_memora_harmonic_representation_cue_anchors_weighted_rrf_and_itera
     async def mock_policy_llm(prompt: str) -> str:
         nonlocal llm_calls
         llm_calls += 1
-        assert "Memora-Control" in prompt
+        assert "iterative memory retrieval controller" in prompt
         if llm_calls == 1:
-            return '{"action": "RE_QUERY", "reason": "Follow pointer to Sarah", "confidence": 0.92, "new_query": "Sarah Stanford University"}'
-        return '{"action": "STOP", "reason": "Found Stanford University", "confidence": 0.99}'
+            return '{"action": "RE_QUERY", "reason": "Follow pointer to Sarah", "confidence": 0.92, "new_query": "Sarah Stanford degree"}'
+        return '{"action": "STOP", "reason": "Found Stanford", "confidence": 0.99}'
 
     custom_resp, custom_trace = await service.search_memory_with_trace(
-        app_name="t_memora:research_agent",
+        app_name="t_harmonic:research_agent",
         user_id="bob",
         query="Mike university",
         retrieval_strategy=RetrievalStrategy.ITERATIVE_POLICY,
         policy_llm_fn=mock_policy_llm,
     )
     assert [s.action for s in custom_trace] == ["INIT_RETRIEVE", "RE_QUERY", "STOP"]
-    assert "Stanford University" in "\n".join(m.content.parts[0].text for m in custom_resp.memories)
+    assert "Stanford" in "\n".join(m.content.parts[0].text for m in custom_resp.memories)
 
     # 5. FastAPI REST + RemoteCompositeMemoryService + MCP `recall_context` + Console UI + Cue Cleanup
     app = create_memory_platform_app(service=service, registrar=registrar, enable_outbox_worker=False)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://memora.local"
+        transport=httpx.ASGITransport(app=app), base_url="http://harmonic.local"
     ) as http_client:
-        remote = RemoteCompositeMemoryService(base_url="http://memora.local", http_client=http_client)
+        remote = RemoteCompositeMemoryService(base_url="http://harmonic.local", http_client=http_client)
         r_resp, r_trace = await remote.search_memory_with_trace(
-            app_name="t_memora:research_agent",
+            app_name="t_harmonic:research_agent",
             user_id="bob",
             query="Which university did Mike attend?",
             query_mode="primary_only",
             retrieval_strategy="iterative_policy",
         )
         assert any(s["action"] == "RE_QUERY" for s in r_trace)
-        assert "Stanford University" in "\n".join(m.content.parts[0].text for m in r_resp.memories)
+        assert "Stanford" in "\n".join(m.content.parts[0].text for m in r_resp.memories)
 
         mcp_call = await http_client.post(
             "/v1/mcp/call",
             json={
                 "tool_name": "recall_context",
                 "arguments": {
-                    "app_name": "t_memora:research_agent",
+                    "app_name": "t_harmonic:research_agent",
                     "user_id": "bob",
                     "query": "Which university did Mike attend?",
                     "query_mode": "primary_only",
@@ -3261,27 +3261,27 @@ async def test_memora_harmonic_representation_cue_anchors_weighted_rrf_and_itera
 
     # Bidirectional cue cleanup on delete & GDPR purge
     ep_to_del = alice_eps[1].episode_id
-    await service.delete_user_memory("t_memora:research_agent", "alice", ep_to_del)
+    await service.delete_user_memory("t_harmonic:research_agent", "alice", ep_to_del)
     # "Nexus GPU quota exhaustion" cue was only linked to ep_to_del -> must be pruned completely!
     remaining_alice_cues = [
         c.cue_text
         for (tid, _app, uid, _cid), c in store.cue_anchors.items()
-        if tid == "t_memora" and uid == "alice"
+        if tid == "t_harmonic" and uid == "alice"
     ]
     assert "Nexus GPU quota exhaustion" not in remaining_alice_cues
     assert "Project Nexus resource constraints" in remaining_alice_cues
 
-    await service.purge_user_lineage("t_memora:research_agent", "alice")
+    await service.purge_user_lineage("t_harmonic:research_agent", "alice")
     post_purge_cues = [
-        c for (tid, _app, uid, _cid), c in store.cue_anchors.items() if tid == "t_memora" and uid == "alice"
+        c for (tid, _app, uid, _cid), c in store.cue_anchors.items() if tid == "t_harmonic" and uid == "alice"
     ]
     assert len(post_purge_cues) == 0
 
 
 @pytest.mark.asyncio
-async def test_memora_plus_topical_segmentation_multi_query_relevance_filter_doc_builder_and_office_formats():
+async def test_topical_segmentation_multi_query_relevance_filter_doc_builder_and_office_formats():
     """
-    Validates all 5 beyond-Memora upgrades:
+    Validates advanced conversational & document retrieval upgrades:
       1. Topical Conversation Segmentation (`TopicalConversationSegmenter`, `segment_topically=True`)
          + atomic-to-parent segment hydration (`hydrate_parent_segments=True`) + LLM index auto-repair.
       2. Pre-Retrieval Multi-Query & Exact-Phrase Decomposition (`HarmonicQueryDecomposer`, `decompose_query=True`).
@@ -3311,8 +3311,8 @@ async def test_memora_plus_topical_segmentation_multi_query_relevance_filter_doc
 
     # 1. Topical Conversation Segmentation + LLM Index Repair Guarantee
     async def imperfect_llm_segmenter(_prompt: str) -> str:
-        # Deliberately omits index 3 and duplicates index 1 — Memora's `_validate_segments`
-        # aborts completely on this, whereas `_repair_indices` repairs to 100% turn coverage!
+        # Deliberately omits index 3 and duplicates index 1 — `_repair_indices`
+        # repairs partial/duplicate indices to 100% turn coverage!
         return '{"episodes": [{"topic": "Kubernetes cluster upgrade", "indices": [1, 1, 2]}, {"topic": "Q4 budget freeze", "indices": [4]}]}'
 
     repaired_segs = await TopicalConversationSegmenter.segment_turns(
@@ -3438,10 +3438,10 @@ Trigger this SOP whenever `pay-gw-eu-01` error rate exceeds 3% for 5 consecutive
 3. Verify synthetic SEPA settlement probe returns HTTP 200 under 80ms.
 """
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test-memora-plus"
+        transport=httpx.ASGITransport(app=app), base_url="http://test-harmonic-plus"
     ) as http_client:
         remote = RemoteCompositeMemoryService(
-            base_url="http://test-memora-plus", http_client=http_client
+            base_url="http://test-harmonic-plus", http_client=http_client
         )
         doc_res = await remote.ingest_document(
             app_name="t_plus:ops_assistant",

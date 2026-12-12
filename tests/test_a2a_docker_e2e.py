@@ -1061,7 +1061,7 @@ async def test_live_docker_postgres_rls_neo4j_redis_with_ollama_qwen3():
                 )
             ],
         )
-        # Filler turns + relative pointer fact for live qwen3 Memora-Control Policy `RE_QUERY`
+        # Filler turns + relative pointer fact for live qwen3 IterativePolicyRetriever `RE_QUERY`
         for idx in range(4):
             await service.add_events_to_memory(
                 app_name=app_full,
@@ -1102,7 +1102,7 @@ async def test_live_docker_postgres_rls_neo4j_redis_with_ollama_qwen3():
             leaked_cues = await raw_conn.fetchval("SELECT COUNT(*) FROM harmonic_cue_anchors;")
         assert int(leaked_cues or 0) == 0
 
-        # 4. Verify live `qwen3:8b` Memora-Control Policy Retriever (`policy_llm_fn=qwen3_json_fn`) resolves ORD-88009 -> ORD-77001 -> Expeditors-Customs-07
+        # 4. Verify live `qwen3:8b` IterativePolicyRetriever (`policy_llm_fn=qwen3_json_fn`) resolves ORD-88009 -> ORD-77001 -> Expeditors-Customs-07
         resp, trace = await service.search_memory_with_trace(
             app_name=app_full,
             user_id="elena",

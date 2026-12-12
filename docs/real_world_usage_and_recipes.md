@@ -482,7 +482,7 @@ report = await remote_memory.ingest_document(
     ),
 )
 
-# 3. Memora-Control Iterative Policy (`INIT_RETRIEVE -> EXPAND | RE_QUERY | STOP`) + Multi-Query + 1-3 Filter
+# 3. Iterative Frontier Policy (`INIT_RETRIEVE -> EXPAND | RE_QUERY | STOP`) + Multi-Query + 1-3 Filter
 resp, trace = await remote_memory.search_memory_with_trace(
     app_name="aurora_retail:order_fulfillment_agent",
     user_id="maya_lin",

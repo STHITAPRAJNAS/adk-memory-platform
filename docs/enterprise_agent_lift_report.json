@@ -1,5 +1,5 @@
 {
-  "benchmark_version": "0.4.1",
+  "benchmark_version": "0.5.0",
   "llm_and_embedding_mode": "LIVE_OLLAMA (qwen3:8b + nomic-embed-text)",
   "infrastructure_stack": {
     "episodic_and_seed_store": "PostgreSQL 16 + pgvector HNSW + BM25 GIN + RLS (:5433)",
@@ -14,9 +14,9 @@
     ]
   },
   "latencies_ms": {
-    "total_multi_agent_ingest_20_turns_ms": 4613.2,
-    "avg_turn_ingest_ms": 230.66,
-    "hybrid_3tier_recall_with_2hop_neo4j_and_redis_playbook_ms": 138.53
+    "total_multi_agent_ingest_20_turns_ms": 5243.51,
+    "avg_turn_ingest_ms": 262.18,
+    "hybrid_3tier_recall_with_2hop_neo4j_and_redis_playbook_ms": 122.34
   },
   "ab_comparison_metrics": {
     "1_active_state_precision_pct": {
@@ -58,8 +58,8 @@
       "sql_ddl_and_ossie_yaml_compiled": true,
       "steward_certified": true,
       "emergent_class_promoted_with_min_support_2": true,
-      "compacted_sleep_time_episodes": 32,
-      "synthesized_entity_dossiers": 93,
+      "compacted_sleep_time_episodes": 19,
+      "synthesized_entity_dossiers": 101,
       "pci_pan_redacted": true
     },
     "9_layer0_cognitive_memory_contracts": {
@@ -84,24 +84,23 @@
       "prometheus_metrics_served": true,
       "mcp_tool_count": 18
     },
-    "11_memora_harmonic_and_iterative_policy_retrieval": {
+    "11_harmonic_and_iterative_policy_retrieval": {
       "postgres_harmonic_cues_rls_fail_closed_under_app_user": true,
       "postgres_cue_only_channel_dereferenced": true,
-      "memora_control_policy_pointer_resolved": true,
+      "iterative_policy_pointer_resolved": true,
       "policy_trace_actions": [
         "INIT_RETRIEVE",
         "EXPAND",
-        "RE_QUERY",
-        "STOP"
+        "EXPAND",
+        "RE_QUERY"
       ]
     },
-    "12_memora_plus_segmentation_multiquery_filter_doc_runbooks_and_redis_cues": {
+    "12_segmentation_multiquery_filter_doc_runbooks_and_redis_cues": {
       "topical_segmentation_multiquery_and_relevance_filter": true,
       "hierarchical_doc_runbook_to_redis_playbook": true,
       "live_redis_harmonic_cue_only_and_gdpr_purge": true,
       "multiquery_trace_actions": [
         "DECOMPOSE_QUERY",
-        "HYDRATE_PARENTS",
         "RELEVANCE_FILTER"
       ]
     }

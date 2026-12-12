@@ -839,7 +839,7 @@ relationships:
             )
             revs = await remote_client.get_memory_revisions(app_name=v020_app, user_id="maya_lin")
             rev_actions = {r["action"] for r in revs}
-            # --- Evaluation 8 (Scenario 11): Memora Harmonic Representation & Iterative Policy Retrieval on Live Postgres (`platform_app_user` Fail-Closed RLS) ---
+            # --- Evaluation 8 (Scenario 11): Cue-Anchored Representation & Iterative Policy Retrieval on Live Postgres (`platform_app_user` Fail-Closed RLS) ---
             pg_app_dsn = os.environ.get(
                 "POSTGRES_APP_DSN",
                 "postgresql://platform_app_user:platform_secret@127.0.0.1:5433/adk_memory_platform",
@@ -915,14 +915,14 @@ relationships:
                 )
                 policy_blob = "\n".join(m.content.parts[0].text for m in policy_resp.memories)
                 policy_actions = [step.get("action") for step in policy_trace]
-                memora_policy_pointer_resolved = (
+                iterative_policy_pointer_resolved = (
                     any(a in policy_actions for a in ("EXPAND", "RE_QUERY"))
                     and "Kuehne-Nagel-Broker-01" in policy_blob
                 )
             finally:
                 await pg_app_adapter.close()
 
-            # --- Evaluation 9 (Scenario 12): Memora+ Topical Segmentation, Multi-Query, 1-3 Filter, Runbook Ingestion & Live Redis Cue Parity ---
+            # --- Evaluation 9 (Scenario 12): Topical Segmentation, Multi-Query, 1-3 Filter, Runbook Ingestion & Live Redis Cue Parity ---
             # 1) Topical segmentation on live PostgreSQL + multi-query + parent hydration + 1-3 relevance filter over REST
             await remote_client.add_events_to_memory(
                 app_name=v020_app,
@@ -1025,7 +1025,7 @@ relationships:
             mcp_meta = (await http_client.get("/v1/mcp/tools")).json()
 
             report = {
-                "benchmark_version": "0.4.1",
+                "benchmark_version": "0.5.0",
                 "llm_and_embedding_mode": (
                     f"LIVE_OLLAMA ({ollama_model} + {ollama_embed_model})"
                     if live_ollama
@@ -1115,13 +1115,13 @@ relationships:
                         "prometheus_metrics_served": prom_resp.status_code == 200 and "adk_memory_episodes_ingested_total" in prom_resp.text,
                         "mcp_tool_count": len(mcp_meta.get("tools", [])),
                     },
-                    "11_memora_harmonic_and_iterative_policy_retrieval": {
+                    "11_harmonic_and_iterative_policy_retrieval": {
                         "postgres_harmonic_cues_rls_fail_closed_under_app_user": harmonic_cues_rls_fail_closed,
                         "postgres_cue_only_channel_dereferenced": harmonic_cue_only_dereferenced,
-                        "memora_control_policy_pointer_resolved": memora_policy_pointer_resolved,
+                        "iterative_policy_pointer_resolved": iterative_policy_pointer_resolved,
                         "policy_trace_actions": policy_actions,
                     },
-                    "12_memora_plus_segmentation_multiquery_filter_doc_runbooks_and_redis_cues": {
+                    "12_segmentation_multiquery_filter_doc_runbooks_and_redis_cues": {
                         "topical_segmentation_multiquery_and_relevance_filter": topical_multiquery_and_filter_verified,
                         "hierarchical_doc_runbook_to_redis_playbook": doc_runbook_to_redis_playbook_verified,
                         "live_redis_harmonic_cue_only_and_gdpr_purge": redis_harmonic_cue_parity_verified,
@@ -1157,7 +1157,7 @@ relationships:
                         len(mcp_meta.get("tools", [])) == 18,
                         harmonic_cues_rls_fail_closed,
                         harmonic_cue_only_dereferenced,
-                        memora_policy_pointer_resolved,
+                        iterative_policy_pointer_resolved,
                         topical_multiquery_and_filter_verified,
                         doc_runbook_to_redis_playbook_verified,
                         redis_harmonic_cue_parity_verified,

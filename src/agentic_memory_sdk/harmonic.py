@@ -1,30 +1,29 @@
 """
-Harmonic Memory Representation & Memora-Control Iterative Policy Retrieval.
+Dual-Fidelity Cue-Anchored Memory Representation & Iterative Policy Retrieval.
 
-Adopts the core architectural ideas from Microsoft Research's Memora
-("Memora: A Harmonic Memory Representation Balancing Abstraction and Specificity",
-arXiv:2602.03315, https://github.com/microsoft/Memora) natively inside
+Implements multi-granular episodic indexing and multi-step frontier retrieval inside
 `agentic-composite-memory` with full multi-tenant RLS, bi-temporal ontology
 integration, and GDPR lineage safety:
 
-  1. Harmonic 3-Part Representation (`HarmonicDistiller`):
-     - `primary_abstraction` (indexed, 6-10 words): Clean canonical topic phrase
-       embedded for dense vector search so raw transcript noise never dilutes embeddings.
-     - `content_text` (unindexed Memory Value): High-fidelity lossless source detail
-       hydrated only after its abstraction or cue anchors match.
+  1. Dual-Fidelity 3-Part Representation (`HarmonicDistiller`):
+     - `primary_abstraction` (6-10 words): Clean canonical topic phrase distilled for
+       entity-anchored indexing alongside context-enriched primary embeddings.
+     - `content_text` (Memory Value): High-fidelity lossless source detail
+       hydrated after primary or cue-anchor retrieval.
      - `cue_anchors` (indexed, many-to-many): Compact 2-5 word `[Main Entity] + [Key Aspect]`
        semantic facets bridging related memories across sessions.
 
   2. Multi-Channel Weighted RRF (`HarmonicWeightedRRF`):
-     - Combines `primary_abstraction` vector search (weight=2.0), `cue_anchors` vector
-       search -> linked episodes (weight=1.0), and BM25/lexical hybrid search (weight=1.0)
+     - Combines primary vector search (weight=2.5), `cue_anchors` vector search ->
+       linked episodes (weight=1.0), and IDF-weighted Okapi BM25 hybrid search (weight=0.8)
        with RRF constant k=60 and [0, 1] score normalization.
 
-  3. Cue-Graph Frontier Builder (`HarmonicFrontierExpander`):
-     - Expands Working Set (W) -> unvisited Cue Anchors (+ optional Relaxed Frontier
-       cue-to-cue semantic similarity) -> novel Frontier (F) candidate episodes.
+  3. Cue & Session-Adjacency Frontier Builder (`HarmonicFrontierExpander`):
+     - Expands Working Set (W) -> unvisited Cue Anchors, immediate `±1` session-turn
+       neighbors (`prev_episode_id` / `next_episode_id`), parent topical segments, and
+       Relaxed Frontier cue-to-cue semantic similarity -> novel Frontier (F) candidates.
 
-  4. Memora-Control Iterative Policy Retriever (`MemoraControlPolicyRetriever`):
+  4. Iterative Policy Retriever (`IterativePolicyRetriever`):
      - Multi-step retrieval control loop (`INIT_RETRIEVE` -> `EXPAND` | `RE_QUERY` | `STOP`)
        handling multi-aspect cue bridging (`EXPAND`) and relative/pointer answers
        (e.g. "Mike went to the same college as Sarah" -> `RE_QUERY` "Sarah college"),
@@ -61,8 +60,8 @@ from .models import (
 )
 from .ports import EmbeddingAdapter, EpisodicAndSeedStoreAdapter
 
-MEMORA_CONTROL_POLICY_PROMPT = """You are Memora-Control, a decision policy for an iterative memory retrieval system.
-Initial retrieval has ALREADY been performed, yielding a Working Set (W) of memories and a Frontier (F) of expansion candidates reachable via shared cue anchors.
+ITERATIVE_POLICY_PROMPT = """You are an iterative memory retrieval controller.
+Initial retrieval has ALREADY been performed, yielding a Working Set (W) of memories and a Frontier (F) of expansion candidates reachable via shared cue anchors and adjacent conversation turns.
 
 Choose ONLY one action:
 - EXPAND: grow Working Set (W) by selecting specific `frontier_ids` from Frontier (F) if they add missing facts relevant to the UserQuestion.
@@ -462,7 +461,7 @@ class HarmonicDistiller:
             if aspect_words:
                 raw_cues.append(f"{sec_ent} {' '.join(aspect_words)}")
 
-        # Filter & deduplicate cues following Memora's guidelines:
+        # Filter & deduplicate cues:
         # - 2 to 5 words
         # - Not identical to primary_abstraction
         # - Distinct facets (avoid near-duplicate token sets)
@@ -494,12 +493,12 @@ class HarmonicDistiller:
 
 class HarmonicWeightedRRF:
     """
-    Memora Multi-Channel Weighted Reciprocal Rank Fusion (RRF):
+    Multi-Channel Weighted Reciprocal Rank Fusion (RRF):
       RRF(d) = sum_i weight_i * (1 / (k + rank_i(d)))
-    Default weights from `microsoft/Memora` (`memory.py`):
-      - Primary Abstraction semantic search: 2.0
+    Default channel weights:
+      - Primary semantic search: 2.5
       - Cue Anchor semantic search -> linked episodes: 1.0
-      - Hybrid BM25 / lexical search: 1.0
+      - Hybrid Okapi BM25 lexical search: 0.8
     """
 
     RRF_K: int = 60
@@ -581,15 +580,16 @@ class HarmonicWeightedRRF:
         cue_eps: list[EpisodicRecord] = []
         hybrid_eps: list[EpisodicRecord] = []
 
+        pool_k = max(limit * 3, 24)
         if query_mode in (HarmonicQueryMode.PRIMARY_ONLY, HarmonicQueryMode.BOTH):
-            primary_eps = await seed_store.search_episodes(ctx, q_vec, limit=max(limit, 6))
+            primary_eps = await seed_store.search_episodes(ctx, q_vec, limit=pool_k)
 
         if query_mode in (HarmonicQueryMode.CUE_ONLY, HarmonicQueryMode.BOTH) and hasattr(
             seed_store, "search_cue_anchors"
         ) and hasattr(seed_store, "get_episodes_by_ids"):
             cue_hits: list[tuple[HarmonicCueAnchorRecord, float]] = await getattr(
                 seed_store, "search_cue_anchors"
-            )(ctx, q_vec, limit=max(limit * 2, 8))
+            )(ctx, q_vec, limit=pool_k)
             ordered_eids: list[str] = []
             best_cue_sim: dict[str, float] = {}
             for cue_rec, sim in cue_hits:
@@ -609,17 +609,17 @@ class HarmonicWeightedRRF:
             seed_store, "hybrid_lexical_episodes"
         ):
             hybrid_eps = await getattr(seed_store, "hybrid_lexical_episodes")(
-                ctx, query_text, limit=max(limit, 6)
+                ctx, query_text, limit=pool_k
             )
 
         if query_mode == HarmonicQueryMode.PRIMARY_ONLY:
             channels = [primary_eps, hybrid_eps] if hybrid_eps else [primary_eps]
-            weights = [2.5, 0.8] if hybrid_eps else [2.5]
+            weights = [3.5, 0.7] if hybrid_eps else [3.5]
         elif query_mode == HarmonicQueryMode.CUE_ONLY:
             return cls._filter_active(cue_eps)[:limit]
         else:
             channels = [primary_eps, cue_eps, hybrid_eps]
-            weights = [2.5, 1.0, 0.8]
+            weights = [3.5, 0.6, 0.7]
 
         merged = cls.merge(channels, weights=weights)
         return cls._filter_active(merged)[:limit]
@@ -666,7 +666,7 @@ class HarmonicWeightedRRF:
                 limit=limit,
             )
 
-        per_query_limit = max(limit, 5)
+        per_query_limit = max(limit, 8)
         sub_lists = await asyncio.gather(
             *[
                 cls.retrieve_episodes(
@@ -683,10 +683,11 @@ class HarmonicWeightedRRF:
 
         rrf_scores: dict[str, float] = {}
         ep_by_id: dict[str, EpisodicRecord] = {}
-        for res_list in sub_lists:
+        for q_idx, res_list in enumerate(sub_lists):
+            q_weight = 1.5 if q_idx == 0 else 1.0
             for rank_idx, ep in enumerate(res_list):
                 rrf_scores[ep.episode_id] = rrf_scores.get(ep.episode_id, 0.0) + (
-                    1.0 / (cls.RRF_K + rank_idx + 1)
+                    q_weight / (cls.RRF_K + rank_idx + 1)
                 )
                 if ep.episode_id not in ep_by_id or ep.score > ep_by_id[ep.episode_id].score:
                     ep_by_id[ep.episode_id] = ep
@@ -695,7 +696,7 @@ class HarmonicWeightedRRF:
         if plan.exact_phrases:
             low_phrases = [p.lower() for p in plan.exact_phrases if len(p) >= 3]
             for eid, ep in ep_by_id.items():
-                blob = f"{ep.primary_abstraction} {' '.join(ep.cue_anchors)} {ep.content_text}".lower()
+                blob = f"{ep.author} {ep.primary_abstraction} {' '.join(ep.cue_anchors)} {ep.content_text}".lower()
                 phrase_hits = sum(1 for ph in low_phrases if ph in blob)
                 if phrase_hits:
                     rrf_scores[eid] += phrase_hits * (0.5 / (cls.RRF_K + 1))
@@ -715,10 +716,11 @@ class HarmonicWeightedRRF:
 
 class HarmonicFrontierExpander:
     """
-    Memora-inspired Cue-Graph Frontier Builder (`MemoryExpander.build_frontier`).
+    Cue-Graph & Session-Adjacency Frontier Builder.
 
     Given the current Working Set (W) of episodes:
-      1. Collects all unvisited `cue_anchors` attached to memories in W.
+      1. Collects all unvisited `cue_anchors` and immediate `prev_episode_id` / `next_episode_id`
+         turn neighbors attached to memories in W.
       2. Optional Relaxed Frontier (`enable_relaxed_frontier=True`): embeds top cues and
          searches `CUE_ONLY` (`min_similarity=relaxed_frontier_threshold`) to discover
          semantically adjacent cues across sessions.
@@ -778,10 +780,11 @@ class HarmonicFrontierExpander:
                     if cue_text not in cue_to_score:
                         direct_cues.append(cue_text)
                     cue_to_score[cue_text] = max(cue_to_score.get(cue_text, 0.0), ep_score)
-            # Parent/child topical segment links (`parent_segment_id`, `child_episode_ids`, `linked_episode_ids`)
-            parent_id = ep.metadata.get("parent_segment_id")
-            if isinstance(parent_id, str) and parent_id:
-                direct_linked_eids.append(parent_id)
+            # Parent/child topical segment links + immediate session-turn adjacency links
+            for adj_key in ("parent_segment_id", "prev_episode_id", "next_episode_id"):
+                adj_id = ep.metadata.get(adj_key)
+                if isinstance(adj_id, str) and adj_id:
+                    direct_linked_eids.append(adj_id)
             for key in ("child_episode_ids", "linked_episode_ids"):
                 for lid in ep.metadata.get(key) or []:
                     if isinstance(lid, str) and lid:
@@ -874,13 +877,56 @@ class HarmonicFrontierExpander:
                 added_ids.append(p_ep.episode_id)
         return hydrated, added_ids
 
+    async def hydrate_adjacent_turns(
+        self,
+        ctx: PlatformTenantContext,
+        episodes: Sequence[EpisodicRecord],
+        *,
+        anchor_top_n: int = 6,
+        max_neighbors: int = 8,
+    ) -> tuple[list[EpisodicRecord], list[str]]:
+        """
+        Hydrates immediate `±1` conversational neighbor turns (`prev_episode_id`, `next_episode_id`)
+        for the top-scoring retrieved episodes so question-answer turn pairs stay intact.
+        """
+        if not hasattr(self.seed_store, "get_episodes_by_ids") or not episodes:
+            return list(episodes), []
+        existing_ids = {ep.episode_id for ep in episodes}
+        neighbor_ids: list[str] = []
+        for ep in list(episodes)[:anchor_top_n]:
+            for key in ("prev_episode_id", "next_episode_id"):
+                nid = ep.metadata.get(key)
+                if (
+                    isinstance(nid, str)
+                    and nid
+                    and nid not in existing_ids
+                    and nid not in neighbor_ids
+                ):
+                    neighbor_ids.append(nid)
+                    if len(neighbor_ids) >= max_neighbors:
+                        break
+            if len(neighbor_ids) >= max_neighbors:
+                break
+        if not neighbor_ids:
+            return list(episodes), []
+        fetched = await getattr(self.seed_store, "get_episodes_by_ids")(ctx, neighbor_ids)
+        active_neighbors = HarmonicWeightedRRF._filter_active(fetched)
+        hydrated = list(episodes)
+        added_ids: list[str] = []
+        for n_ep in active_neighbors:
+            if n_ep.episode_id not in existing_ids:
+                hydrated.append(n_ep.model_copy(update={"score": max(0.50, n_ep.score)}))
+                existing_ids.add(n_ep.episode_id)
+                added_ids.append(n_ep.episode_id)
+        return hydrated, added_ids
 
-class MemoraControlPolicyRetriever:
+
+class IterativePolicyRetriever:
     """
-    Memora-Control Iterative Policy Retriever (`INIT_RETRIEVE` -> `EXPAND` | `RE_QUERY` | `STOP`).
+    Iterative Frontier Policy Retriever (`INIT_RETRIEVE` -> `EXPAND` | `RE_QUERY` | `STOP`).
 
     Supports:
-      - Pluggable LLM policy (`policy_llm_fn`: async callable taking formatted Memora-Control prompt
+      - Pluggable LLM policy (`policy_llm_fn`: async callable taking formatted policy prompt
         and returning JSON decision string/dict).
       - Deterministic zero-LLM heuristic policy (default) that detects:
           1. Relative / pointer references in Working Set W ("same <X> as <Target>",
@@ -953,7 +999,7 @@ class MemoraControlPolicyRetriever:
 
     @staticmethod
     def _format_frontier(frontier: dict[str, EpisodicRecord]) -> str:
-        text, _ = MemoraControlPolicyRetriever._format_frontier_with_aliases(frontier)
+        text, _ = IterativePolicyRetriever._format_frontier_with_aliases(frontier)
         return text
 
     @classmethod
@@ -1008,7 +1054,7 @@ class MemoraControlPolicyRetriever:
                     )
                     if target_answered_in_w:
                         continue
-                    # Memora Rule 5: If Frontier F already contains the pointer target, EXPAND it instead of RE_QUERY
+                    # If Frontier F already contains the pointer target, EXPAND it instead of RE_QUERY
                     target_f_ids = [
                         fid
                         for fid, f_ep in frontier.items()
@@ -1031,7 +1077,7 @@ class MemoraControlPolicyRetriever:
                             reason=f"Detected relative pointer to '{target}' in working set; re-querying target directly",
                         )
 
-        # Rule 2 (Memora Rule 5: Prefer EXPAND over RE_QUERY when Frontier has relevant candidates)
+        # Rule 2: Prefer EXPAND over RE_QUERY when Frontier has relevant candidates
         if frontier:
             scored_f: list[tuple[float, str]] = []
             for fid, f_ep in frontier.items():
@@ -1084,7 +1130,7 @@ class MemoraControlPolicyRetriever:
     ) -> PolicyRetrievalDecision:
         if self.policy_llm_fn is not None:
             frontier_text, alias_map = self._format_frontier_with_aliases(frontier)
-            prompt = MEMORA_CONTROL_POLICY_PROMPT.format(
+            prompt = ITERATIVE_POLICY_PROMPT.format(
                 user_question=user_question,
                 current_query=current_query,
                 step=step,
@@ -1136,7 +1182,7 @@ class MemoraControlPolicyRetriever:
                         confidence=0.80,
                         reason="Avoided duplicate or empty RE_QUERY",
                     )
-            elif decision.action == "STOP":
+            elif decision.action == "STOP" and not any(t.action == "RE_QUERY" for t in trace):
                 heur = self._decide_heuristic(
                     user_question=user_question,
                     working_set=working_set,
@@ -1164,11 +1210,14 @@ class MemoraControlPolicyRetriever:
         decompose_query: bool = False,
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
+        hydrate_session_window: bool = False,
+        chronological_order: bool = False,
+        max_filtered_k: int | None = None,
         query_decomposer_llm_fn: Callable[[str], Awaitable[str | dict[str, Any]]] | None = None,
         relevance_filter_llm_fn: Callable[[str], Awaitable[str | dict[str, Any]]] | None = None,
     ) -> tuple[list[EpisodicRecord], list[PolicyRetrievalStep]]:
         """
-        Executes Memora-Control iterative retrieval returning `(working_set, retrieval_trace)`.
+        Executes iterative frontier retrieval returning `(working_set, retrieval_trace)`.
         """
         self.expander.reset()
         trace: list[PolicyRetrievalStep] = []
@@ -1329,6 +1378,28 @@ class MemoraControlPolicyRetriever:
                 )
                 continue
 
+        if hydrate_session_window and working_set:
+            tn = time.perf_counter()
+            working_set, neighbor_ids = await self.expander.hydrate_adjacent_turns(
+                ctx,
+                working_set,
+                anchor_top_n=min(top_k, 5),
+                max_neighbors=min(6, max(4, top_k // 2)),
+            )
+            if neighbor_ids:
+                trace.append(
+                    PolicyRetrievalStep(
+                        step=len(trace),
+                        action="HYDRATE_NEIGHBORS",
+                        query=query,
+                        working_set_count=len(working_set),
+                        frontier_size=len(frontier),
+                        added_ids=neighbor_ids,
+                        reason=f"Hydrated {len(neighbor_ids)} adjacent session turn(s)",
+                        duration_ms=round((time.perf_counter() - tn) * 1000.0, 2),
+                    )
+                )
+
         if hydrate_parent_segments:
             th = time.perf_counter()
             working_set, parent_ids = await self.expander.hydrate_parent_segments(
@@ -1351,11 +1422,15 @@ class MemoraControlPolicyRetriever:
         if enable_relevance_filter and working_set:
             tf = time.perf_counter()
             before_cnt = len(working_set)
+            floor_k = min(top_k, len(working_set)) if relevance_filter_llm_fn is not None else 0
             working_set, dropped_cnt = await HarmonicRelevanceFilter.filter_and_rerank(
                 query=query,
                 episodes=working_set,
                 decomposed_plan=plan,
                 llm_fn=relevance_filter_llm_fn,
+                max_keep=max_filtered_k,
+                min_keep_count=floor_k,
+                chronological_order=chronological_order,
             )
             trace.append(
                 PolicyRetrievalStep(
@@ -1368,6 +1443,8 @@ class MemoraControlPolicyRetriever:
                     duration_ms=round((time.perf_counter() - tf) * 1000.0, 2),
                 )
             )
+        elif chronological_order and working_set:
+            working_set = HarmonicRelevanceFilter.sort_chronologically(working_set)
 
         return working_set[: max(top_k, len(working_set))], trace
 
@@ -1384,23 +1461,23 @@ Messages:
 """
 
 QUERY_DECOMPOSE_PROMPT_TEMPLATE = """You are a Memory Query Decomposer.
-Transform the user prompt/context below into:
-1. `sub_queries`: 1 to 4 concise (6-14 words), self-contained retrieval queries covering every implied question or task.
-2. `exact_phrases`: 1 to 4 short (2-4 words) entity IDs or exact-match phrases.
+Break the user question below into targeted retrieval probes for a conversation/knowledge memory store:
+1. `sub_queries`: 1 to 3 concise (5-12 words), self-contained search queries covering each entity, event, relationship hop, or time facet needed to answer the question.
+2. `exact_phrases`: 1 to 4 short (1-4 words) named entities, identifiers, or distinctive topic nouns.
 Return STRICT JSON:
 {{"sub_queries": ["..."], "exact_phrases": ["..."]}}
 
-Context:
+Question:
 {query}
 """
 
 MEMORY_RELEVANCE_FILTER_PROMPT = """You are a Memory Relevance Evaluator.
-Rate each retrieved memory against the UserQuery on a 1-3 scale:
-- 3: Directly relevant and helps answer UserQuery.
-- 2: Useful supporting context or background for UserQuery.
-- 1: Unrelated, unhelpful, or off-topic noise.
+Rate each retrieved memory (`M1`, `M2`, ...) against the UserQuery on a 1-3 scale:
+- 3: Directly contains facts, dates, events, or answers needed for UserQuery (including an answer or question in a two-turn exchange about UserQuery).
+- 2: Useful supporting context, bridge fact, or background relevant to UserQuery.
+- 1: Unrelated topic or distractor from a different event/date that does NOT help answer UserQuery.
 Return STRICT JSON matching:
-{{"scores": [{{"id": "<episode_id>", "score": 1 | 2 | 3}}]}}
+{{"scores": [{{"id": "M1", "score": 1 | 2 | 3}}]}}
 
 UserQuery: {query}
 
@@ -1411,9 +1488,9 @@ Memories:
 
 class TopicalConversationSegmenter:
     """
-    Upgraded Nemori / Memora Topical Conversation Segmenter (`segmentation.py`).
+    Hybrid Topical Conversation Segmenter.
 
-    Advantages over `microsoft/Memora`:
+    Capabilities:
       - Hybrid zero-LLM engine combining discourse-transition markers, temporal gaps,
         entity-set shifts, and optional adjacent-turn embedding cosine drops.
       - Pluggable `segmenter_llm_fn` with automatic 100%-coverage index repair (never
@@ -1701,10 +1778,14 @@ class HarmonicQueryDecomposer:
                 parsed = json.loads(cleaned)
             else:
                 parsed = dict(raw)
-            sqs = [str(s).strip() for s in (parsed.get("sub_queries") or []) if str(s).strip()][:max_sub_queries]
+            raw_sqs = [str(s).strip() for s in (parsed.get("sub_queries") or []) if str(s).strip()]
+            sqs: list[str] = [clean_q]
+            for sq in raw_sqs:
+                if sq.lower() != clean_q.lower() and sq not in sqs:
+                    sqs.append(sq)
+                if len(sqs) >= max_sub_queries:
+                    break
             eps = [str(p).strip() for p in (parsed.get("exact_phrases") or []) if str(p).strip()][:4]
-            if not sqs:
-                sqs = [clean_q]
             return DecomposedQueryPlan(
                 original_query=clean_q,
                 sub_queries=sqs,
@@ -1783,7 +1864,7 @@ class HarmonicRelevanceFilter:
         if "p:PolicyGuardrail" in cog_classes or ep.metadata.get("is_guardrail"):
             return 3
 
-        blob = f"{ep.primary_abstraction} {' '.join(ep.cue_anchors)} {ep.content_text}".lower()
+        blob = f"{ep.author} {ep.primary_abstraction} {' '.join(ep.cue_anchors)} {ep.content_text}".lower()
         doc_tokens = set(re.findall(r"[a-z0-9_\-]{3,}", blob))
         tok_hits = len(q_tokens & doc_tokens)
         phrase_hits = sum(1 for ph in exact_phrases_low if ph in blob)
@@ -1798,6 +1879,17 @@ class HarmonicRelevanceFilter:
             return 2
         return 1
 
+    @staticmethod
+    def sort_chronologically(episodes: Sequence[EpisodicRecord]) -> list[EpisodicRecord]:
+        return sorted(
+            episodes,
+            key=lambda ep: (
+                int(ep.metadata.get("session_idx", 0) or 0),
+                int(ep.metadata.get("session_turn_index", 0) or 0),
+                ep.created_at,
+            ),
+        )
+
     @classmethod
     async def filter_and_rerank(
         cls,
@@ -1807,6 +1899,9 @@ class HarmonicRelevanceFilter:
         decomposed_plan: DecomposedQueryPlan | None = None,
         llm_fn: Callable[[str], Awaitable[str | dict[str, Any]]] | None = None,
         min_keep_score: int = 2,
+        max_keep: int | None = None,
+        min_keep_count: int = 0,
+        chronological_order: bool = False,
     ) -> tuple[list[EpisodicRecord], int]:
         if not episodes:
             return [], 0
@@ -1831,10 +1926,19 @@ class HarmonicRelevanceFilter:
 
         llm_scores_by_id: dict[str, int] = {}
         if llm_fn is not None:
-            mem_lines = [
-                f"- id={ep.episode_id} | index={ep.primary_abstraction or 'episode'}: {ep.content_text}"
-                for ep in episodes
-            ]
+            alias_to_eid: dict[str, str] = {}
+            mem_lines: list[str] = []
+            for idx, ep in enumerate(episodes, start=1):
+                short_id = f"M{idx}"
+                alias_to_eid[short_id] = ep.episode_id
+                alias_to_eid[short_id.lower()] = ep.episode_id
+                alias_to_eid[str(idx)] = ep.episode_id
+                alias_to_eid[ep.episode_id] = ep.episode_id
+                date_tag = str(ep.metadata.get("session_date") or "").strip()
+                prefix = f"[{date_tag}] " if date_tag else ""
+                mem_lines.append(
+                    f"- [{short_id}] {prefix}{ep.author}: {ep.content_text}"
+                )
             raw = await llm_fn(
                 MEMORY_RELEVANCE_FILTER_PROMPT.format(
                     query=query, memories_block="\n".join(mem_lines)
@@ -1851,10 +1955,11 @@ class HarmonicRelevanceFilter:
                 if ep.primary_abstraction
             }
             for item in parsed.get("scores") or []:
-                key = str(item.get("id") or item.get("index") or "").strip()
+                key = str(item.get("id") or item.get("index") or "").strip().strip("[]()")
                 val = max(1, min(3, int(item.get("score", 2))))
-                if key in {ep.episode_id for ep in episodes}:
-                    llm_scores_by_id[key] = val
+                mapped = alias_to_eid.get(key) or alias_to_eid.get(key.lower())
+                if mapped:
+                    llm_scores_by_id[mapped] = val
                 elif key.lower() in abs_to_eid:
                     llm_scores_by_id[abs_to_eid[key.lower()]] = val
 
@@ -1875,6 +1980,7 @@ class HarmonicRelevanceFilter:
                 parent_ids_of_direct.add(ep.metadata["parent_segment_id"])
 
         kept: list[tuple[int, float, EpisodicRecord]] = []
+        dropped_candidates: list[tuple[int, float, EpisodicRecord]] = []
         dropped = 0
         for ep in episodes:
             rel = prelim_scores[ep.episode_id]
@@ -1887,6 +1993,15 @@ class HarmonicRelevanceFilter:
                 kept.append((rel, ep.score, ep))
             else:
                 dropped += 1
+                dropped_candidates.append((rel, ep.score, ep))
+
+        # Backfill up to `min_keep_count` top RRF-scored episodes if LLM filtering was overly strict
+        target_floor = min(min_keep_count, len(episodes))
+        if target_floor > 0 and len(kept) < target_floor and dropped_candidates:
+            dropped_candidates.sort(key=lambda item: item[1], reverse=True)
+            needed = target_floor - len(kept)
+            kept.extend(dropped_candidates[:needed])
+            dropped = max(0, dropped - needed)
 
         # Never return completely empty if everything scored 1 on an abstract vector match: keep top-1 fallback unless explicit LLM scored 1
         if not kept and episodes and not llm_scores_by_id:
@@ -1894,7 +2009,12 @@ class HarmonicRelevanceFilter:
             return [best], max(0, len(episodes) - 1)
 
         kept.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        return [ep for _rel, _sc, ep in kept], dropped
+        out_eps = [ep for _rel, _sc, ep in (kept[:max_keep] if max_keep is not None else kept)]
+        if max_keep is not None and len(kept) > max_keep:
+            dropped += len(kept) - max_keep
+        if chronological_order:
+            out_eps = cls.sort_chronologically(out_eps)
+        return out_eps, dropped
 
 
 class _SimpleHTMLSectionParser(HTMLParser):

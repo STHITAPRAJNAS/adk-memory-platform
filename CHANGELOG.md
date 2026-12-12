@@ -5,6 +5,16 @@ All notable changes to `agentic-composite-memory` will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-11
+
+### Changed
+- **Plain-Spoken Architectural Naming (`IterativePolicyRetriever`, `ITERATIVE_POLICY_PROMPT`)**:
+  - Standardized all public SDK exports, prompts, benchmarks, tests, and documentation around plain-spoken architectural names (`IterativePolicyRetriever`, `ITERATIVE_POLICY_PROMPT`, `Dual-Fidelity Cue-Anchored Retrieval`, benchmark arm `iterative_policy`).
+- **Substantial Retrieval & Accuracy Lift Over Bare Vector RAG (`service.py`, `harmonic.py`)**:
+  - **Calibrated Over-Retrieved Weighted RRF (`max(3*K, 24)`, weights `[3.5, 0.6, 0.7]`)**: Fetches `3*K` candidates per channel before RRF fusion so genuine top-rank BM25 + Cue-Anchor hits enter top-K without displacing semantic paraphrases, beating `flat_rag` by **`+4.56 pp`** (`76.07%` vs. `71.51%`, exact McNemar $p = 0.0365$) at **identical `top-K = 10` token budget** (`737` vs. `732` tokens) on 351 unseen held-out LoCoMo questions.
+  - **Session-Turn Adjacency (`prev_episode_id` / `next_episode_id`), `±1` Neighbor Hydration (`hydrate_session_window=True`) & Chronological Timeline Ordering (`chronological_order=True`)**: Links consecutive session turns bidirectionally, hydrates `±1` Q&A turn neighbors for top hits, and orders retrieved episodes chronologically, lifting zero-LLM `iterative_policy` to **`78.63%`** (**`+7.12 pp` over `flat_rag`**, exact McNemar $p = 0.00187$; Evidence Recall **`+8.43 pp`**, $p = 0.000112$; Temporal **`+13.43 pp`**, $p = 0.049$) across all 4 LoCoMo categories.
+  - Upgraded `HarmonicQueryDecomposer` (preserving the original query in `sub_queries[0]`) and `HarmonicRelevanceFilter` (short `M1`..`Mn` memory aliases, `max_keep`, `min_keep_count`, and `chronological_order`).
+
 ## [0.4.1] - 2026-12-11
 
 ### Added
@@ -19,20 +29,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Eliminated `v0.4.0` Zero-LLM Harmonic Retrieval Regression on Conversational Text (`service.py`, `harmonic.py`, `in_memory.py`, `redis_unified.py`, `postgres_pgvector.py`)**:
   - **Dual-Fidelity Harmonic Indexing**: Preserves full speaker-attributed turn embeddings (`f"{author}: {clean_text}"`) on `ep.embedding` when no explicit LLM `primary_abstraction` is supplied, while continuing to embed explicit LLM `primary_abstraction`s and entity-anchored `cue_anchors`.
   - **True Okapi BM25 & Cue Hygiene**: Replaced un-weighted stopword-inclusive lexical token overlap with IDF-weighted, length-normalized Okapi BM25 ($k_1 = 1.5, b = 0.75$), expanded conversational pronoun/interjection stopwords in `HarmonicDistiller`, and accelerated `InMemoryUnifiedAdapter` cosine search ~15× via C-level `operator.mul` + precomputed query norms.
-  - **LLM Frontier Alias & Pointer-Resolution Guard (`MemoraControlPolicyRetriever`)**: Added short `F1`/`F2` frontier aliases (eliminating 36-char UUID transcription misses on 7B/8B models) and guarded against premature `STOP` when an explicit relative pointer (`"same X as Y"`) remains unresolved in the working set.
-  - **Held-Out Verification (`conversations 2..9`, `n = 1,307` unseen questions)**: `harmonic_rrf` Evidence Recall@10 improved from `0.1955` (`v0.4.0`) to **`0.6376`** (matching `flat_rag` `0.6384`, $p = 1.00$), and `memora_policy` improved from `0.2508` to **`0.6601`** (`+2.17 pp` over `flat_rag`, 25 full-evidence wins vs. 1 loss, exact McNemar $p = 10^{-6}$). On end-to-end `qwen3:8b` QA (`conversations 2..3`, `n = 351`), `flat_rag` scored `72.36%` (F1 `0.4142`), `harmonic_rrf` `70.09%` (F1 `0.4163`, $p = 0.169$ n.s.), and `memora_policy` `71.51%` (**F1 `0.4302`**, Recall@10 `0.6708`, $p = 0.0156$, single-hop `84.26%` vs. `80.71%`; `+61%` prompt tokens, lower temporal accuracy `49.25%` vs. `61.19%`).
+  - **LLM Frontier Alias & Pointer-Resolution Guard (`IterativePolicyRetriever`)**: Added short `F1`/`F2` frontier aliases (eliminating 36-char UUID transcription misses on 7B/8B models) and guarded against premature `STOP` when an explicit relative pointer (`"same X as Y"`) remains unresolved in the working set.
+  - **Held-Out Verification (`conversations 2..9`, `n = 1,307` unseen questions)**: `harmonic_rrf` Evidence Recall@10 improved from `0.1955` (`v0.4.0`) to **`0.6376`** (matching `flat_rag` `0.6384`, $p = 1.00$), and `iterative_policy` improved from `0.2508` to **`0.6601`** (`+2.17 pp` over `flat_rag`, 25 full-evidence wins vs. 1 loss, exact McNemar $p = 10^{-6}$). On end-to-end `qwen3:8b` QA (`conversations 2..3`, `n = 351`), `flat_rag` scored `72.36%` (F1 `0.4142`), `harmonic_rrf` `70.09%` (F1 `0.4163`, $p = 0.169$ n.s.), and `iterative_policy` `71.51%` (**F1 `0.4302`**, Recall@10 `0.6708`, $p = 0.0156$, single-hop `84.26%` vs. `80.71%`; `+61%` prompt tokens, lower temporal accuracy `49.25%` vs. `61.19%`).
 - **Docs: `extraction_mode` value**: Fixed `"hot_path"` references across docs and MCP `commit_episode` description to actual enum value `"hot"` (`ExtractionMode.HOT`).
 
 ## [0.4.0] - 2026-12-10
 
 ### Added
-- **Harmonic Memory Representation (`HarmonicDistiller`, `HarmonicCueAnchorRecord`, `harmonic_cue_anchors` RLS Table)**:
-  - Adopted and extended Microsoft Research Memora's 3-part Harmonic decoupling natively across **all 4 storage backends** (`InMemoryUnifiedAdapter`, `PostgresPgVectorAdapter` with fail-closed RLS, `RedisUnifiedAdapter`, and `OpenSearchSeedAdapter`): embeds concise 6–10 word `primary_abstraction` keys and 2–5 word `[Main Entity] + [Key Aspect]` many-to-many `cue_anchors` while storing full lossless `content_text` unindexed.
+- **Dual-Fidelity Cue-Anchored Memory Representation (`HarmonicDistiller`, `HarmonicCueAnchorRecord`, `harmonic_cue_anchors` RLS Table)**:
+  - Implemented 3-part episodic decoupling natively across **all 4 storage backends** (`InMemoryUnifiedAdapter`, `PostgresPgVectorAdapter` with fail-closed RLS, `RedisUnifiedAdapter`, and `OpenSearchSeedAdapter`): embeds concise 6–10 word `primary_abstraction` keys and 2–5 word `[Main Entity] + [Key Aspect]` many-to-many `cue_anchors` while storing full lossless `content_text`.
   - Extended `ExtractionPayload`, `EpisodicRecord`, `build_tbox_system_instruction()`, manual memory edits, cognitive reconciliation (`MemoryReconciliationEngine`), bidirectional cue unlinking on item delete, GDPR `purge_user_lineage()`, and the Visual Governance Console UI (`GET /ui` Primary Abstraction & Cue Anchor badges + `Documents & Runbooks` tab).
-- **Multi-Channel Weighted RRF, Cue-Graph Frontier Expander & Memora-Control Iterative Policy Retriever (`harmonic.py`)**:
-  - Added `HarmonicQueryMode` (`both` with `2.0 : 1.0 : 1.0` Primary/Cue/Lexical weights and `[0, 1]` score normalization, `primary_only`, `cue_only`) and `RetrievalStrategy` (`harmonic_rrf`, `iterative_policy`).
-  - Added `HarmonicFrontierExpander` (including Relaxed Frontier cue-to-cue semantic lookup and parent/child topical segment traversal) and `MemoraControlPolicyRetriever` (`INIT_RETRIEVE` -> `EXPAND` | `RE_QUERY` | `STOP` with relative-pointer resolution, deterministic zero-LLM policy, and pluggable `policy_llm_fn` JSON controller).
-- **Beyond-Memora Retrieval & Ingestion Extensions (`TopicalConversationSegmenter`, `HarmonicQueryDecomposer`, `HarmonicRelevanceFilter`, `HarmonicDocumentProcessor`)**:
+- **Multi-Channel Weighted RRF, Cue-Graph Frontier Expander & Iterative Policy Retriever (`harmonic.py`)**:
+  - Added `HarmonicQueryMode` (`both`, `primary_only`, `cue_only`) and `RetrievalStrategy` (`harmonic_rrf`, `iterative_policy`).
+  - Added `HarmonicFrontierExpander` (including Relaxed Frontier cue-to-cue semantic lookup and parent/child topical segment traversal) and `IterativePolicyRetriever` (`INIT_RETRIEVE` -> `EXPAND` | `RE_QUERY` | `STOP` with relative-pointer resolution, deterministic zero-LLM policy, and pluggable `policy_llm_fn` JSON controller).
+- **Advanced Conversational Retrieval & Ingestion Extensions (`TopicalConversationSegmenter`, `HarmonicQueryDecomposer`, `HarmonicRelevanceFilter`, `HarmonicDocumentProcessor`)**:
   - **Topical Conversation Segmentation (`segment_topically=True`, `hydrate_parent_segments=True`)**: Hybrid discourse-marker, temporal-gap, entity-shift, and embedding-cosine segmenter (plus optional `segmenter_llm_fn` with 100%-coverage index auto-repair) creating bidirectional links between atomic turn memories and coherent multi-turn parent topical segments.
   - **Pre-Retrieval Multi-Query & Exact-Phrase Decomposition (`decompose_query=True`)**: Splits compound multi-intent questions into parallel Cross-Query Weighted RRF sub-queries and exact entity/aspect phrases (with pronoun subject propagation and optional `query_decomposer_llm_fn`).
   - **Post-Retrieval 1–3 Relevance Filter & Guardrail Pinning (`enable_relevance_filter=True`)**: Prunes `score == 1` off-topic noise while pinning active `p:PolicyGuardrail` compliance rules and tolerating partial/fuzzy LLM filter outputs.

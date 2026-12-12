@@ -96,11 +96,11 @@ Either enable the **built-in multi-replica-safe Sleep-Time Maintenance Worker** 
 3. **Compacts raw session turns** into `[AUTO_SESSION_SUMMARY]` episodes (preserving `pinned_cognitive` records such as `p:UserPreference`, `p:PolicyGuardrail`, and `p:EpisodicLesson`).
 4. **Prunes noisy overflow edges** below `min_overflow_confidence` and **synthesizes Layer-3 `[Dossier: ...]` summaries**.
 
-### 4.3 Tuning Harmonic Retrieval, Memora-Control Policy & Document Ingestion (`v0.4.0`+)
-> [!NOTE]
+### 4.3 Tuning Dual-Fidelity Retrieval, Iterative Frontier Policy & Document Ingestion (`v0.4.0`+)
+> [!TIP]
 > **Empirical Guidance from the Public LoCoMo Benchmark ([benchmarks_locomo.md](./benchmarks_locomo.md)):**
-> - With **`v0.4.1` Dual-Fidelity Harmonic + Okapi BM25** indexing, single-pass `harmonic_rrf` matches `flat_rag` Evidence Recall@10 (`0.638` vs. `0.638` across 1,307 unseen questions, $p = 1.00$) while preserving PII scrubbing, reconciliation, and cue indexing.
-> - **`iterative_policy` (`MemoraControlPolicyRetriever`)** significantly increases **Evidence Recall@10** (`0.660` vs. `0.638`, `+2.17 pp`, 25 wins vs. 1 loss, exact McNemar $p = 10^{-6}$ across 1,307 unseen questions) and **Token F1** (`0.430` vs. `0.414` on `qwen3:8b`), at **+61% prompt tokens** (`1,175` vs. `732`) and higher retrieval latency. On relative-date temporal questions, extra expanded dated turns can distract 7B/8B answerers (`49.3%` vs. `61.2%`); pair `iterative_policy` with `enable_relevance_filter=True` or Tier-2 bi-temporal graph edges for date-sensitive queries.
+> - **Single-pass `harmonic_rrf`** beats plain `flat_rag` by **`+4.56 pp`** (`76.07%` vs. `71.51%`, exact McNemar $p = 0.0365$, `n = 351` unseen held-out questions) at virtually **zero extra prompt tokens** (`737` vs. `732`) via calibrated `[3.5, 0.6, 0.7]` Weighted RRF over-retrieval (`max(3*K, 24)`) and IDF-weighted Okapi BM25.
+> - **Multi-step `iterative_policy` (`IterativePolicyRetriever`)** with `decompose_query=True`, `hydrate_session_window=True`, and `chronological_order=True` lifts accuracy by **`+7.12 pp`** (`78.63%` vs. `71.51%`, $p = 0.00187$; Evidence Recall `+8.43 pp`, $p = 0.000112$; Temporal `+13.43 pp`, $p = 0.049$) with **zero retrieval-time LLM calls**, at `2.16×` prompt tokens (`1,580` vs. `732`).
 
 - **Single-Pass Harmonic RRF vs. Iterative Policy (`retrieval_strategy`)**:
   - Use `retrieval_strategy="harmonic_rrf"` (default) for fast single-pass recall (~80 ms in-memory, `<15 ms` indexed `pgvector` HNSW).

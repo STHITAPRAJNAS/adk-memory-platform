@@ -85,7 +85,7 @@ from .harmonic import (
     HarmonicQueryDecomposer,
     HarmonicRelevanceFilter,
     HarmonicWeightedRRF,
-    MemoraControlPolicyRetriever,
+    IterativePolicyRetriever,
     TopicalConversationSegmenter,
 )
 from .models import (
@@ -472,6 +472,7 @@ class CompositeMemoryService(BaseMemoryService):
 
         # 1. Scrub PII/Secrets and embed raw episodic chunks
         prev_text: str | None = None
+        session_turn_idx = 0
         for ev in events:
             if not getattr(ev, "content", None) or not getattr(ev.content, "parts", None):
                 continue
@@ -489,6 +490,8 @@ class CompositeMemoryService(BaseMemoryService):
             prev_text = clean_text
 
             ep_meta = dict(custom_metadata or {})
+            ep_meta["session_turn_index"] = session_turn_idx
+            session_turn_idx += 1
             cog_types: list[str] = []
             primary_abs = ""
             cue_list: list[str] = []
@@ -509,16 +512,24 @@ class CompositeMemoryService(BaseMemoryService):
                 if cue_list:
                     ep_meta["cue_anchors"] = list(cue_list)
 
-            # Dual-Fidelity Harmonic Indexing:
+            # Dual-Fidelity Indexing:
             # 1) Keep full speaker-attributed turn semantics on `ep.embedding` so primary vector search
-            #    never suffers regex-truncation recall loss on conversational turns.
-            # 2) Index concise `primary_abstraction` + `[Entity + Aspect]` `cue_anchors` in `harmonic_cue_anchors`
-            #    so focused sub-facet queries also get noise-free dense vectors.
-            embed_input = (
-                f"{author}: {clean_text}"
-                if author and author.lower() not in ("user", "agent", "assistant", "system", "document_ingestor", "segment_summary")
-                else clean_text
+            #    never suffers truncation or cross-turn topic dilution.
+            # 2) Index concise `[Entity + Aspect]` `cue_anchors` in `harmonic_cue_anchors`
+            #    and link `prev_episode_id` / `next_episode_id` for session-window hydration.
+            is_named_dialogue = bool(
+                author
+                and author.lower()
+                not in (
+                    "user",
+                    "agent",
+                    "assistant",
+                    "system",
+                    "document_ingestor",
+                    "segment_summary",
+                )
             )
+            embed_input = f"{author}: {clean_text}" if is_named_dialogue else clean_text
             vec = await self.embedder.embed(embed_input)
 
             now_dt = datetime.now(timezone.utc)
@@ -594,6 +605,14 @@ class CompositeMemoryService(BaseMemoryService):
 
         if not episodic_records:
             return
+
+        # Link consecutive non-ephemeral turns within this session batch bidirectionally
+        seq_non_eph = [ep for ep in episodic_records if not ep.metadata.get("ephemeral")]
+        for seq_i, seq_ep in enumerate(seq_non_eph):
+            if seq_i > 0:
+                seq_ep.metadata["prev_episode_id"] = seq_non_eph[seq_i - 1].episode_id
+            if seq_i + 1 < len(seq_non_eph):
+                seq_ep.metadata["next_episode_id"] = seq_non_eph[seq_i + 1].episode_id
 
         # 1b. Optional Topical Conversation Segmentation & Atomic-Fact <-> Parent-Segment Linking
         if segment_topically:
@@ -947,6 +966,8 @@ class CompositeMemoryService(BaseMemoryService):
         decompose_query: bool = False,
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
+        hydrate_session_window: bool = False,
+        chronological_order: bool = False,
         policy_llm_fn: Any = None,
         query_decomposer_llm_fn: Any = None,
         relevance_filter_llm_fn: Any = None,
@@ -963,6 +984,8 @@ class CompositeMemoryService(BaseMemoryService):
             decompose_query=decompose_query,
             enable_relevance_filter=enable_relevance_filter,
             hydrate_parent_segments=hydrate_parent_segments,
+            hydrate_session_window=hydrate_session_window,
+            chronological_order=chronological_order,
             policy_llm_fn=policy_llm_fn,
             query_decomposer_llm_fn=query_decomposer_llm_fn,
             relevance_filter_llm_fn=relevance_filter_llm_fn,
@@ -983,6 +1006,8 @@ class CompositeMemoryService(BaseMemoryService):
         decompose_query: bool = False,
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
+        hydrate_session_window: bool = False,
+        chronological_order: bool = False,
         policy_llm_fn: Any = None,
         query_decomposer_llm_fn: Any = None,
         relevance_filter_llm_fn: Any = None,
@@ -1000,9 +1025,9 @@ class CompositeMemoryService(BaseMemoryService):
         eff_decomposer_llm_fn = query_decomposer_llm_fn or self.query_decomposer_llm_fn
         eff_filter_llm_fn = relevance_filter_llm_fn or self.relevance_filter_llm_fn
 
-        # 1. Harmonic Episodic Retrieval (Single-Pass Weighted RRF OR Memora-Control Iterative Policy)
+        # 1. Dual-Fidelity Episodic Retrieval (Single-Pass Weighted RRF OR Iterative Policy)
         if strategy == RetrievalStrategy.ITERATIVE_POLICY:
-            policy_retriever = MemoraControlPolicyRetriever(
+            policy_retriever = IterativePolicyRetriever(
                 seed_store=self.seed_store,
                 embedder=self.embedder,
                 max_steps=max_policy_steps,
@@ -1021,6 +1046,8 @@ class CompositeMemoryService(BaseMemoryService):
                     decompose_query=decompose_query,
                     enable_relevance_filter=enable_relevance_filter,
                     hydrate_parent_segments=hydrate_parent_segments,
+                    hydrate_session_window=hydrate_session_window,
+                    chronological_order=chronological_order,
                     query_decomposer_llm_fn=eff_decomposer_llm_fn,
                     relevance_filter_llm_fn=eff_filter_llm_fn,
                 ),

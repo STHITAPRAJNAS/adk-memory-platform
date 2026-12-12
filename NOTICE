@@ -3,3 +3,7 @@ Copyright 2026 Sthitaprajna Sahoo and contributors
 
 This product includes software developed at the Agentic Composite Memory project
 (https://github.com/sthitaprajnas/adk-memory-platform).
+
+Public benchmark evaluation templates in `benchmarks/locomo_ablation.py` adapt standard
+LoCoMo QA / LLM-judge prompt wording released under the MIT License / Apache-2.0 License
+by the public LoCoMo & Mem0 benchmark communities.

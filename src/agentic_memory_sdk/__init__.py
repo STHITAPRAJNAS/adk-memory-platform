@@ -47,7 +47,7 @@ from .governance import (
     TokenBudgetSerializer,
 )
 from .harmonic import (
-    MEMORA_CONTROL_POLICY_PROMPT,
+    ITERATIVE_POLICY_PROMPT,
     MEMORY_RELEVANCE_FILTER_PROMPT,
     QUERY_DECOMPOSE_PROMPT_TEMPLATE,
     SEGMENTATION_PROMPT_TEMPLATE,
@@ -57,7 +57,7 @@ from .harmonic import (
     HarmonicQueryDecomposer,
     HarmonicRelevanceFilter,
     HarmonicWeightedRRF,
-    MemoraControlPolicyRetriever,
+    IterativePolicyRetriever,
     TopicalConversationSegmenter,
 )
 from .llm_extractors import (
@@ -171,8 +171,8 @@ __all__ = [
     "HarmonicDistiller",
     "HarmonicWeightedRRF",
     "HarmonicFrontierExpander",
-    "MemoraControlPolicyRetriever",
-    "MEMORA_CONTROL_POLICY_PROMPT",
+    "IterativePolicyRetriever",
+    "ITERATIVE_POLICY_PROMPT",
     "SEGMENTATION_PROMPT_TEMPLATE",
     "QUERY_DECOMPOSE_PROMPT_TEMPLATE",
     "MEMORY_RELEVANCE_FILTER_PROMPT",
