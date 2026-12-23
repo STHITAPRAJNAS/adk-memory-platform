@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -79,6 +80,7 @@ from .governance import (
     TokenBudgetSerializer,
 )
 from .harmonic import (
+    HarmonicAtomicFactDistiller,
     HarmonicDistiller,
     HarmonicDocumentProcessor,
     HarmonicFrontierExpander,
@@ -152,6 +154,7 @@ class CompositeMemoryService(BaseMemoryService):
         segmenter_llm_fn: Any = None,
         query_decomposer_llm_fn: Any = None,
         relevance_filter_llm_fn: Any = None,
+        fact_distiller_llm_fn: Any = None,
     ):
         self.registry = registry_adapter
         self.seed_store = seed_store_adapter
@@ -167,6 +170,7 @@ class CompositeMemoryService(BaseMemoryService):
         self.segmenter_llm_fn = segmenter_llm_fn
         self.query_decomposer_llm_fn = query_decomposer_llm_fn
         self.relevance_filter_llm_fn = relevance_filter_llm_fn
+        self.fact_distiller_llm_fn = fact_distiller_llm_fn
         if playbook_adapter is not None:
             self.playbook_adapter: PlaybookStoreAdapter = playbook_adapter
         elif isinstance(seed_store_adapter, PlaybookStoreAdapter):
@@ -296,7 +300,11 @@ class CompositeMemoryService(BaseMemoryService):
             elif target_episodes and not raw_extraction.is_ephemeral_chitchat:
                 # Enrich target episodes with ontology-aware Harmonic Primary Abstraction & Cue Anchors
                 for ep in target_episodes:
-                    if ep.metadata.get("ephemeral"):
+                    if (
+                        ep.metadata.get("ephemeral")
+                        or ep.metadata.get("is_atomic_fact")
+                        or ep.metadata.get("is_parent_segment")
+                    ):
                         continue
                     enriched_abs, enriched_cues = HarmonicDistiller.distill(
                         ep.content_text, payload=raw_extraction
@@ -446,6 +454,8 @@ class CompositeMemoryService(BaseMemoryService):
         extraction_mode: ExtractionMode | str | None = None,
         segment_topically: bool = False,
         segmenter_llm_fn: Any = None,
+        extract_atomic_facts: bool = False,
+        fact_distiller_llm_fn: Any = None,
     ) -> None:
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
         ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
@@ -469,6 +479,14 @@ class CompositeMemoryService(BaseMemoryService):
 
         episodic_records: list[EpisodicRecord] = []
         sanitized_transcript: list[str] = []
+        reconciliation_pool: list[EpisodicRecord] | None = None
+        batch_episode_by_id: dict[str, EpisodicRecord] = {}
+        pending_reconciliation_patches: list[dict[str, Any]] = []
+        pending_revisions: list[MemoryRevisionRecord] = []
+        reconcile_total_ms = 0.0
+        reconcile_noop_count = 0
+        reconcile_updated_count = 0
+        ingested_turn_count = 0
 
         # 1. Scrub PII/Secrets and embed raw episodic chunks
         prev_text: str | None = None
@@ -545,28 +563,77 @@ class CompositeMemoryService(BaseMemoryService):
                 ep_meta["expires_at"] = computed_exp
 
             # Free-text cognitive reconciliation (ADD / UPDATE / RESOLVE / NOOP)
+            # Single DB fetch per batch: reconcile against and mutate an in-memory working set.
             reconcile_decision = None
             if not is_ephemeral:
-                existing_user_eps = await self._fetch_user_episodes_for_reconciliation(ctx)
+                t_rec0 = time.perf_counter()
+                if reconciliation_pool is None:
+                    fetched_eps = await self._fetch_user_episodes_for_reconciliation(ctx)
+                    reconciliation_pool = [
+                        ep.model_copy(update={"metadata": dict(ep.metadata)})
+                        for ep in fetched_eps
+                    ]
+                    self.observability.inc("reconciliation_db_fetches")
                 reconcile_decision = MemoryReconciliationEngine.reconcile_episode(
                     clean_text,
-                    existing_user_eps,
+                    reconciliation_pool,
                     new_primary_abstraction=primary_abs,
                 )
+                reconcile_total_ms += (time.perf_counter() - t_rec0) * 1000.0
                 if reconcile_decision.action == "NOOP":
-                    self.observability.inc("reconcile_noop")
+                    reconcile_noop_count += 1
                     continue
                 if reconcile_decision.action in ("UPDATE", "RESOLVE") and reconcile_decision.target_episode_id:
-                    await self._apply_reconciliation_to_target(
-                        ctx=ctx,
-                        target_episode_id=reconcile_decision.target_episode_id,
-                        action=reconcile_decision.action,
-                        reason=reconcile_decision.reason,
-                        new_content=reconcile_decision.merged_content or clean_text,
+                    target_id = reconcile_decision.target_episode_id
+                    action_val = reconcile_decision.action
+                    status_val = "SUPERSEDED" if action_val == "UPDATE" else "RESOLVED"
+                    exp_iso = (
+                        datetime.now(timezone.utc)
+                        + timedelta(days=ctx.tbox.retention_policy.completed_goal_ttl_days)
+                    ).isoformat()
+                    prev_content: str | None = None
+                    for pool_ep in reconciliation_pool:
+                        if pool_ep.episode_id == target_id:
+                            prev_content = pool_ep.content_text
+                            pool_ep.metadata["reconciled_status"] = status_val
+                            if action_val == "RESOLVE":
+                                pool_ep.expires_at = exp_iso
+                                pool_ep.metadata["expires_at"] = exp_iso
+                            break
+
+                    if target_id in batch_episode_by_id:
+                        intra_ep = batch_episode_by_id[target_id]
+                        intra_ep.metadata["reconciled_status"] = status_val
+                        if action_val == "RESOLVE":
+                            intra_ep.expires_at = exp_iso
+                            intra_ep.metadata["expires_at"] = exp_iso
+                    else:
+                        pending_reconciliation_patches.append(
+                            {
+                                "episode_id": target_id,
+                                "action": action_val,
+                                "status": status_val,
+                                "expires_at": exp_iso if action_val == "RESOLVE" else None,
+                                "unlink_cues": action_val == "UPDATE",
+                            }
+                        )
+
+                    pending_revisions.append(
+                        MemoryRevisionRecord(
+                            tenant_id=ctx.tenant_id,
+                            app_name=ctx.app_name,
+                            user_id=ctx.user_id,
+                            memory_id=target_id,
+                            action="UPDATE" if action_val == "UPDATE" else "RESOLVE",
+                            previous_content=prev_content,
+                            new_content=reconcile_decision.merged_content or clean_text,
+                            reason=reconcile_decision.reason,
+                            actor="memory_reconciliation_engine",
+                        )
                     )
-                    ep_meta["reconciled_from_episode_id"] = reconcile_decision.target_episode_id
-                    ep_meta["reconciliation_action"] = reconcile_decision.action
-                    self.observability.inc("reconcile_updated")
+                    ep_meta["reconciled_from_episode_id"] = target_id
+                    ep_meta["reconciliation_action"] = action_val
+                    reconcile_updated_count += 1
 
             ep = EpisodicRecord(
                 tenant_id=ctx.tenant_id,
@@ -584,24 +651,35 @@ class CompositeMemoryService(BaseMemoryService):
                 metadata=ep_meta,
             )
             episodic_records.append(ep)
-            add_rev = MemoryRevisionRecord(
-                tenant_id=ctx.tenant_id,
-                app_name=ctx.app_name,
-                user_id=ctx.user_id,
-                memory_id=ep.episode_id,
-                action="ADD",
-                new_content=clean_text,
-                reason=(
-                    reconcile_decision.reason
-                    if reconcile_decision
-                    else "Ephemeral turn stored"
-                ),
-                actor=author,
+            batch_episode_by_id[ep.episode_id] = ep
+            if not is_ephemeral and reconciliation_pool is not None:
+                reconciliation_pool.append(
+                    ep.model_copy(update={"metadata": dict(ep.metadata)})
+                )
+            pending_revisions.append(
+                MemoryRevisionRecord(
+                    tenant_id=ctx.tenant_id,
+                    app_name=ctx.app_name,
+                    user_id=ctx.user_id,
+                    memory_id=ep.episode_id,
+                    action="ADD",
+                    new_content=clean_text,
+                    reason=(
+                        reconcile_decision.reason
+                        if reconcile_decision
+                        else "Ephemeral turn stored"
+                    ),
+                    actor=author,
+                )
             )
-            await self._persist_revision(add_rev)
-            self.observability.inc("episodes_ingested")
+            ingested_turn_count += 1
             if not is_ephemeral:
                 sanitized_transcript.append(f"{author}: {clean_text}")
+
+        if reconciliation_pool is not None:
+            self.observability.observe_latency("reconciliation_ms", reconcile_total_ms)
+        if reconcile_noop_count:
+            self.observability.inc("reconcile_noop", reconcile_noop_count)
 
         if not episodic_records:
             return
@@ -615,11 +693,14 @@ class CompositeMemoryService(BaseMemoryService):
                 seq_ep.metadata["next_episode_id"] = seq_non_eph[seq_i + 1].episode_id
 
         # 1b. Optional Topical Conversation Segmentation & Atomic-Fact <-> Parent-Segment Linking
-        if segment_topically:
+        topical_segments_count = 0
+        atomic_facts_count = 0
+        eff_fact_llm_fn = fact_distiller_llm_fn or self.fact_distiller_llm_fn
+        if segment_topically or extract_atomic_facts:
             non_ephemeral_eps = [
                 ep for ep in episodic_records if not ep.metadata.get("ephemeral")
             ]
-            if len(non_ephemeral_eps) >= 2:
+            if non_ephemeral_eps:
                 turn_dicts = [
                     {
                         "author": ep.author,
@@ -634,51 +715,140 @@ class CompositeMemoryService(BaseMemoryService):
                     segmenter_llm_fn=segmenter_llm_fn or self.segmenter_llm_fn,
                 )
                 parent_segments_to_add: list[EpisodicRecord] = []
+                fact_tasks: list[tuple[list[EpisodicRecord], str | None, int, Any]] = []
+                ref_ts = str(
+                    (custom_metadata or {}).get("session_date")
+                    or (custom_metadata or {}).get("reference_timestamp")
+                    or ""
+                ).strip()
+
                 for seg in segments:
                     seg_children = [
                         non_ephemeral_eps[i]
                         for i in seg.turn_indices
                         if 0 <= i < len(non_ephemeral_eps)
                     ]
-                    if len(seg_children) < 2:
+                    if not seg_children:
                         continue
-                    parent_id = str(uuid.uuid4())
-                    child_ids = [c.episode_id for c in seg_children]
-                    seg_cues = HarmonicDistiller.distill_cue_anchors(
-                        seg.combined_text, primary_abstraction=seg.topic
-                    )
-                    seg_vec = await self.embedder.embed(seg.topic or seg.combined_text)
-                    parent_meta = {
-                        **(custom_metadata or {}),
-                        "is_parent_segment": True,
-                        "segment_index": seg.segment_index,
-                        "segment_topic": seg.topic,
-                        "shift_reason": seg.shift_reason,
-                        "child_episode_ids": child_ids,
-                        "primary_abstraction": seg.topic,
-                        "cue_anchors": seg_cues,
-                    }
-                    parent_ep = EpisodicRecord(
-                        episode_id=parent_id,
-                        tenant_id=ctx.tenant_id,
-                        app_name=ctx.app_name,
-                        user_id=ctx.user_id,
-                        session_id=session_id or seg_children[0].session_id,
-                        namespace=ctx.app_private_namespace,
-                        author="segment_summary",
-                        content_text=f"[TOPICAL_EPISODE: {seg.topic}]\n{seg.combined_text}",
-                        primary_abstraction=seg.topic,
-                        cue_anchors=seg_cues,
-                        embedding=seg_vec,
-                        metadata=parent_meta,
-                    )
-                    for child_ep in seg_children:
-                        child_ep.metadata["parent_segment_id"] = parent_id
-                        child_ep.metadata["segment_topic"] = seg.topic
-                    parent_segments_to_add.append(parent_ep)
+                    first_turn_idx = int(seg_children[0].metadata.get("session_turn_index", 0) or 0)
+                    parent_id: str | None = None
+                    if len(seg_children) >= 2:
+                        parent_id = str(uuid.uuid4())
+                        child_ids = [c.episode_id for c in seg_children]
+                        seg_cues = HarmonicDistiller.distill_cue_anchors(
+                            seg.combined_text, primary_abstraction=seg.topic
+                        )
+                        seg_vec = await self.embedder.embed(seg.topic or seg.combined_text)
+                        parent_meta = {
+                            **(custom_metadata or {}),
+                            "is_parent_segment": True,
+                            "segment_index": seg.segment_index,
+                            "segment_topic": seg.topic,
+                            "shift_reason": seg.shift_reason,
+                            "child_episode_ids": child_ids,
+                            "session_turn_index": first_turn_idx,
+                            "primary_abstraction": seg.topic,
+                            "cue_anchors": seg_cues,
+                        }
+                        parent_ep = EpisodicRecord(
+                            episode_id=parent_id,
+                            tenant_id=ctx.tenant_id,
+                            app_name=ctx.app_name,
+                            user_id=ctx.user_id,
+                            session_id=session_id or seg_children[0].session_id,
+                            namespace=ctx.app_private_namespace,
+                            author="segment_summary",
+                            content_text=f"[TOPICAL_EPISODE: {seg.topic}]\n{seg.combined_text}",
+                            primary_abstraction=seg.topic,
+                            cue_anchors=seg_cues,
+                            embedding=seg_vec,
+                            metadata=parent_meta,
+                        )
+                        for child_ep in seg_children:
+                            child_ep.metadata["parent_segment_id"] = parent_id
+                            child_ep.metadata["segment_topic"] = seg.topic
+                        parent_segments_to_add.append(parent_ep)
+
+                    if extract_atomic_facts:
+                        fact_tasks.append((seg_children, parent_id, first_turn_idx, seg.combined_text))
+
                 if parent_segments_to_add:
                     episodic_records.extend(parent_segments_to_add)
-                    self.observability.inc("topical_segments_created", len(parent_segments_to_add))
+                    topical_segments_count = len(parent_segments_to_add)
+
+                if extract_atomic_facts and fact_tasks:
+                    fact_sem = asyncio.Semaphore(4)
+
+                    async def _distill_one(seg_txt: str):
+                        async with fact_sem:
+                            return await HarmonicAtomicFactDistiller.distill_segment(
+                                seg_txt,
+                                reference_timestamp=ref_ts,
+                                llm_fn=eff_fact_llm_fn,
+                            )
+
+                    distilled_lists = await asyncio.gather(
+                        *[_distill_one(stxt) for (_ch, _pid, _tidx, stxt) in fact_tasks]
+                    )
+                    staged_facts: list[tuple[list[EpisodicRecord], str | None, int, str, str, list[str]]] = []
+                    for (seg_children, parent_id, first_turn_idx, _stxt), facts in zip(
+                        fact_tasks, distilled_lists
+                    ):
+                        for f_item in facts:
+                            clean_idx = PIIScrubber.scrub(f_item.index)
+                            clean_ft = PIIScrubber.scrub(f_item.fact_text)
+                            clean_cues = [PIIScrubber.scrub(c) for c in f_item.cues if c.strip()]
+                            staged_facts.append(
+                                (seg_children, parent_id, first_turn_idx, clean_idx, clean_ft, clean_cues)
+                            )
+
+                    if staged_facts:
+                        fact_vecs = await asyncio.gather(
+                            *[
+                                self.embedder.embed(f"{c_idx}: {c_ft}")
+                                for (_ch, _pid, _tidx, c_idx, c_ft, _cc) in staged_facts
+                            ]
+                        )
+                        for (seg_children, parent_id, first_turn_idx, c_idx, c_ft, c_cues), f_vec in zip(
+                            staged_facts, fact_vecs
+                        ):
+                            f_meta: dict[str, Any] = {
+                                **(custom_metadata or {}),
+                                "is_atomic_fact": True,
+                                "source_episode_ids": [c.episode_id for c in seg_children],
+                                "session_turn_index": first_turn_idx,
+                                "primary_abstraction": c_idx,
+                                "cue_anchors": c_cues,
+                            }
+                            if parent_id:
+                                f_meta["parent_segment_id"] = parent_id
+                            fact_ep = EpisodicRecord(
+                                tenant_id=ctx.tenant_id,
+                                app_name=ctx.app_name,
+                                user_id=ctx.user_id,
+                                session_id=session_id or seg_children[0].session_id,
+                                namespace=ctx.app_private_namespace,
+                                author="atomic_fact",
+                                content_text=c_ft,
+                                primary_abstraction=c_idx,
+                                cue_anchors=c_cues,
+                                embedding=f_vec,
+                                metadata=f_meta,
+                            )
+                            episodic_records.append(fact_ep)
+                            pending_revisions.append(
+                                MemoryRevisionRecord(
+                                    tenant_id=ctx.tenant_id,
+                                    app_name=ctx.app_name,
+                                    user_id=ctx.user_id,
+                                    memory_id=fact_ep.episode_id,
+                                    action="ADD",
+                                    new_content=c_ft,
+                                    reason="Distilled decontextualized atomic fact from conversation segment",
+                                    actor="atomic_fact_distiller",
+                                )
+                            )
+                            atomic_facts_count += 1
 
         # 2. Hot-Path Mode vs. Sleep-Time Deferred Mode
         vertex_upserts: list[GraphVertexUpsert] = []
@@ -706,25 +876,38 @@ class CompositeMemoryService(BaseMemoryService):
                 },
             )
 
-        # 4. Atomic ACID Commit to Seed/Episodic Store + Outbox + Harmonic Cue Anchor Index
-        await self.seed_store.commit_episodes_and_outbox(
-            ctx, episodic_records, vertex_upserts, outbox_op
+        # 4. Pre-compute cue anchor embeddings & commit all writes in ONE atomic transaction
+        await self._commit_ingestion_transaction(
+            ctx=ctx,
+            episodic_records=episodic_records,
+            vertex_upserts=vertex_upserts,
+            outbox_op=outbox_op,
+            reconciliation_patches=pending_reconciliation_patches,
+            revisions=pending_revisions,
         )
-        await self._index_episode_cue_anchors(ctx, episodic_records)
+        self.observability.inc("episodes_ingested", ingested_turn_count)
+        if reconcile_updated_count:
+            self.observability.inc("reconcile_updated", reconcile_updated_count)
+        if topical_segments_count:
+            self.observability.inc("topical_segments_created", topical_segments_count)
+        if atomic_facts_count:
+            self.observability.inc("atomic_facts_distilled", atomic_facts_count)
 
         if self.sync_outbox_immediately and outbox_op is not None:
             await self.process_outbox_batch(batch_size=10)
 
-    async def _index_episode_cue_anchors(
+    async def _build_episode_cue_anchor_records(
         self, ctx: PlatformTenantContext, episodes: Sequence[EpisodicRecord]
-    ) -> None:
-        """Embeds and persists many-to-many Harmonic Cue Anchors linking cues -> episode_ids."""
-        if not hasattr(self.seed_store, "upsert_cue_anchors"):
-            return
+    ) -> list[HarmonicCueAnchorRecord]:
+        """Embeds novel cue anchor phrases before opening the storage write transaction."""
+        if not hasattr(self.seed_store, "upsert_cue_anchors") and not hasattr(
+            self.seed_store, "commit_ingestion_batch"
+        ):
+            return []
         cue_to_ep_ids: dict[str, list[str]] = {}
         cue_display: dict[str, str] = {}
         for ep in episodes:
-            if ep.metadata.get("ephemeral"):
+            if ep.metadata.get("ephemeral") or ep.metadata.get("reconciled_status") == "SUPERSEDED":
                 continue
             for raw_cue in ep.cue_anchors:
                 norm = " ".join(raw_cue.strip().lower().split())
@@ -733,10 +916,10 @@ class CompositeMemoryService(BaseMemoryService):
                 cue_display.setdefault(norm, raw_cue.strip())
                 cue_to_ep_ids.setdefault(norm, []).append(ep.episode_id)
         if not cue_to_ep_ids:
-            return
+            return []
         norms = list(cue_to_ep_ids.keys())
         vecs = await asyncio.gather(*(self.embedder.embed(cue_display[n]) for n in norms))
-        records = [
+        return [
             HarmonicCueAnchorRecord(
                 cue_id=HarmonicCueAnchorRecord.deterministic_id(
                     ctx.tenant_id, ctx.app_name, ctx.user_id, cue_display[n]
@@ -751,6 +934,61 @@ class CompositeMemoryService(BaseMemoryService):
             )
             for n, vec in zip(norms, vecs)
         ]
+
+    async def _commit_ingestion_transaction(
+        self,
+        *,
+        ctx: PlatformTenantContext,
+        episodic_records: Sequence[EpisodicRecord],
+        vertex_upserts: Sequence[GraphVertexUpsert],
+        outbox_op: OutboxOperation | None,
+        reconciliation_patches: Sequence[dict[str, Any]] = (),
+        revisions: Sequence[MemoryRevisionRecord] = (),
+    ) -> None:
+        """
+        Pre-embeds cue anchors and commits reconciliation patches, episodes, seed vertices,
+        cue anchors, memory revisions, and the transactional outbox atomically.
+        """
+        cue_records = await self._build_episode_cue_anchor_records(ctx, episodic_records)
+        t_commit0 = time.perf_counter()
+        if hasattr(self.seed_store, "commit_ingestion_batch"):
+            await getattr(self.seed_store, "commit_ingestion_batch")(
+                ctx,
+                episodes=episodic_records,
+                vertex_upserts=vertex_upserts,
+                outbox_op=outbox_op,
+                cue_anchors=cue_records,
+                reconciliation_patches=reconciliation_patches,
+                revisions=revisions,
+            )
+            self.memory_revisions.extend(revisions)
+        else:
+            # Fallback for custom third-party adapters implementing only `commit_episodes_and_outbox`
+            for patch in reconciliation_patches:
+                if patch.get("unlink_cues") and hasattr(self.seed_store, "unlink_episodes_from_cues"):
+                    await getattr(self.seed_store, "unlink_episodes_from_cues")(
+                        ctx, [str(patch["episode_id"])]
+                    )
+            await self.seed_store.commit_episodes_and_outbox(
+                ctx, episodic_records, vertex_upserts, outbox_op
+            )
+            if cue_records and hasattr(self.seed_store, "upsert_cue_anchors"):
+                await getattr(self.seed_store, "upsert_cue_anchors")(ctx, cue_records)
+            for rev in revisions:
+                await self._persist_revision(rev)
+        self.observability.observe_latency(
+            "atomic_commit_ms", (time.perf_counter() - t_commit0) * 1000.0
+        )
+        if cue_records:
+            self.observability.inc("cue_anchors_indexed", len(cue_records))
+
+    async def _index_episode_cue_anchors(
+        self, ctx: PlatformTenantContext, episodes: Sequence[EpisodicRecord]
+    ) -> None:
+        """Embeds and persists many-to-many Harmonic Cue Anchors linking cues -> episode_ids."""
+        records = await self._build_episode_cue_anchor_records(ctx, episodes)
+        if not records or not hasattr(self.seed_store, "upsert_cue_anchors"):
+            return
         await getattr(self.seed_store, "upsert_cue_anchors")(ctx, records)
         self.observability.inc("cue_anchors_indexed", len(records))
 
@@ -834,6 +1072,8 @@ class CompositeMemoryService(BaseMemoryService):
 
         doc_session = session_id or f"doc_{uuid.uuid4().hex[:10]}"
         episodic_records: list[EpisodicRecord] = []
+        pending_doc_revisions: list[MemoryRevisionRecord] = []
+        pending_playbooks: list[tuple[str, list[str], str]] = []
         sanitized_transcript: list[str] = []
         playbook_ids: list[str] = []
         factual_cnt = 0
@@ -867,7 +1107,7 @@ class CompositeMemoryService(BaseMemoryService):
             )
             episodic_records.append(ep)
             sanitized_transcript.append(clean_body)
-            await self._persist_revision(
+            pending_doc_revisions.append(
                 MemoryRevisionRecord(
                     tenant_id=ctx.tenant_id,
                     app_name=ctx.app_name,
@@ -879,20 +1119,17 @@ class CompositeMemoryService(BaseMemoryService):
                     actor="document_ingestor",
                 )
             )
-            self.observability.inc("episodes_ingested")
 
             if entry.memory_type == "procedural":
                 procedural_cnt += 1
                 if register_playbooks and entry.workflow_steps:
-                    pb = await self.register_playbook(
-                        app_name=f"{ctx.tenant_id}:{ctx.app_name}",
-                        user_id=ctx.user_id,
-                        trigger_intent=PIIScrubber.scrub(entry.hierarchy_path),
-                        workflow_steps=[PIIScrubber.scrub(s) for s in entry.workflow_steps],
-                        resolution_summary=PIIScrubber.scrub(entry.summary),
-                        share_in_domain=share_playbooks_in_domain,
+                    pending_playbooks.append(
+                        (
+                            PIIScrubber.scrub(entry.hierarchy_path),
+                            [PIIScrubber.scrub(s) for s in entry.workflow_steps],
+                            PIIScrubber.scrub(entry.summary),
+                        )
                     )
-                    playbook_ids.append(pb.playbook_id)
             else:
                 factual_cnt += 1
 
@@ -919,10 +1156,26 @@ class CompositeMemoryService(BaseMemoryService):
                 },
             )
 
-        await self.seed_store.commit_episodes_and_outbox(
-            ctx, episodic_records, vertex_upserts, outbox_op
+        await self._commit_ingestion_transaction(
+            ctx=ctx,
+            episodic_records=episodic_records,
+            vertex_upserts=vertex_upserts,
+            outbox_op=outbox_op,
+            revisions=pending_doc_revisions,
         )
-        await self._index_episode_cue_anchors(ctx, episodic_records)
+        self.observability.inc("episodes_ingested", len(episodic_records))
+
+        for trig_intent, wf_steps, res_summary in pending_playbooks:
+            pb = await self.register_playbook(
+                app_name=f"{ctx.tenant_id}:{ctx.app_name}",
+                user_id=ctx.user_id,
+                trigger_intent=trig_intent,
+                workflow_steps=wf_steps,
+                resolution_summary=res_summary,
+                share_in_domain=share_playbooks_in_domain,
+            )
+            playbook_ids.append(pb.playbook_id)
+
         if self.sync_outbox_immediately and outbox_op is not None:
             await self.process_outbox_batch(batch_size=10)
 

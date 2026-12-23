@@ -1132,4 +1132,195 @@ async def test_live_docker_postgres_rls_neo4j_redis_with_ollama_qwen3():
         await redis_pb.close()
 
 
+@pytest.mark.asyncio
+async def test_live_docker_postgres_atomic_rollback_and_single_fetch_batch_reconciliation():
+    """
+    Live PostgreSQL (`platform_app_user`, `NOBYPASSRLS`) verification of:
+      1. Once-per-batch reconciliation SQL fetch (`reconciliation_db_fetches == 1` across a 10-turn batch)
+         with intra-batch preference superseding and measured `reconciliation_ms` / `atomic_commit_ms`.
+      2. Full PostgreSQL ACID transaction rollback when the final statement in `commit_ingestion_batch`
+         fails after reconciliation `UPDATE`s, `episodic_memories` `INSERT`s, `harmonic_cue_anchors`
+         upserts, and `memory_revisions` `INSERT`s have already executed on the transaction connection.
+    """
+    import uuid
+    from agentic_memory_sdk import (
+        AppMemoryManifest,
+        CompositeMemoryService,
+        DeterministicHashEmbeddingAdapter,
+        Event,
+        InMemoryUnifiedAdapter,
+        OutboxOperation,
+        PlatformOntologyRegistrar,
+        PostgresPgVectorAdapter,
+        RuleBasedMockExtractorAdapter,
+        types,
+    )
+
+    if not _port_open("127.0.0.1", 5433):
+        pytest.skip("Docker Postgres (:5433) not running.")
+
+    tenant_id = f"t_pg_tx_{uuid.uuid4().hex[:6]}"
+    app_full = f"{tenant_id}:ops_console"
+    user_id = "liam"
+
+    admin_pg = PostgresPgVectorAdapter(
+        dsn="postgresql://platform_admin:platform_secret@127.0.0.1:5433/adk_memory_platform",
+        min_pool_size=1,
+        max_pool_size=2,
+    )
+    await admin_pg.init_schema(embedding_dim=1536, default_tenant=tenant_id)
+    await admin_pg.close()
+
+    pg_app = PostgresPgVectorAdapter(
+        dsn="postgresql://platform_app_user:platform_secret@127.0.0.1:5433/adk_memory_platform",
+        min_pool_size=1,
+        max_pool_size=4,
+    )
+    in_mem_graph = InMemoryUnifiedAdapter()
+    service = CompositeMemoryService(
+        registry_adapter=pg_app,
+        seed_store_adapter=pg_app,
+        graph_adapter=in_mem_graph,
+        playbook_adapter=in_mem_graph,
+        embedding_adapter=DeterministicHashEmbeddingAdapter(dim=1536),
+        extractor_adapter=RuleBasedMockExtractorAdapter(),
+        sync_outbox_immediately=False,
+    )
+    registrar = PlatformOntologyRegistrar(pg_app)
+
+    def _ev(txt: str) -> Event:
+        return Event(
+            author="user",
+            content=types.Content(role="user", parts=[types.Part.from_text(text=txt)]),
+        )
+
+    try:
+        await registrar.register_adk_app(
+            AppMemoryManifest(tenant_id=tenant_id, app_name="ops_console")
+        )
+
+        # 1. Seed initial preference in Postgres
+        await service.add_events_to_memory(
+            app_name=app_full,
+            user_id=user_id,
+            defer_extraction=True,
+            events=[_ev("I prefer vegetarian meals during on-call dinner orders.")],
+        )
+
+        # 2. Ingest a 10-turn batch with intra-batch preference superseding; spy on SQL fetch count
+        pg_fetch_calls = 0
+        orig_fetch = service._fetch_user_episodes_for_reconciliation
+
+        async def _spy_fetch(ctx, limit: int = 50):
+            nonlocal pg_fetch_calls
+            pg_fetch_calls += 1
+            return await orig_fetch(ctx, limit=limit)
+
+        service._fetch_user_episodes_for_reconciliation = _spy_fetch  # type: ignore[method-assign]
+
+        await service.add_events_to_memory(
+            app_name=app_full,
+            user_id=user_id,
+            session_id="pg_batch_10",
+            defer_extraction=True,
+            events=[
+                _ev("Actually, I no longer eat vegetarian meals; I prefer pescatarian meals during on-call dinner orders."),
+                _ev("Update: I switched from pescatarian meals and now prefer vegan meals during on-call dinner orders."),
+                *[
+                    _ev(f"Runbook checkpoint {idx}: replica lag stayed below {idx + 5} milliseconds.")
+                    for idx in range(1, 9)
+                ],
+            ],
+        )
+        assert pg_fetch_calls == 1
+
+        stored_before = await service.list_user_memories(app_full, user_id, limit=50)
+        revs_before = await service.async_get_memory_revisions(app_full, user_id, limit=50)
+        assert len(stored_before) == 11
+        by_txt = {m["content_text"]: m for m in stored_before}
+        assert (
+            by_txt["I prefer vegetarian meals during on-call dinner orders."]["metadata"].get(
+                "reconciled_status"
+            )
+            == "SUPERSEDED"
+        )
+        assert (
+            by_txt[
+                "Actually, I no longer eat vegetarian meals; I prefer pescatarian meals during on-call dinner orders."
+            ]["metadata"].get("reconciled_status")
+            == "SUPERSEDED"
+        )
+        assert (
+            by_txt[
+                "Update: I switched from pescatarian meals and now prefer vegan meals during on-call dinner orders."
+            ]["metadata"].get("reconciled_status")
+            is None
+        )
+
+        # 3. Force a real PostgreSQL invalid-UUID cast failure on the final statement (step 6 outbox insert)
+        #    AFTER steps 1-5 (reconciliation UPDATE, cue unlinks, episode INSERTs, cue upserts, revision INSERTs)
+        #    have already executed inside `conn.transaction()`.
+        orig_commit = pg_app.commit_ingestion_batch
+
+        async def _commit_with_bad_outbox(ctx, **kwargs):
+            bad_outbox = OutboxOperation(
+                outbox_id="not-a-valid-postgres-uuid",
+                tenant_id=ctx.tenant_id,
+                operation_type="UPSERT_GRAPH_BATCH",
+                payload={"vertices": [], "edges": []},
+            )
+            kwargs["outbox_op"] = bad_outbox
+            return await orig_commit(ctx, **kwargs)
+
+        pg_app.commit_ingestion_batch = _commit_with_bad_outbox  # type: ignore[method-assign]
+        try:
+            with pytest.raises(Exception):
+                await service.add_events_to_memory(
+                    app_name=app_full,
+                    user_id=user_id,
+                    session_id="pg_batch_rollback",
+                    defer_extraction=True,
+                    events=[
+                        _ev("Actually, I no longer eat vegan meals; I prefer halal meals during on-call dinner orders."),
+                        _ev("Incident postmortem 404 archived in compliance bucket."),
+                    ],
+                )
+        finally:
+            pg_app.commit_ingestion_batch = orig_commit  # type: ignore[method-assign]
+
+        # Verify PostgreSQL rolled back 100% of episodes, revisions, and target metadata mutations!
+        stored_after = await service.list_user_memories(app_full, user_id, limit=50)
+        revs_after = await service.async_get_memory_revisions(app_full, user_id, limit=50)
+        assert len(stored_after) == len(stored_before)
+        assert len(revs_after) == len(revs_before)
+        by_txt_after = {m["content_text"]: m for m in stored_after}
+        assert (
+            by_txt_after[
+                "Update: I switched from pescatarian meals and now prefer vegan meals during on-call dinner orders."
+            ]["metadata"].get("reconciled_status")
+            is None
+        )
+
+        # 4. Verify >50-char colliding-prefix tenant_ids and dash-vs-underscore tenant_ids
+        #    never collide on PostgreSQL's 63-byte NAMEDATALEN partition identifier limit!
+        long_prefix = f"org_enterprise_division_long_prefix_{uuid.uuid4().hex[:6]}"
+        for sibling_tid in (
+            f"{long_prefix}_tenant_alpha_01",
+            f"{long_prefix}_tenant_alpha_02",
+            f"t-dash-{uuid.uuid4().hex[:4]}",
+            f"t_dash_{uuid.uuid4().hex[:4]}",
+        ):
+            await service.add_events_to_memory(
+                app_name=f"{sibling_tid}:ops_console",
+                user_id=user_id,
+                defer_extraction=True,
+                events=[_ev(f"Isolated partition write for {sibling_tid}.")],
+            )
+            items = await service.list_user_memories(f"{sibling_tid}:ops_console", user_id)
+            assert len(items) == 1 and sibling_tid in items[0]["content_text"]
+    finally:
+        await pg_app.close()
+
+
+
 

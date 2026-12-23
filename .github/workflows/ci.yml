@@ -32,8 +32,21 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Verify lightweight base install (pydantic + httpx only)
+        shell: bash
+        run: |
+          python -m venv .venv-minimal
+          if [ -f .venv-minimal/Scripts/pip.exe ]; then
+            .venv-minimal/Scripts/pip.exe install -e .
+            .venv-minimal/Scripts/python.exe -c "import agentic_composite_memory as m; assert hasattr(m, 'CompositeMemoryService')"
+          else
+            .venv-minimal/bin/pip install -e .
+            .venv-minimal/bin/python -c "import agentic_composite_memory as m; assert hasattr(m, 'CompositeMemoryService')"
+          fi
+          rm -rf .venv-minimal
+
       - name: Install dependencies
-        run: pip install -e ".[dev,ontology]"
+        run: pip install -e ".[dev,server,ontology]"
 
       - name: Lint (ruff)
         run: ruff check src/agentic_memory_sdk tests/ examples/ benchmarks/
@@ -64,7 +77,7 @@ jobs:
         run: docker compose up -d --wait
 
       - name: Install dependencies
-        run: pip install -e ".[dev,ontology]"
+        run: pip install -e ".[dev,postgres,neo4j,redis,server,adk,ontology]"
 
       - name: Run Live Docker & Multi-Agent A2A E2E Suite
         run: pytest tests/test_a2a_docker_e2e.py -v

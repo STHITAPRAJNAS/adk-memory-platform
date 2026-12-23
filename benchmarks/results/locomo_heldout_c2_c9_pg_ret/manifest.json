@@ -1,0 +1,39 @@
+{
+  "dataset": {
+    "name": "LoCoMo (locomo10.json)",
+    "url": "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json",
+    "sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4"
+  },
+  "source_sha256": {
+    "src/agentic_memory_sdk/harmonic.py": "d08fc71656ed37348a63a2705448153d777d386db7345661f5a722034f4b8440",
+    "src/agentic_memory_sdk/service.py": "d87447a525a4ace7411eb532fa633ed1ea5019256f23d22905902714c4cccb6f",
+    "src/agentic_memory_sdk/governance.py": "43a22fd7bdade8ee498ac75301ed7c6b9d5559bb66a5314b309a496f00831eec",
+    "src/agentic_memory_sdk/adapters/in_memory.py": "f9af46f088f8d0abdc997455dca8a0e8dae8bb7e1caaf9e241338ff6c163bb2c",
+    "src/agentic_memory_sdk/adapters/postgres_pgvector.py": "22f61141e6b8b06ebb9b0d0a48aaff1bba7c56f468c5257bd765c682d616b770",
+    "src/agentic_memory_sdk/llm_extractors.py": "7476632d1a0424e97c3809e5ed02543adf57e7e789d5eb1dc4c9476a45992f1e",
+    "benchmarks/locomo_ablation.py": "c8bab612ee564be9c0bc9b8a54909509a1d9d1eedda6eaf79a4b2866611d5d36",
+    "benchmarks/stats.py": "dc29b651c50445fd104bb10196ad5402094dc6b9e9b0941d8f3a68c6383b7bde"
+  },
+  "config": {
+    "backend": "postgres",
+    "embedding_model": "nomic-embed-text",
+    "answer_model": null,
+    "judge_model": null,
+    "policy_model": null,
+    "composite_model": null,
+    "composite_max_k": 16,
+    "extractor_model": null,
+    "think": false,
+    "retrieval_only": true,
+    "top_k": 10,
+    "policy_max_steps": 3,
+    "include_adversarial": false,
+    "start_conversation": 2,
+    "limit_conversations": 0,
+    "limit_questions": 0,
+    "audit_sample_size": 50,
+    "temperature": 0.0,
+    "seed": 42,
+    "num_ctx": 8192
+  }
+}

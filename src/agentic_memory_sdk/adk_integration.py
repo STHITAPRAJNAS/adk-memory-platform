@@ -85,6 +85,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         defer_extraction: bool | None = None,
         extraction_mode: ExtractionMode | str | None = None,
         segment_topically: bool = False,
+        extract_atomic_facts: bool = False,
     ) -> None:
         serialized_events = []
         for ev in events:
@@ -118,6 +119,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "defer_extraction": defer_extraction,
                 "extraction_mode": mode_str,
                 "segment_topically": segment_topically,
+                "extract_atomic_facts": extract_atomic_facts,
             },
         )
 

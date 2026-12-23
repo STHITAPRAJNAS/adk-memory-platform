@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
-from typing import Sequence
+from typing import Any, Sequence
 
 from ..auth import CloudAuthProvider, EnterpriseTlsConfig
 from ..governance import EntityResolutionGuard
@@ -42,6 +42,7 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         self._pool = None
         self._provisioned_tenants: set[str] = set()
         self._cue_table_checked: bool = False
+        self._revisions_table_checked: bool = False
 
     async def _get_pool(self):
         if self._pool is None:
@@ -257,6 +258,34 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                     return row["neptune_vertex_id"]
             return None
 
+    async def _ensure_revisions_table(self) -> None:
+        if self._revisions_table_checked:
+            return
+        pool = await self._get_pool()
+        try:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS memory_revisions (
+                        revision_id      TEXT PRIMARY KEY,
+                        tenant_id        TEXT NOT NULL,
+                        app_name         TEXT NOT NULL,
+                        user_id          TEXT NOT NULL,
+                        memory_id        TEXT NOT NULL,
+                        action           TEXT NOT NULL,
+                        previous_content TEXT,
+                        new_content      TEXT,
+                        reason           TEXT NOT NULL DEFAULT '',
+                        actor            TEXT NOT NULL DEFAULT 'memory_service',
+                        timestamp_iso    TEXT NOT NULL
+                    );
+                    """
+                )
+        except Exception:
+            # Non-superuser `platform_app_user` uses pre-migrated schema from `init-db`/`migrate-db`
+            pass
+        self._revisions_table_checked = True
+
     async def commit_episodes_and_outbox(
         self,
         ctx: PlatformTenantContext,
@@ -264,7 +293,30 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         vertex_upserts: Sequence[GraphVertexUpsert],
         outbox_op: OutboxOperation | None,
     ) -> None:
-        # Auto-provision tenant partitions on first write for Tier-0 zero-config apps
+        await self.commit_ingestion_batch(
+            ctx,
+            episodes=episodes,
+            vertex_upserts=vertex_upserts,
+            outbox_op=outbox_op,
+        )
+
+    async def commit_ingestion_batch(
+        self,
+        ctx: PlatformTenantContext,
+        *,
+        episodes: Sequence[EpisodicRecord],
+        vertex_upserts: Sequence[GraphVertexUpsert],
+        outbox_op: OutboxOperation | None,
+        cue_anchors: Sequence[HarmonicCueAnchorRecord] = (),
+        reconciliation_patches: Sequence[dict[str, Any]] = (),
+        revisions: Sequence[Any] = (),
+    ) -> None:
+        """
+        Atomically commits reconciliation patches, cue unlinks, new episodes, seed vertices,
+        cue anchors, memory revision audit records, and the graph outbox inside a single
+        RLS-scoped PostgreSQL ACID transaction (`conn.transaction()`).
+        """
+        # Auto-provision tenant partitions & auxiliary tables before opening the ACID write tx
         if ctx.tenant_id not in self._provisioned_tenants:
             pool = await self._get_pool()
             async with pool.acquire() as pconn:
@@ -272,8 +324,75 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                     "SELECT provision_tenant_memory_partitions($1)", ctx.tenant_id
                 )
             self._provisioned_tenants.add(ctx.tenant_id)
+        if cue_anchors or any(p.get("unlink_cues") for p in reconciliation_patches):
+            await self._ensure_cue_table()
+        if revisions:
+            await self._ensure_revisions_table()
 
         async with self._rls_tx(ctx) as conn:
+            # 1. Apply reconciliation target metadata patches & cue unlinks atomically
+            unlink_ids: set[str] = set()
+            for patch in reconciliation_patches:
+                target_id = str(patch["episode_id"])
+                meta_patch: dict[str, Any] = {"reconciled_status": str(patch["status"])}
+                if patch.get("expires_at"):
+                    meta_patch["expires_at"] = str(patch["expires_at"])
+                await conn.execute(
+                    """
+                    UPDATE episodic_memories
+                    SET custom_metadata = COALESCE(custom_metadata, '{}'::jsonb) || $3::jsonb
+                    WHERE tenant_id = $1 AND episode_id = $2::uuid
+                    """,
+                    ctx.tenant_id,
+                    target_id,
+                    json.dumps(meta_patch),
+                )
+                if patch.get("unlink_cues"):
+                    unlink_ids.add(target_id)
+
+            if unlink_ids:
+                cue_rows = await conn.fetch(
+                    """
+                    SELECT cue_id, linked_episode_ids
+                    FROM harmonic_cue_anchors
+                    WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3
+                    """,
+                    ctx.tenant_id,
+                    ctx.app_name,
+                    ctx.user_id,
+                )
+                for cr in cue_rows:
+                    raw_ids = cr["linked_episode_ids"]
+                    eids = json.loads(raw_ids) if isinstance(raw_ids, str) else list(raw_ids or [])
+                    kept = [eid for eid in eids if eid not in unlink_ids]
+                    if len(kept) == len(eids):
+                        continue
+                    if kept:
+                        await conn.execute(
+                            """
+                            UPDATE harmonic_cue_anchors
+                            SET linked_episode_ids = $5::jsonb, updated_at = NOW()
+                            WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3 AND cue_id = $4
+                            """,
+                            ctx.tenant_id,
+                            ctx.app_name,
+                            ctx.user_id,
+                            cr["cue_id"],
+                            json.dumps(kept),
+                        )
+                    else:
+                        await conn.execute(
+                            """
+                            DELETE FROM harmonic_cue_anchors
+                            WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3 AND cue_id = $4
+                            """,
+                            ctx.tenant_id,
+                            ctx.app_name,
+                            ctx.user_id,
+                            cr["cue_id"],
+                        )
+
+            # 2. Insert new episodic records
             for ep in episodes:
                 persisted_meta = dict(ep.metadata or {})
                 if ep.primary_abstraction:
@@ -301,6 +420,7 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                     json.dumps(persisted_meta),
                 )
 
+            # 3. Upsert ontology seed index vertices
             for v in vertex_upserts:
                 await conn.execute(
                     "SELECT set_config('app.write_namespace', $1, true)", v.namespace
@@ -325,6 +445,69 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                     str(v.embedding),
                 )
 
+            # 4. Upsert cue anchors in the same transaction
+            for cue in cue_anchors:
+                row = await conn.fetchrow(
+                    """
+                    SELECT linked_episode_ids FROM harmonic_cue_anchors
+                    WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3 AND cue_id = $4
+                    """,
+                    ctx.tenant_id,
+                    ctx.app_name,
+                    ctx.user_id,
+                    cue.cue_id,
+                )
+                existing_ids: list[str] = []
+                if row and row["linked_episode_ids"]:
+                    raw_ids = row["linked_episode_ids"]
+                    existing_ids = (
+                        json.loads(raw_ids) if isinstance(raw_ids, str) else list(raw_ids)
+                    )
+                merged_ids = list(dict.fromkeys([*existing_ids, *cue.linked_episode_ids]))
+                await conn.execute(
+                    """
+                    INSERT INTO harmonic_cue_anchors
+                        (tenant_id, app_name, user_id, cue_id, namespace, cue_text, embedding, linked_episode_ids, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7::vector, $8::jsonb, NOW())
+                    ON CONFLICT (tenant_id, app_name, user_id, cue_id) DO UPDATE
+                    SET embedding = EXCLUDED.embedding,
+                        linked_episode_ids = EXCLUDED.linked_episode_ids,
+                        updated_at = NOW()
+                    """,
+                    ctx.tenant_id,
+                    ctx.app_name,
+                    ctx.user_id,
+                    cue.cue_id,
+                    cue.namespace,
+                    cue.cue_text,
+                    str(cue.embedding),
+                    json.dumps(merged_ids),
+                )
+
+            # 5. Persist immutable memory revision audit records in the same transaction
+            for rev in revisions:
+                await conn.execute(
+                    """
+                    INSERT INTO memory_revisions
+                        (revision_id, tenant_id, app_name, user_id, memory_id, action,
+                         previous_content, new_content, reason, actor, timestamp_iso)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                    ON CONFLICT (revision_id) DO NOTHING
+                    """,
+                    rev.revision_id,
+                    rev.tenant_id,
+                    rev.app_name,
+                    rev.user_id,
+                    rev.memory_id,
+                    rev.action,
+                    rev.previous_content,
+                    rev.new_content,
+                    rev.reason,
+                    rev.actor,
+                    rev.timestamp,
+                )
+
+            # 6. Enqueue graph transactional outbox payload
             if outbox_op is not None:
                 await conn.execute(
                     """
@@ -670,6 +853,8 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
     ) -> list[EpisodicRecord]:
         if not query_text.strip():
             return []
+        from collections import Counter
+        import math
         import re
         from ..harmonic import HarmonicDistiller
 
@@ -678,28 +863,40 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
             for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9_\-]*", query_text)
             if len(t) >= 2 and t.lower() not in HarmonicDistiller._STOPWORDS
         ]
-        or_tsquery = " OR ".join(terms[:16]) if terms else query_text
+        if not terms:
+            return []
+        or_tsquery = " OR ".join(terms[:16])
+        pool_limit = max(limit * 6, 96)
         async with self._rls_tx(ctx) as conn:
             rows = await conn.fetch(
                 """
-                SELECT episode_id::text, session_id, namespace, author, content_text,
-                       created_at, custom_metadata,
+                WITH corpus_stats AS (
+                    SELECT COUNT(*)::int AS n_docs
+                    FROM episodic_memories
+                    WHERE tenant_id = $2 AND app_name = $3 AND user_id = $4
+                )
+                SELECT m.episode_id::text, m.session_id, m.namespace, m.author, m.content_text,
+                       m.created_at, m.custom_metadata,
                        ts_rank_cd(
                            to_tsvector(
                                'english',
-                               COALESCE(custom_metadata->>'primary_abstraction', '') || ' ' ||
-                               COALESCE(custom_metadata->>'cue_anchors', '') || ' ' ||
-                               content_text
+                               COALESCE(m.author, '') || ' ' ||
+                               COALESCE(m.custom_metadata->>'primary_abstraction', '') || ' ' ||
+                               COALESCE(m.custom_metadata->>'cue_anchors', '') || ' ' ||
+                               m.content_text
                            ),
                            websearch_to_tsquery('english', $1)
-                       ) AS sim
-                FROM episodic_memories
-                WHERE tenant_id = $2 AND app_name = $3 AND user_id = $4
+                       ) AS sim,
+                       cs.n_docs
+                FROM episodic_memories m
+                CROSS JOIN corpus_stats cs
+                WHERE m.tenant_id = $2 AND m.app_name = $3 AND m.user_id = $4
                   AND to_tsvector(
                           'english',
-                          COALESCE(custom_metadata->>'primary_abstraction', '') || ' ' ||
-                          COALESCE(custom_metadata->>'cue_anchors', '') || ' ' ||
-                          content_text
+                          COALESCE(m.author, '') || ' ' ||
+                          COALESCE(m.custom_metadata->>'primary_abstraction', '') || ' ' ||
+                          COALESCE(m.custom_metadata->>'cue_anchors', '') || ' ' ||
+                          m.content_text
                       ) @@ websearch_to_tsquery('english', $1)
                 ORDER BY sim DESC
                 LIMIT $5
@@ -708,9 +905,54 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                 ctx.tenant_id,
                 ctx.app_name,
                 ctx.user_id,
-                limit,
+                pool_limit,
             )
-            return [self._hydrate_episode_row(ctx, dict(r)) for r in rows]
+            if not rows:
+                return []
+            candidates = [self._hydrate_episode_row(ctx, dict(r)) for r in rows]
+            n_docs = max(int(rows[0]["n_docs"] or len(candidates)), len(candidates))
+
+        # Re-rank SQL FTS candidate pool with Okapi BM25 IDF so rare entities/dates
+        # outrank high-frequency dialogue speaker names.
+        q_unique = {t.lower() for t in terms}
+        corpus: list[tuple[EpisodicRecord, Counter[str], int]] = []
+        df: Counter[str] = Counter()
+        for e in candidates:
+            hay = " ".join([e.author, e.primary_abstraction, " ".join(e.cue_anchors), e.content_text]).lower()
+            toks = [
+                w
+                for w in re.findall(r"[a-z0-9_-]{2,}", hay)
+                if w not in HarmonicDistiller._STOPWORDS
+            ]
+            if not toks:
+                continue
+            tf = Counter(toks)
+            for qt in q_unique:
+                if qt in tf:
+                    df[qt] += 1
+            corpus.append((e, tf, len(toks)))
+        if not corpus:
+            return candidates[:limit]
+        avg_dl = sum(dl for _, _, dl in corpus) / max(1, len(corpus))
+        k1, b = 1.5, 0.75
+        scored: list[tuple[float, EpisodicRecord]] = []
+        for e, tf, dl in corpus:
+            bm25 = 0.0
+            for qt in q_unique:
+                f = tf.get(qt, 0)
+                if f == 0:
+                    continue
+                n_q = df.get(qt, 0)
+                idf = math.log(((n_docs - n_q + 0.5) / (n_q + 0.5)) + 1.0)
+                denom = f + k1 * (1.0 - b + b * (dl / max(1.0, avg_dl)))
+                bm25 += idf * ((f * (k1 + 1.0)) / denom)
+            if bm25 > 0.0:
+                scored.append((bm25, e.model_copy(update={"score": bm25})))
+            else:
+                # Matched via PostgreSQL English stemming even when exact stem differs
+                scored.append((float(e.score or 0.01) * 0.1, e))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [ep for _, ep in scored[:limit]]
 
     async def unlink_episodes_from_cues(
         self, ctx: PlatformTenantContext, episode_ids: Sequence[str]

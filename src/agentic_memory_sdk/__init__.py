@@ -47,10 +47,13 @@ from .governance import (
     TokenBudgetSerializer,
 )
 from .harmonic import (
+    ATOMIC_FACT_DISTILL_PROMPT_TEMPLATE,
     ITERATIVE_POLICY_PROMPT,
     MEMORY_RELEVANCE_FILTER_PROMPT,
     QUERY_DECOMPOSE_PROMPT_TEMPLATE,
     SEGMENTATION_PROMPT_TEMPLATE,
+    DistilledAtomicFact,
+    HarmonicAtomicFactDistiller,
     HarmonicDistiller,
     HarmonicDocumentProcessor,
     HarmonicFrontierExpander,
@@ -169,6 +172,9 @@ __all__ = [
     "PolicyRetrievalDecision",
     "PolicyRetrievalStep",
     "HarmonicDistiller",
+    "HarmonicAtomicFactDistiller",
+    "DistilledAtomicFact",
+    "ATOMIC_FACT_DISTILL_PROMPT_TEMPLATE",
     "HarmonicWeightedRRF",
     "HarmonicFrontierExpander",
     "IterativePolicyRetriever",

@@ -39,6 +39,7 @@ Thumbs.db
 
 # Public benchmark datasets (downloaded + SHA-256 verified at runtime; CC BY-NC licensed) & caches
 benchmarks/data/
-benchmarks/results/**/embedding_cache.sqlite
+benchmarks/results/**/*.sqlite
 benchmarks/results/**/*.jsonl
+benchmarks/results/locomo_dev_*/
 

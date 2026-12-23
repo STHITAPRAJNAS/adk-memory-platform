@@ -5,8 +5,19 @@ from importlib.metadata import PackageNotFoundError, version as _pkg_version
 import json
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+try:
+    from fastapi import FastAPI, HTTPException, Request
+    from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+
+    HAS_FASTAPI = True
+except ImportError:
+    HAS_FASTAPI = False
+    FastAPI = Any  # type: ignore[misc,assignment]
+    HTTPException = Exception  # type: ignore[misc,assignment]
+    Request = Any  # type: ignore[misc,assignment]
+    HTMLResponse = Any  # type: ignore[misc,assignment]
+    JSONResponse = Any  # type: ignore[misc,assignment]
+    PlainTextResponse = Any  # type: ignore[misc,assignment]
 from pydantic import BaseModel, Field
 
 from ..governance import PlatformOntologyRegistrar
@@ -52,6 +63,7 @@ class IngestEventsRequest(BaseModel):
     extraction_mode: str | None = None
     defer_extraction: bool | None = None
     segment_topically: bool = False
+    extract_atomic_facts: bool = False
 
 
 class IngestDocumentRequest(BaseModel):
@@ -184,6 +196,12 @@ def create_memory_platform_app(
     from a single ASGI process / Kubernetes Pod.
     """
 
+    if not HAS_FASTAPI:
+        raise ImportError(
+            "FastAPI is required to run the HTTP/MCP platform server. "
+            "Install with: pip install 'agentic-composite-memory[server]'"
+        )
+
     ont_registrar = registrar or PlatformOntologyRegistrar(service.registry)
     mcp_tools = (
         MemoryMcpServerTools(service=service, registrar=ont_registrar)
@@ -241,7 +259,7 @@ def create_memory_platform_app(
     try:
         _api_version = _pkg_version("agentic-composite-memory")
     except PackageNotFoundError:
-        _api_version = "0.5.0"
+        _api_version = "0.6.0"
 
     app = FastAPI(
         title="ADK Enterprise Composite Memory Platform API",
@@ -503,6 +521,7 @@ def create_memory_platform_app(
                 defer_extraction=req.defer_extraction,
                 extraction_mode=req.extraction_mode,
                 segment_topically=req.segment_topically,
+                extract_atomic_facts=req.extract_atomic_facts,
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
@@ -510,6 +529,7 @@ def create_memory_platform_app(
             "status": "committed",
             "events_ingested": len(adk_events),
             "segment_topically": req.segment_topically,
+            "extract_atomic_facts": req.extract_atomic_facts,
         }
 
     @app.post("/v1/memory/documents")

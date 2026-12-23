@@ -1,0 +1,4041 @@
+[
+  {
+    "qid": "c2_q104",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "How long was Max a part of John's family?",
+    "gold": "10 years",
+    "gold_evidence": [
+      "D17:1"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "10 years",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D17:1",
+          "D17:2",
+          "D13:13",
+          "D30:4",
+          "D17:8",
+          "D8:3",
+          "D26:8",
+          "D20:4",
+          "D22:11",
+          "D21:6"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "10 years",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D17:2",
+          "D17:8",
+          "D17:1",
+          "D8:3",
+          "D17:6",
+          "D30:7",
+          "D20:3",
+          "D13:13",
+          "D30:4",
+          "D13:1"
+        ]
+      },
+      "iterative_policy": {
+        "response": "10 years",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D6:1",
+          "D8:3",
+          "D13:12",
+          "D13:13",
+          "D17:1",
+          "D17:2",
+          "D17:3",
+          "D17:6",
+          "D17:7",
+          "D17:8",
+          "D17:9",
+          "D18:1",
+          "D18:3",
+          "D20:3",
+          "D20:4",
+          "D21:1",
+          "D30:1",
+          "D30:3",
+          "D30:4",
+          "D30:5",
+          "D30:6",
+          "D30:7",
+          "D30:8",
+          "D31:22"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q115",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What kind of event did John and his family attend in June 2023?",
+    "gold": "live music event",
+    "gold_evidence": [
+      "D20:4"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Family picnic at the park",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D19:26",
+          "D10:11",
+          "D20:4",
+          "D12:17",
+          "D6:4",
+          "D20:5",
+          "D2:20",
+          "D22:11",
+          "D24:11",
+          "D18:22"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Live music event",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D20:5",
+          "D31:22",
+          "D20:4",
+          "D10:11",
+          "D24:11",
+          "D29:3",
+          "D18:22",
+          "D19:26",
+          "D16:6",
+          "D12:17"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Live music event",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D5:15",
+          "D6:9",
+          "D9:17",
+          "D10:10",
+          "D10:11",
+          "D10:12",
+          "D12:17",
+          "D13:12",
+          "D13:13",
+          "D17:1",
+          "D18:3",
+          "D18:22",
+          "D19:23",
+          "D19:26",
+          "D20:3",
+          "D20:4",
+          "D20:5",
+          "D20:6",
+          "D24:11",
+          "D29:3",
+          "D31:20",
+          "D31:21",
+          "D31:22",
+          "D31:23"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q26",
+    "conversation": 2,
+    "category": "1_multi_hop",
+    "question": "What has Maria done to feel closer to her faith?",
+    "gold": "Join a local church, buy a cross necklace",
+    "gold_evidence": [
+      "D14:10",
+      "D11:10"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Bought a cross necklace.",
+        "llm_correct": 1,
+        "token_f1": 0.5455,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D14:10",
+          "D5:14",
+          "D30:17",
+          "D28:16",
+          "D21:11",
+          "D7:9",
+          "D13:10",
+          "D11:10",
+          "D7:7",
+          "D7:6"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Bought a cross necklace.",
+        "llm_correct": 1,
+        "token_f1": 0.5455,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D14:10",
+          "D11:10",
+          "D24:15",
+          "D5:14",
+          "D30:17",
+          "D28:16",
+          "D21:11",
+          "D7:9",
+          "D13:10",
+          "D7:7"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Bought a cross necklace.",
+        "llm_correct": 1,
+        "token_f1": 0.5455,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:10",
+          "D3:1",
+          "D5:13",
+          "D5:14",
+          "D7:9",
+          "D7:10",
+          "D8:26",
+          "D11:9",
+          "D11:10",
+          "D11:11",
+          "D13:10",
+          "D14:9",
+          "D14:10",
+          "D14:11",
+          "D21:11",
+          "D23:3",
+          "D24:14",
+          "D24:15",
+          "D24:16",
+          "D27:9",
+          "D28:16",
+          "D30:15",
+          "D30:17",
+          "D32:9"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q79",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "How often does John take his kids to the park?",
+    "gold": "A few times a week",
+    "gold_evidence": [
+      "D8:8"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "A few times a week.",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:8",
+          "D18:22",
+          "D31:19",
+          "D8:7",
+          "D18:12",
+          "D31:17",
+          "D9:18",
+          "D8:10",
+          "D8:6",
+          "D2:15"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "A few times a week.",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:7",
+          "D18:22",
+          "D31:17",
+          "D8:8",
+          "D31:19",
+          "D18:12",
+          "D20:10",
+          "D9:18",
+          "D8:10",
+          "D8:6"
+        ]
+      },
+      "iterative_policy": {
+        "response": "A few times a week.",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D6:9",
+          "D7:5",
+          "D8:6",
+          "D8:7",
+          "D8:8",
+          "D8:9",
+          "D8:10",
+          "D9:17",
+          "D9:18",
+          "D11:14",
+          "D13:12",
+          "D16:2",
+          "D18:12",
+          "D18:13",
+          "D18:21",
+          "D18:22",
+          "D18:23",
+          "D20:10",
+          "D30:1",
+          "D31:16",
+          "D31:17",
+          "D31:18",
+          "D31:19",
+          "D31:20"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c3_q146",
+    "conversation": 3,
+    "category": "4_single_hop",
+    "question": "What motivates Joanna to keep writing even on tough days?",
+    "gold": "Knowing that her writing can make a difference",
+    "gold_evidence": [
+      "D18:7"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Writing helps her heal and express.",
+        "llm_correct": 1,
+        "token_f1": 0.2857,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D12:10",
+          "D6:10",
+          "D18:3",
+          "D6:8",
+          "D13:18",
+          "D27:4",
+          "D27:10",
+          "D28:10",
+          "D18:1",
+          "D26:5"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Knowing her writing makes a difference.",
+        "llm_correct": 1,
+        "token_f1": 0.7143,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D12:10",
+          "D18:2",
+          "D6:10",
+          "D6:8",
+          "D13:18",
+          "D2:29",
+          "D9:9",
+          "D18:7",
+          "D18:3",
+          "D26:9"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Knowing her writing helps others.",
+        "llm_correct": 1,
+        "token_f1": 0.4615,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:29",
+          "D6:7",
+          "D6:8",
+          "D6:9",
+          "D6:10",
+          "D6:11",
+          "D9:9",
+          "D12:9",
+          "D12:10",
+          "D12:11",
+          "D13:17",
+          "D13:18",
+          "D18:1",
+          "D18:2",
+          "D18:3",
+          "D18:5",
+          "D18:6",
+          "D18:7",
+          "D18:8",
+          "D22:12",
+          "D26:5",
+          "D26:7",
+          "D26:8",
+          "D26:9"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c3_q16",
+    "conversation": 3,
+    "category": "2_temporal",
+    "question": "What physical transformation did Nate undergo in April 2022?",
+    "gold": "dyed his hair purple",
+    "gold_evidence": [
+      "D7:1",
+      "D7:3"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "No physical transformation mentioned.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D11:2",
+          "D18:6",
+          "D11:20",
+          "D22:22",
+          "D6:3",
+          "D18:4",
+          "D14:4",
+          "D17:7",
+          "D17:15",
+          "D2:4"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "No physical transformation mentioned.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D11:2",
+          "D18:6",
+          "D11:20",
+          "D22:22",
+          "D6:3",
+          "D18:4",
+          "D2:1",
+          "D14:4",
+          "D17:7",
+          "D17:15"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Purple hair and glasses.",
+        "llm_correct": 1,
+        "token_f1": 0.5,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D2:1",
+          "D2:15",
+          "D6:3",
+          "D6:4",
+          "D7:3",
+          "D10:13",
+          "D11:1",
+          "D11:2",
+          "D11:3",
+          "D11:19",
+          "D11:20",
+          "D12:16",
+          "D14:4",
+          "D17:4",
+          "D18:4",
+          "D18:5",
+          "D18:6",
+          "D18:7",
+          "D19:8",
+          "D21:7",
+          "D22:21",
+          "D22:22",
+          "D27:31",
+          "D28:2"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c3_q177",
+    "conversation": 3,
+    "category": "4_single_hop",
+    "question": "What inspires Joanna to create drawings of her characters?",
+    "gold": "visuals to help bring the characters alive in her head so she can write better",
+    "gold_evidence": [
+      "D25:8"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Ideas from everywhere.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D25:7",
+          "D22:15",
+          "D25:11",
+          "D25:6",
+          "D28:14",
+          "D25:8",
+          "D25:10",
+          "D3:13",
+          "D15:7",
+          "D27:10"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Her imagination and creativity.",
+        "llm_correct": 0,
+        "token_f1": 0.1053,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D25:7",
+          "D25:6",
+          "D25:11",
+          "D25:8",
+          "D4:15",
+          "D2:27",
+          "D15:7",
+          "D9:9",
+          "D22:15",
+          "D10:14"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Ideas from everywhere.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:26",
+          "D2:27",
+          "D2:28",
+          "D4:15",
+          "D10:14",
+          "D12:17",
+          "D17:17",
+          "D17:21",
+          "D18:2",
+          "D22:15",
+          "D25:5",
+          "D25:6",
+          "D25:7",
+          "D25:8",
+          "D25:9",
+          "D25:10",
+          "D25:11",
+          "D25:12",
+          "D27:3",
+          "D27:9",
+          "D27:10",
+          "D28:14",
+          "D28:15"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c3_q51",
+    "conversation": 3,
+    "category": "1_multi_hop",
+    "question": "When did Nate get Tilly for Joanna?",
+    "gold": "25 May, 2022",
+    "gold_evidence": [
+      "D13:9",
+      "D24:2"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "21 October 2022",
+        "llm_correct": 0,
+        "token_f1": 0.3333,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D28:33",
+          "D15:17",
+          "D25:29",
+          "D24:5",
+          "D23:30",
+          "D7:12",
+          "D15:16",
+          "D11:19",
+          "D20:19",
+          "D14:27"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "5 June 2022",
+        "llm_correct": 0,
+        "token_f1": 0.3333,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D25:29",
+          "D24:5",
+          "D23:30",
+          "D15:16",
+          "D7:12",
+          "D20:19",
+          "D11:19",
+          "D28:33",
+          "D15:17",
+          "D21:20"
+        ]
+      },
+      "iterative_policy": {
+        "response": "21 October 2022",
+        "llm_correct": 0,
+        "token_f1": 0.3333,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D7:11",
+          "D7:12",
+          "D7:13",
+          "D10:13",
+          "D11:19",
+          "D15:15",
+          "D15:16",
+          "D15:17",
+          "D17:3",
+          "D17:4",
+          "D17:21",
+          "D18:7",
+          "D20:19",
+          "D21:19",
+          "D21:20",
+          "D23:29",
+          "D23:30",
+          "D24:3",
+          "D24:4",
+          "D24:5",
+          "D24:6",
+          "D25:28",
+          "D25:29",
+          "D28:33"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c4_q115",
+    "conversation": 4,
+    "category": "4_single_hop",
+    "question": "How does John describe the game season for his team?",
+    "gold": "intense with tough losses and great wins",
+    "gold_evidence": [
+      "D13:4"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Intense with wins and losses.",
+        "llm_correct": 1,
+        "token_f1": 0.8333,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D13:4",
+          "D1:11",
+          "D23:5",
+          "D21:4",
+          "D9:4",
+          "D21:16",
+          "D14:3",
+          "D25:14",
+          "D1:3",
+          "D28:12"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Intense and rewarding.",
+        "llm_correct": 0,
+        "token_f1": 0.4,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D23:5",
+          "D1:3",
+          "D14:3",
+          "D13:4",
+          "D1:11",
+          "D2:16",
+          "D25:14",
+          "D24:3",
+          "D28:8",
+          "D6:5"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Intense with wins and losses.",
+        "llm_correct": 1,
+        "token_f1": 0.8333,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:2",
+          "D1:3",
+          "D1:4",
+          "D1:11",
+          "D1:12",
+          "D1:13",
+          "D2:16",
+          "D6:4",
+          "D6:5",
+          "D7:1",
+          "D7:2",
+          "D13:3",
+          "D13:4",
+          "D14:2",
+          "D14:3",
+          "D14:4",
+          "D16:1",
+          "D23:4",
+          "D23:5",
+          "D23:6",
+          "D24:2",
+          "D24:3",
+          "D25:14",
+          "D28:8"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c4_q125",
+    "conversation": 4,
+    "category": "4_single_hop",
+    "question": "What J.K. Rowling quote does Tim resonate with?",
+    "gold": "\"Turn on the light - happiness hides in the darkest of times.\"",
+    "gold_evidence": [
+      "D15:11"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "\"Turn on the light\"",
+        "llm_correct": 1,
+        "token_f1": 0.375,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D15:11",
+          "D15:7",
+          "D15:10",
+          "D27:31",
+          "D27:15",
+          "D27:19",
+          "D3:30",
+          "D26:26",
+          "D1:14",
+          "D8:16"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "\"Turn on the light\"",
+        "llm_correct": 1,
+        "token_f1": 0.375,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D15:11",
+          "D15:7",
+          "D15:10",
+          "D27:19",
+          "D27:31",
+          "D27:15",
+          "D3:30",
+          "D26:26",
+          "D1:14",
+          "D8:16"
+        ]
+      },
+      "iterative_policy": {
+        "response": "\"Turn on the light\"",
+        "llm_correct": 1,
+        "token_f1": 0.375,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:14",
+          "D3:1",
+          "D3:2",
+          "D3:30",
+          "D5:2",
+          "D13:2",
+          "D15:2",
+          "D15:6",
+          "D15:7",
+          "D15:8",
+          "D15:9",
+          "D15:10",
+          "D15:11",
+          "D15:12",
+          "D20:2",
+          "D21:2",
+          "D22:2",
+          "D26:26",
+          "D27:14",
+          "D27:15",
+          "D27:16",
+          "D27:19",
+          "D27:31"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c4_q28",
+    "conversation": 4,
+    "category": "3_open_domain",
+    "question": "Which popular music composer's tunes does Tim enjoy playing on the piano?",
+    "gold": "John Williams",
+    "gold_evidence": [
+      "D8:14",
+      "D8:16"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "A movie theme composer.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D8:14",
+          "D21:11",
+          "D27:25",
+          "D12:29",
+          "D4:13",
+          "D22:11",
+          "D12:19",
+          "D21:10",
+          "D15:33",
+          "D11:12"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "John Williams",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D8:14",
+          "D21:11",
+          "D12:29",
+          "D21:10",
+          "D8:13",
+          "D2:17",
+          "D27:25",
+          "D28:19",
+          "D2:15",
+          "D4:13"
+        ]
+      },
+      "iterative_policy": {
+        "response": "John Williams",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D2:15",
+          "D2:16",
+          "D2:17",
+          "D2:18",
+          "D4:13",
+          "D8:12",
+          "D8:13",
+          "D8:14",
+          "D8:15",
+          "D11:12",
+          "D12:28",
+          "D12:29",
+          "D15:31",
+          "D15:33",
+          "D21:10",
+          "D21:11",
+          "D21:12",
+          "D21:13",
+          "D22:11",
+          "D23:4",
+          "D27:25",
+          "D28:18",
+          "D28:19",
+          "D28:20"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c4_q31",
+    "conversation": 4,
+    "category": "2_temporal",
+    "question": "What month did Tim plan on going to Universal Studios?",
+    "gold": "September, 2023",
+    "gold_evidence": [
+      "D10:9"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "August 2023",
+        "llm_correct": 0,
+        "token_f1": 0.5,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D10:9",
+          "D10:10",
+          "D10:11",
+          "D29:3",
+          "D20:35",
+          "D24:17",
+          "D9:11",
+          "D8:18",
+          "D9:9",
+          "D3:18"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "September 2023",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D10:9",
+          "D10:10",
+          "D28:2",
+          "D10:11",
+          "D27:3",
+          "D26:34",
+          "D29:3",
+          "D20:35",
+          "D24:17",
+          "D9:11"
+        ]
+      },
+      "iterative_policy": {
+        "response": "August 2023",
+        "llm_correct": 0,
+        "token_f1": 0.5,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D9:11",
+          "D9:12",
+          "D10:8",
+          "D10:9",
+          "D10:10",
+          "D10:11",
+          "D10:12",
+          "D15:18",
+          "D15:29",
+          "D19:18",
+          "D20:35",
+          "D24:17",
+          "D26:34",
+          "D27:1",
+          "D27:2",
+          "D27:3",
+          "D27:4",
+          "D28:1",
+          "D28:2",
+          "D28:3",
+          "D29:1",
+          "D29:2",
+          "D29:3"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c4_q41",
+    "conversation": 4,
+    "category": "1_multi_hop",
+    "question": "What kind of fiction stories does Tim write?",
+    "gold": "Fantasy stories with plot twists",
+    "gold_evidence": [
+      "D15:3",
+      "D16:1"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Fantasy stories.",
+        "llm_correct": 1,
+        "token_f1": 0.5714,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D15:5",
+          "D20:23",
+          "D27:35",
+          "D4:5",
+          "D5:15",
+          "D5:13",
+          "D11:24",
+          "D19:3",
+          "D28:17",
+          "D4:3"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Fantasy novels and stories.",
+        "llm_correct": 1,
+        "token_f1": 0.4444,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D4:2",
+          "D27:35",
+          "D19:17",
+          "D15:5",
+          "D15:9",
+          "D20:23",
+          "D4:5",
+          "D5:15",
+          "D26:6",
+          "D5:13"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Fantasy novels and stories.",
+        "llm_correct": 1,
+        "token_f1": 0.4444,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D4:1",
+          "D4:2",
+          "D4:3",
+          "D4:4",
+          "D4:5",
+          "D5:13",
+          "D10:4",
+          "D15:4",
+          "D15:5",
+          "D15:9",
+          "D19:2",
+          "D19:3",
+          "D19:4",
+          "D19:16",
+          "D19:17",
+          "D19:18",
+          "D20:23",
+          "D26:6",
+          "D26:7",
+          "D27:34",
+          "D27:35",
+          "D27:36",
+          "D29:2"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c4_q51",
+    "conversation": 4,
+    "category": "3_open_domain",
+    "question": "What kind of yoga for building core strength might John benefit from?",
+    "gold": "Hatha Yoga",
+    "gold_evidence": [
+      "D20:2"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Core strength yoga poses",
+        "llm_correct": 0,
+        "token_f1": 0.3333,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D20:4",
+          "D20:8",
+          "D20:2",
+          "D20:6",
+          "D20:5",
+          "D8:7",
+          "D8:5",
+          "D8:8",
+          "D15:14",
+          "D8:9"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Core strength yoga poses",
+        "llm_correct": 0,
+        "token_f1": 0.3333,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D20:4",
+          "D20:5",
+          "D8:7",
+          "D8:9",
+          "D8:8",
+          "D20:8",
+          "D20:2",
+          "D20:3",
+          "D20:7",
+          "D8:6"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Core strength yoga poses.",
+        "llm_correct": 0,
+        "token_f1": 0.3333,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:5",
+          "D8:6",
+          "D8:7",
+          "D8:8",
+          "D8:9",
+          "D8:10",
+          "D10:3",
+          "D12:2",
+          "D13:1",
+          "D16:1",
+          "D20:1",
+          "D20:2",
+          "D20:3",
+          "D20:4",
+          "D20:5",
+          "D20:6",
+          "D20:7",
+          "D20:8",
+          "D20:9"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c4_q60",
+    "conversation": 4,
+    "category": "2_temporal",
+    "question": "When did John achieve a career-high assist performance?",
+    "gold": "December 11, 2023",
+    "gold_evidence": [
+      "D23:2"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "11 December 2023",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D21:4",
+          "D21:6",
+          "D19:12",
+          "D14:3",
+          "D3:1",
+          "D23:3",
+          "D13:8",
+          "D23:5",
+          "D2:18",
+          "D28:12"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "11 December 2023",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D23:3",
+          "D21:4",
+          "D25:14",
+          "D21:6",
+          "D19:12",
+          "D14:3",
+          "D3:1",
+          "D13:8",
+          "D23:5",
+          "D2:18"
+        ]
+      },
+      "iterative_policy": {
+        "response": "11 December 2023",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:18",
+          "D3:1",
+          "D3:2",
+          "D9:1",
+          "D13:8",
+          "D13:10",
+          "D14:2",
+          "D14:3",
+          "D19:11",
+          "D19:12",
+          "D19:13",
+          "D21:3",
+          "D21:4",
+          "D21:5",
+          "D21:6",
+          "D21:7",
+          "D23:2",
+          "D23:3",
+          "D23:4",
+          "D23:8",
+          "D25:14",
+          "D27:1"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c4_q99",
+    "conversation": 4,
+    "category": "4_single_hop",
+    "question": "What tradition does Tim mention they love during Thanksgiving?",
+    "gold": "Prepping the feast and talking about what they're thankful for",
+    "gold_evidence": [
+      "D8:22"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Watching movies together.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:22",
+          "D8:21",
+          "D8:24",
+          "D8:20",
+          "D8:28",
+          "D27:25",
+          "D8:26",
+          "D8:23",
+          "D12:7",
+          "D7:10"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Watching movies together",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:22",
+          "D8:21",
+          "D8:24",
+          "D8:23",
+          "D8:20",
+          "D8:28",
+          "D12:7",
+          "D3:20",
+          "D8:14",
+          "D27:25"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Preparing the feast and watching movies.",
+        "llm_correct": 0,
+        "token_f1": 0.375,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:11",
+          "D3:20",
+          "D3:21",
+          "D4:13",
+          "D7:10",
+          "D8:14",
+          "D8:19",
+          "D8:20",
+          "D8:21",
+          "D8:22",
+          "D8:23",
+          "D8:24",
+          "D8:25",
+          "D8:26",
+          "D8:28",
+          "D9:15",
+          "D11:1",
+          "D12:2",
+          "D12:3",
+          "D12:6",
+          "D12:7",
+          "D23:16",
+          "D26:26",
+          "D27:25",
+          "D28:9",
+          "D28:13"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c5_q111",
+    "conversation": 5,
+    "category": "4_single_hop",
+    "question": "What do Andrew and Buddy like doing on walks?",
+    "gold": "Checking out new hiking trails",
+    "gold_evidence": [
+      "D24:10"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Going on hikes together.",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D24:8",
+          "D8:13",
+          "D19:9",
+          "D4:16",
+          "D23:27",
+          "D4:20",
+          "D24:12",
+          "D11:25",
+          "D8:9",
+          "D14:5"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Going on hikes together.",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D24:8",
+          "D19:9",
+          "D1:10",
+          "D4:20",
+          "D4:16",
+          "D23:15",
+          "D8:13",
+          "D23:27",
+          "D24:12",
+          "D10:6"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Going on hikes together.",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D1:9",
+          "D1:10",
+          "D1:11",
+          "D1:22",
+          "D4:16",
+          "D4:19",
+          "D4:20",
+          "D4:21",
+          "D8:13",
+          "D11:34",
+          "D19:4",
+          "D19:5",
+          "D19:7",
+          "D19:8",
+          "D19:9",
+          "D19:10",
+          "D23:15",
+          "D23:27",
+          "D24:6",
+          "D24:7",
+          "D24:8",
+          "D24:9",
+          "D24:12"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c5_q16",
+    "conversation": 5,
+    "category": "2_temporal",
+    "question": "When is Andrew going to go hiking with Audrey?",
+    "gold": "August",
+    "gold_evidence": [
+      "D11:7"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Next month.",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D14:1",
+          "D20:3",
+          "D11:9",
+          "D11:27",
+          "D26:19",
+          "D4:3",
+          "D24:12",
+          "D12:16",
+          "D11:26",
+          "D24:13"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Next month.",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D14:1",
+          "D4:3",
+          "D18:16",
+          "D26:19",
+          "D6:1",
+          "D11:8",
+          "D11:25",
+          "D23:26",
+          "D20:3",
+          "D11:9"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Soon",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D4:2",
+          "D4:3",
+          "D4:4",
+          "D6:1",
+          "D6:2",
+          "D11:8",
+          "D11:25",
+          "D11:27",
+          "D14:1",
+          "D14:2",
+          "D16:1",
+          "D18:2",
+          "D18:15",
+          "D18:16",
+          "D18:17",
+          "D20:2",
+          "D20:3",
+          "D23:26",
+          "D24:1",
+          "D24:2",
+          "D25:1",
+          "D26:18",
+          "D26:19",
+          "D27:1"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c5_q21",
+    "conversation": 5,
+    "category": "1_multi_hop",
+    "question": "What are the classes that Audrey took for her dogs to?",
+    "gold": "Positive reinforcement training class for bonding, dog training course, agility class",
+    "gold_evidence": [
+      "D6:4",
+      "D10:1",
+      "D14:2"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Dog training and grooming.",
+        "llm_correct": 0,
+        "token_f1": 0.3077,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D10:1",
+          "D14:2",
+          "D19:8",
+          "D16:6",
+          "D10:3",
+          "D27:14",
+          "D6:4",
+          "D14:4",
+          "D11:12",
+          "D9:7"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Dog training and agility.",
+        "llm_correct": 1,
+        "token_f1": 0.4615,
+        "evidence_recall": 0.6666666666666666,
+        "retrieved_dia_ids": [
+          "D10:1",
+          "D14:2",
+          "D16:6",
+          "D10:3",
+          "D11:6",
+          "D9:7",
+          "D19:8",
+          "D21:4",
+          "D6:10",
+          "D27:14"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Dog training and grooming classes.",
+        "llm_correct": 0,
+        "token_f1": 0.2857,
+        "evidence_recall": 0.6666666666666666,
+        "retrieved_dia_ids": [
+          "D6:10",
+          "D9:7",
+          "D10:1",
+          "D10:2",
+          "D10:3",
+          "D10:4",
+          "D11:5",
+          "D11:6",
+          "D11:7",
+          "D14:1",
+          "D14:2",
+          "D14:3",
+          "D16:1",
+          "D16:5",
+          "D16:6",
+          "D16:7",
+          "D19:7",
+          "D19:8",
+          "D23:12",
+          "D24:2",
+          "D25:1",
+          "D26:1",
+          "D27:1",
+          "D27:14"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c5_q31",
+    "conversation": 5,
+    "category": "1_multi_hop",
+    "question": "What has Andrew done with his dogs?",
+    "gold": "Taking walks and hiking",
+    "gold_evidence": [
+      "D14:27",
+      "D24:8"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Taken care of his dogs.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D26:38",
+          "D11:13",
+          "D4:20",
+          "D27:7",
+          "D26:2",
+          "D16:3",
+          "D11:19",
+          "D21:15",
+          "D26:12",
+          "D10:6"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Taken care of his dogs.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D26:38",
+          "D11:13",
+          "D26:1",
+          "D9:10",
+          "D4:20",
+          "D27:7",
+          "D26:2",
+          "D11:19",
+          "D21:15",
+          "D9:12"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Taken them to a park.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D4:19",
+          "D4:20",
+          "D4:21",
+          "D9:6",
+          "D9:10",
+          "D11:5",
+          "D11:12",
+          "D11:13",
+          "D11:14",
+          "D11:19",
+          "D11:20",
+          "D19:7",
+          "D19:8",
+          "D19:10",
+          "D21:15",
+          "D23:12",
+          "D26:1",
+          "D26:2",
+          "D26:37",
+          "D26:38",
+          "D26:39",
+          "D27:7",
+          "D27:8",
+          "D28:16"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c6_q102",
+    "conversation": 6,
+    "category": "4_single_hop",
+    "question": "What did James enjoy doing on cold winter days?",
+    "gold": "Reading while snuggled under the covers",
+    "gold_evidence": [
+      "D16:9"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Reading under the covers",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D14:19",
+          "D16:9",
+          "D6:10",
+          "D14:17",
+          "D2:11",
+          "D8:1",
+          "D8:9",
+          "D17:16",
+          "D14:21",
+          "D6:16"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Reading under the covers",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D16:9",
+          "D3:19",
+          "D14:19",
+          "D6:10",
+          "D14:17",
+          "D2:11",
+          "D8:1",
+          "D8:9",
+          "D17:16",
+          "D14:21"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Reading while snuggled under covers.",
+        "llm_correct": 1,
+        "token_f1": 0.9091,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:11",
+          "D3:6",
+          "D3:7",
+          "D3:18",
+          "D3:19",
+          "D3:20",
+          "D5:1",
+          "D5:2",
+          "D6:10",
+          "D6:16",
+          "D7:11",
+          "D8:1",
+          "D8:9",
+          "D9:9",
+          "D14:16",
+          "D14:17",
+          "D14:18",
+          "D14:19",
+          "D14:21",
+          "D16:5",
+          "D16:8",
+          "D16:9",
+          "D16:10",
+          "D21:12",
+          "D25:19",
+          "D25:20",
+          "D25:22",
+          "D30:1",
+          "D30:2"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c6_q105",
+    "conversation": 6,
+    "category": "4_single_hop",
+    "question": "When did James plan to return from his trip to Toronto and Vancouver?",
+    "gold": "July 20",
+    "gold_evidence": [
+      "D16:13"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "July 20, 2022",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D16:11",
+          "D16:13",
+          "D6:16",
+          "D6:14",
+          "D15:5",
+          "D16:9",
+          "D17:22",
+          "D16:12",
+          "D17:36",
+          "D6:18"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "July 20, 2022",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D16:11",
+          "D16:13",
+          "D16:9",
+          "D16:12",
+          "D16:10",
+          "D28:2",
+          "D6:16",
+          "D6:14",
+          "D20:19",
+          "D15:5"
+        ]
+      },
+      "iterative_policy": {
+        "response": "July 20",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:21",
+          "D6:5",
+          "D6:14",
+          "D6:15",
+          "D6:16",
+          "D6:17",
+          "D15:5",
+          "D16:8",
+          "D16:9",
+          "D16:10",
+          "D16:11",
+          "D16:12",
+          "D16:13",
+          "D16:14",
+          "D17:21",
+          "D17:22",
+          "D17:23",
+          "D20:19",
+          "D21:10",
+          "D31:20"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c6_q134",
+    "conversation": 6,
+    "category": "4_single_hop",
+    "question": "What does John do to stay informed and constantly learn about game design?",
+    "gold": "watch tutorials and keep up with developer forums",
+    "gold_evidence": [
+      "D25:13"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Stays informed and constantly learns.",
+        "llm_correct": 0,
+        "token_f1": 0.1538,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D25:13",
+          "D4:9",
+          "D27:9",
+          "D21:6",
+          "D8:26",
+          "D22:4",
+          "D3:14",
+          "D1:21",
+          "D3:19",
+          "D26:3"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Stays informed and constantly learns.",
+        "llm_correct": 0,
+        "token_f1": 0.1538,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D25:13",
+          "D21:6",
+          "D4:9",
+          "D25:16",
+          "D22:4",
+          "D3:14",
+          "D27:9",
+          "D8:26",
+          "D21:9",
+          "D1:21"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Stays informed and learns through tutorials and developer forums.",
+        "llm_correct": 1,
+        "token_f1": 0.5,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:16",
+          "D1:20",
+          "D1:21",
+          "D3:14",
+          "D3:15",
+          "D4:2",
+          "D4:8",
+          "D4:9",
+          "D4:10",
+          "D8:26",
+          "D14:1",
+          "D14:29",
+          "D21:5",
+          "D21:6",
+          "D21:7",
+          "D21:9",
+          "D22:4",
+          "D24:2",
+          "D25:12",
+          "D25:13",
+          "D25:14",
+          "D25:15",
+          "D25:16",
+          "D27:9"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c6_q22",
+    "conversation": 6,
+    "category": "1_multi_hop",
+    "question": "Who or which organizations have been the beneficiaries of John's charity tournaments?",
+    "gold": "animal shelter, homeless, children's hospital",
+    "gold_evidence": [
+      "D10:10",
+      "D10:12",
+      "D29:1"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Children's hospital",
+        "llm_correct": 0,
+        "token_f1": 0.5714,
+        "evidence_recall": 0.3333333333333333,
+        "retrieved_dia_ids": [
+          "D29:2",
+          "D10:5",
+          "D15:10",
+          "D10:4",
+          "D29:1",
+          "D29:3",
+          "D29:5",
+          "D15:8",
+          "D10:6",
+          "D10:8"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Children's hospital",
+        "llm_correct": 0,
+        "token_f1": 0.5714,
+        "evidence_recall": 0.3333333333333333,
+        "retrieved_dia_ids": [
+          "D10:5",
+          "D29:2",
+          "D10:4",
+          "D15:10",
+          "D27:12",
+          "D12:5",
+          "D11:8",
+          "D15:9",
+          "D29:1",
+          "D29:3"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Children's hospital and charity",
+        "llm_correct": 1,
+        "token_f1": 0.4444,
+        "evidence_recall": 0.3333333333333333,
+        "retrieved_dia_ids": [
+          "D1:16",
+          "D2:1",
+          "D9:2",
+          "D10:3",
+          "D10:4",
+          "D10:5",
+          "D10:6",
+          "D11:8",
+          "D12:5",
+          "D14:1",
+          "D14:29",
+          "D15:9",
+          "D15:10",
+          "D15:11",
+          "D20:2",
+          "D24:2",
+          "D26:4",
+          "D27:11",
+          "D27:12",
+          "D27:13",
+          "D29:1",
+          "D29:2",
+          "D29:3",
+          "D29:5"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c6_q41",
+    "conversation": 6,
+    "category": "2_temporal",
+    "question": "When did James meet Samantha?",
+    "gold": "August 9, 2022",
+    "gold_evidence": [
+      "D19:12"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "10 August 2022",
+        "llm_correct": 1,
+        "token_f1": 0.6667,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D19:16",
+          "D29:8",
+          "D23:5",
+          "D19:14",
+          "D23:1",
+          "D6:16",
+          "D23:3",
+          "D7:10",
+          "D25:2",
+          "D19:11"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "10 August 2022",
+        "llm_correct": 1,
+        "token_f1": 0.6667,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D19:16",
+          "D29:8",
+          "D23:5",
+          "D1:37",
+          "D23:1",
+          "D23:3",
+          "D7:1",
+          "D19:11",
+          "D28:2",
+          "D20:21"
+        ]
+      },
+      "iterative_policy": {
+        "response": "10 August 2022",
+        "llm_correct": 1,
+        "token_f1": 0.6667,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D1:37",
+          "D7:1",
+          "D7:19",
+          "D10:2",
+          "D14:4",
+          "D18:1",
+          "D19:11",
+          "D19:14",
+          "D19:15",
+          "D19:16",
+          "D19:17",
+          "D20:21",
+          "D23:1",
+          "D23:2",
+          "D23:3",
+          "D23:4",
+          "D23:5",
+          "D28:18",
+          "D29:7",
+          "D29:8",
+          "D29:9",
+          "D31:2"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c6_q69",
+    "conversation": 6,
+    "category": "4_single_hop",
+    "question": "How does James plan to make his dog-sitting app unique?",
+    "gold": "By allowing users to customize their pup's preferences/needs",
+    "gold_evidence": [
+      "D1:16"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Personalized pup preferences.",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:14",
+          "D1:12",
+          "D1:16",
+          "D1:15",
+          "D1:17",
+          "D10:11",
+          "D30:17",
+          "D21:1",
+          "D1:13",
+          "D7:16"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Personalized pup preferences.",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:15",
+          "D1:14",
+          "D1:16",
+          "D1:12",
+          "D1:13",
+          "D31:20",
+          "D1:17",
+          "D10:11",
+          "D30:17",
+          "D21:1"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Personalized pet care preferences.",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:11",
+          "D1:12",
+          "D1:13",
+          "D1:14",
+          "D1:15",
+          "D1:16",
+          "D1:17",
+          "D2:17",
+          "D2:18",
+          "D9:10",
+          "D10:11",
+          "D13:19",
+          "D17:26",
+          "D17:27",
+          "D19:12",
+          "D21:1",
+          "D30:17",
+          "D31:14",
+          "D31:19",
+          "D31:20",
+          "D31:21"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c6_q74",
+    "conversation": 6,
+    "category": "4_single_hop",
+    "question": "What game did John play in an intense tournament at the gaming convention in March 2022?",
+    "gold": "CS:GO",
+    "gold_evidence": [
+      "D3:11"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "CS:GO",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D3:11",
+          "D4:3",
+          "D10:4",
+          "D29:5",
+          "D29:2",
+          "D8:34",
+          "D3:9",
+          "D12:4",
+          "D4:2",
+          "D29:1"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "CS:GO",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D4:2",
+          "D3:11",
+          "D4:3",
+          "D10:4",
+          "D29:2",
+          "D29:5",
+          "D3:9",
+          "D8:34",
+          "D30:4",
+          "D26:9"
+        ]
+      },
+      "iterative_policy": {
+        "response": "CS:GO",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:16",
+          "D2:3",
+          "D3:9",
+          "D3:10",
+          "D3:11",
+          "D3:12",
+          "D4:1",
+          "D4:2",
+          "D4:3",
+          "D4:4",
+          "D4:8",
+          "D5:1",
+          "D10:4",
+          "D16:1",
+          "D16:2",
+          "D24:2",
+          "D25:16",
+          "D26:9",
+          "D29:2",
+          "D29:3",
+          "D29:4",
+          "D29:5",
+          "D30:3",
+          "D30:4"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c7_q119",
+    "conversation": 7,
+    "category": "4_single_hop",
+    "question": "What picture did Jolene share related to feeling overwhelmed?",
+    "gold": "a photo of a desk with a notebook and a computer monitor",
+    "gold_evidence": [
+      "D8:16"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "A desk with a notebook and computer monitor.",
+        "llm_correct": 1,
+        "token_f1": 0.875,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D10:8",
+          "D20:7",
+          "D7:13",
+          "D13:19",
+          "D17:2",
+          "D23:5",
+          "D28:14",
+          "D26:2",
+          "D8:6",
+          "D8:16"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "A desk with a notebook and a computer monitor.",
+        "llm_correct": 1,
+        "token_f1": 0.875,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D7:13",
+          "D17:2",
+          "D26:2",
+          "D8:16",
+          "D10:8",
+          "D20:7",
+          "D13:19",
+          "D15:16",
+          "D28:14",
+          "D8:6"
+        ]
+      },
+      "iterative_policy": {
+        "response": "A desk with a notebook and computer.",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:17",
+          "D7:12",
+          "D7:13",
+          "D7:14",
+          "D8:6",
+          "D8:16",
+          "D10:8",
+          "D10:9",
+          "D12:1",
+          "D13:19",
+          "D15:15",
+          "D15:16",
+          "D15:17",
+          "D16:7",
+          "D17:1",
+          "D17:2",
+          "D20:2",
+          "D20:7",
+          "D20:12",
+          "D22:19",
+          "D23:11",
+          "D26:1",
+          "D26:2",
+          "D26:3"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c7_q172",
+    "conversation": 7,
+    "category": "4_single_hop",
+    "question": "What was one of Jolene's favorite games to play with her mom on the nintendo wii game system?",
+    "gold": "Monster Hunter: World",
+    "gold_evidence": [
+      "D24:10"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Monster Hunter: World",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D24:8",
+          "D19:12",
+          "D2:18",
+          "D19:8",
+          "D24:9",
+          "D3:11",
+          "D24:6",
+          "D19:14",
+          "D28:6",
+          "D24:10"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Zelda BOTW for Switch",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D24:8",
+          "D19:12",
+          "D19:8",
+          "D24:9",
+          "D24:6",
+          "D3:11",
+          "D29:7",
+          "D19:20",
+          "D2:18",
+          "D2:28"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Overcooked 2",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D2:17",
+          "D2:18",
+          "D2:28",
+          "D3:10",
+          "D3:11",
+          "D3:12",
+          "D12:1",
+          "D15:15",
+          "D18:5",
+          "D19:7",
+          "D19:8",
+          "D19:9",
+          "D19:10",
+          "D19:11",
+          "D19:12",
+          "D19:13",
+          "D19:20",
+          "D23:12",
+          "D24:5",
+          "D24:6",
+          "D24:7",
+          "D24:8",
+          "D24:9",
+          "D29:7"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c7_q181",
+    "conversation": 7,
+    "category": "4_single_hop",
+    "question": "Where did Deborah get married?",
+    "gold": "on the beach",
+    "gold_evidence": [
+      "D28:11"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "The beach.",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D7:6",
+          "D28:11",
+          "D17:15",
+          "D14:9",
+          "D23:16",
+          "D23:32",
+          "D2:19",
+          "D2:23",
+          "D16:19",
+          "D29:17"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "At the beach.",
+        "llm_correct": 1,
+        "token_f1": 0.6667,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D28:11",
+          "D7:6",
+          "D17:15",
+          "D14:9",
+          "D23:16",
+          "D23:32",
+          "D2:19",
+          "D2:23",
+          "D16:19",
+          "D29:17"
+        ]
+      },
+      "iterative_policy": {
+        "response": "At the beach.",
+        "llm_correct": 1,
+        "token_f1": 0.6667,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:23",
+          "D7:5",
+          "D7:6",
+          "D7:7",
+          "D8:7",
+          "D14:5",
+          "D14:9",
+          "D16:19",
+          "D17:14",
+          "D17:15",
+          "D21:11",
+          "D23:16",
+          "D23:31",
+          "D23:32",
+          "D28:10",
+          "D28:11",
+          "D28:12"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c7_q189",
+    "conversation": 7,
+    "category": "4_single_hop",
+    "question": "What activity did Deborah enjoy at the music festival with their pals on September 20, 2023?",
+    "gold": "Dancing and bopping around",
+    "gold_evidence": [
+      "D30:1"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Dancing and bopping around.",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D30:1",
+          "D24:13",
+          "D8:9",
+          "D12:15",
+          "D30:9",
+          "D23:32",
+          "D2:19",
+          "D17:9",
+          "D6:14",
+          "D8:13"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Dancing and bopping around.",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D30:1",
+          "D12:15",
+          "D6:14",
+          "D24:13",
+          "D8:9",
+          "D30:9",
+          "D23:32",
+          "D2:19",
+          "D17:9",
+          "D21:13"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Dancing and bopping around.",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:31",
+          "D5:6",
+          "D6:13",
+          "D6:14",
+          "D6:15",
+          "D6:16",
+          "D8:7",
+          "D8:9",
+          "D11:7",
+          "D11:14",
+          "D12:14",
+          "D12:15",
+          "D12:16",
+          "D13:4",
+          "D14:9",
+          "D17:9",
+          "D20:24",
+          "D21:13",
+          "D21:14",
+          "D23:32",
+          "D24:13",
+          "D30:1",
+          "D30:2",
+          "D30:9"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c7_q27",
+    "conversation": 7,
+    "category": "2_temporal",
+    "question": "When was Jolene in Bogota?",
+    "gold": "in summer 2022",
+    "gold_evidence": [
+      "D4:33"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "8 September 2023",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D2:12",
+          "D3:5",
+          "D23:5",
+          "D25:11",
+          "D3:15",
+          "D11:13",
+          "D13:27",
+          "D22:28",
+          "D26:14",
+          "D26:11"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Last summer.",
+        "llm_correct": 1,
+        "token_f1": 0.4,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D26:11",
+          "D2:12",
+          "D4:33",
+          "D3:5",
+          "D25:11",
+          "D3:15",
+          "D11:13",
+          "D22:28",
+          "D26:14",
+          "D2:4"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Last summer",
+        "llm_correct": 1,
+        "token_f1": 0.4,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:4",
+          "D2:11",
+          "D2:12",
+          "D2:13",
+          "D2:17",
+          "D3:2",
+          "D3:4",
+          "D3:5",
+          "D3:6",
+          "D3:15",
+          "D4:32",
+          "D4:33",
+          "D4:34",
+          "D11:12",
+          "D11:13",
+          "D11:14",
+          "D12:1",
+          "D15:15",
+          "D20:2",
+          "D21:1",
+          "D22:28",
+          "D25:11",
+          "D26:11",
+          "D28:12"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c7_q43",
+    "conversation": 7,
+    "category": "2_temporal",
+    "question": "When did Deborah go for a bicycle ride with Anna?",
+    "gold": "first week of April, 2023",
+    "gold_evidence": [
+      "D12:1"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Last summer",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D4:16",
+          "D4:40",
+          "D3:6",
+          "D2:19",
+          "D8:7",
+          "D6:8",
+          "D30:9",
+          "D7:8",
+          "D25:16",
+          "D12:2"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "4 February 2023",
+        "llm_correct": 0,
+        "token_f1": 0.25,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D4:16",
+          "D4:40",
+          "D12:2",
+          "D15:1",
+          "D3:6",
+          "D1:5",
+          "D30:3",
+          "D2:19",
+          "D8:7",
+          "D6:8"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Last week",
+        "llm_correct": 0,
+        "token_f1": 0.2857,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:5",
+          "D2:19",
+          "D3:6",
+          "D4:12",
+          "D4:15",
+          "D4:16",
+          "D4:17",
+          "D4:33",
+          "D4:39",
+          "D4:40",
+          "D4:41",
+          "D6:1",
+          "D6:8",
+          "D6:9",
+          "D6:10",
+          "D8:7",
+          "D12:1",
+          "D12:2",
+          "D15:1",
+          "D15:2",
+          "D23:1",
+          "D23:2",
+          "D23:15",
+          "D23:27",
+          "D30:3"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c7_q44",
+    "conversation": 7,
+    "category": "2_temporal",
+    "question": "When did Deborah go to an art show with Anna?",
+    "gold": "on 9 April, 2023",
+    "gold_evidence": [
+      "D12:1"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "4 February 2023",
+        "llm_correct": 0,
+        "token_f1": 0.2857,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D12:3",
+          "D4:40",
+          "D4:16",
+          "D12:2",
+          "D12:1",
+          "D29:29",
+          "D2:19",
+          "D28:7",
+          "D29:2",
+          "D1:3"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "9 April 2023",
+        "llm_correct": 1,
+        "token_f1": 0.8571,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D12:3",
+          "D12:2",
+          "D12:1",
+          "D4:16",
+          "D4:40",
+          "D29:29",
+          "D2:19",
+          "D28:7",
+          "D29:2",
+          "D1:3"
+        ]
+      },
+      "iterative_policy": {
+        "response": "9 April 2023",
+        "llm_correct": 1,
+        "token_f1": 0.8571,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:3",
+          "D2:19",
+          "D2:20",
+          "D4:12",
+          "D4:15",
+          "D4:16",
+          "D4:17",
+          "D4:39",
+          "D4:40",
+          "D4:41",
+          "D12:1",
+          "D12:2",
+          "D12:3",
+          "D12:4",
+          "D17:7",
+          "D17:8",
+          "D28:7",
+          "D29:29"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c7_q61",
+    "conversation": 7,
+    "category": "4_single_hop",
+    "question": "What projects is Jolene planning for next year?",
+    "gold": "developing renewable energy finding ways to supply clean water to those with limited access",
+    "gold_evidence": [
+      "D22:10",
+      "D22:12"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Renewable energy projects.",
+        "llm_correct": 1,
+        "token_f1": 0.25,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D22:10",
+          "D25:11",
+          "D29:34",
+          "D5:11",
+          "D19:6",
+          "D5:9",
+          "D12:10",
+          "D18:11",
+          "D22:8",
+          "D1:12"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Renewable energy projects.",
+        "llm_correct": 1,
+        "token_f1": 0.25,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D22:10",
+          "D29:34",
+          "D5:9",
+          "D22:8",
+          "D25:6",
+          "D13:7",
+          "D25:11",
+          "D5:11",
+          "D19:6",
+          "D30:10"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Renewable energy projects.",
+        "llm_correct": 1,
+        "token_f1": 0.25,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D5:8",
+          "D5:9",
+          "D5:10",
+          "D5:11",
+          "D10:9",
+          "D13:7",
+          "D15:17",
+          "D16:1",
+          "D18:12",
+          "D19:6",
+          "D22:5",
+          "D22:6",
+          "D22:7",
+          "D22:8",
+          "D22:9",
+          "D22:10",
+          "D22:11",
+          "D25:5",
+          "D25:6",
+          "D25:10",
+          "D25:11",
+          "D29:33",
+          "D29:34",
+          "D30:10"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c7_q95",
+    "conversation": 7,
+    "category": "4_single_hop",
+    "question": "How old are Deborah's cats?",
+    "gold": "Max is 8 years old and Luna is 5 years old",
+    "gold_evidence": [
+      "D22:27",
+      "D22:29"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Max is 8, the other is 5.",
+        "llm_correct": 1,
+        "token_f1": 0.5714,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D22:27",
+          "D15:25",
+          "D22:29",
+          "D22:23",
+          "D2:25",
+          "D22:19",
+          "D28:29",
+          "D14:7",
+          "D16:7",
+          "D20:24"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Max is 8, Luna is 5.",
+        "llm_correct": 1,
+        "token_f1": 0.7692,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D15:25",
+          "D22:19",
+          "D22:27",
+          "D22:29",
+          "D22:28",
+          "D22:23",
+          "D2:25",
+          "D28:29",
+          "D14:7",
+          "D16:7"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Luna is 5, Max is 8.",
+        "llm_correct": 1,
+        "token_f1": 0.7692,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:25",
+          "D6:16",
+          "D14:7",
+          "D15:24",
+          "D15:25",
+          "D15:26",
+          "D22:18",
+          "D22:19",
+          "D22:20",
+          "D22:23",
+          "D22:26",
+          "D22:27",
+          "D22:28",
+          "D22:29",
+          "D28:29"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c7_q99",
+    "conversation": 7,
+    "category": "4_single_hop",
+    "question": "What do Deborah and Jolene plan to try when they meet in a new cafe?",
+    "gold": "coffee and fresh pastries",
+    "gold_evidence": [
+      "D26:10",
+      "D26:12"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Fresh pastries and coffee.",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D26:11",
+          "D26:10",
+          "D9:15",
+          "D7:8",
+          "D26:14",
+          "D26:9",
+          "D23:30",
+          "D9:1",
+          "D13:25",
+          "D16:18"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Fresh pastries.",
+        "llm_correct": 1,
+        "token_f1": 0.6667,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D26:11",
+          "D26:10",
+          "D23:30",
+          "D13:25",
+          "D5:8",
+          "D7:8",
+          "D26:14",
+          "D16:18",
+          "D9:15",
+          "D1:1"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Mindful breathing techniques",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D3:4",
+          "D3:5",
+          "D4:2",
+          "D4:34",
+          "D5:8",
+          "D7:8",
+          "D9:15",
+          "D13:24",
+          "D13:25",
+          "D13:26",
+          "D16:1",
+          "D16:7",
+          "D16:18",
+          "D18:12",
+          "D19:1",
+          "D20:2",
+          "D21:9",
+          "D23:29",
+          "D23:30",
+          "D23:31",
+          "D26:10",
+          "D26:11",
+          "D26:12",
+          "D26:14"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c8_q113",
+    "conversation": 8,
+    "category": "4_single_hop",
+    "question": "What did Evan suggest Sam try as a calming hobby?",
+    "gold": "Painting",
+    "gold_evidence": [
+      "D10:8"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Painting",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D11:5",
+          "D10:8",
+          "D10:10",
+          "D16:23",
+          "D13:5",
+          "D1:19",
+          "D17:21",
+          "D2:10",
+          "D2:14",
+          "D17:4"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Painting and hiking.",
+        "llm_correct": 0,
+        "token_f1": 0.5,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D10:8",
+          "D13:5",
+          "D2:10",
+          "D9:12",
+          "D10:10",
+          "D13:9",
+          "D1:19",
+          "D17:4",
+          "D10:9",
+          "D1:12"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Painting",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:12",
+          "D1:18",
+          "D1:19",
+          "D1:20",
+          "D2:9",
+          "D2:10",
+          "D2:11",
+          "D7:3",
+          "D9:12",
+          "D10:8",
+          "D10:9",
+          "D10:10",
+          "D11:4",
+          "D11:5",
+          "D13:3",
+          "D13:4",
+          "D13:5",
+          "D13:6",
+          "D13:9",
+          "D17:2",
+          "D17:3",
+          "D17:4",
+          "D17:5",
+          "D19:5"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c8_q19",
+    "conversation": 8,
+    "category": "3_open_domain",
+    "question": "Considering their conversations and personal growth, what advice might Evan and Sam give to someone facing a major life transition or challenge?",
+    "gold": "Evan and Sam would likely advise embracing small, consistent changes\u200b\u200b, finding stress-relieving activities like hiking\u200b\u200b, painting, and road trips\u200b\u200b, and the importance of friendship and support in navigating challenges\u200b\u200b.",
+    "gold_evidence": [
+      "D3:10",
+      "D3:15",
+      "D22:1",
+      "D8:17",
+      "D8:22",
+      "D9:8",
+      "D9:11",
+      "D14:7",
+      "D14:12",
+      "D12:7",
+      "D12:11"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Take it one step at a time.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D20:12",
+          "D2:7",
+          "D17:11",
+          "D25:19",
+          "D16:7",
+          "D6:5",
+          "D18:12",
+          "D3:7",
+          "D7:14",
+          "D6:9"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Stay positive and seek support.",
+        "llm_correct": 0,
+        "token_f1": 0.129,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D20:12",
+          "D17:11",
+          "D16:15",
+          "D25:19",
+          "D2:12",
+          "D7:14",
+          "D6:9",
+          "D2:7",
+          "D16:7",
+          "D15:11"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Stay positive and keep going.",
+        "llm_correct": 0,
+        "token_f1": 0.0645,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D2:7",
+          "D2:11",
+          "D2:12",
+          "D7:14",
+          "D12:1",
+          "D12:2",
+          "D12:3",
+          "D12:4",
+          "D12:9",
+          "D13:9",
+          "D15:11",
+          "D16:7",
+          "D16:8",
+          "D16:14",
+          "D16:15",
+          "D16:16",
+          "D17:10",
+          "D17:11",
+          "D17:12",
+          "D20:11",
+          "D20:12",
+          "D20:13",
+          "D25:18",
+          "D25:19"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c8_q58",
+    "conversation": 8,
+    "category": "2_temporal",
+    "question": "When did Evan start lifting weights?",
+    "gold": "October 2022",
+    "gold_evidence": [
+      "D12:2"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "One year ago.",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D12:2",
+          "D12:4",
+          "D17:14",
+          "D16:1",
+          "D16:2",
+          "D14:6",
+          "D4:3",
+          "D3:15",
+          "D2:9",
+          "D3:13"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "One year ago.",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D12:2",
+          "D12:4",
+          "D16:1",
+          "D4:3",
+          "D17:14",
+          "D16:2",
+          "D14:6",
+          "D9:1",
+          "D3:15",
+          "D2:9"
+        ]
+      },
+      "iterative_policy": {
+        "response": "One year ago.",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:6",
+          "D2:8",
+          "D2:9",
+          "D2:10",
+          "D3:15",
+          "D4:1",
+          "D4:2",
+          "D4:3",
+          "D4:4",
+          "D7:6",
+          "D10:4",
+          "D12:1",
+          "D12:2",
+          "D12:3",
+          "D12:4",
+          "D12:5",
+          "D14:6",
+          "D14:7",
+          "D16:1",
+          "D16:2",
+          "D16:3",
+          "D17:14",
+          "D25:1"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c8_q6",
+    "conversation": 8,
+    "category": "1_multi_hop",
+    "question": "How many roadtrips did Evan take in May 2023?",
+    "gold": "two",
+    "gold_evidence": [
+      "D1:4",
+      "D2:1"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Two roadtrips.",
+        "llm_correct": 1,
+        "token_f1": 0.6667,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D23:32",
+          "D2:1",
+          "D13:13",
+          "D8:26",
+          "D7:15",
+          "D1:8",
+          "D9:10",
+          "D2:2",
+          "D3:11",
+          "D1:2"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "One roadtrip",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D23:32",
+          "D2:2",
+          "D2:1",
+          "D13:13",
+          "D8:26",
+          "D9:8",
+          "D7:15",
+          "D1:8",
+          "D9:10",
+          "D21:1"
+        ]
+      },
+      "iterative_policy": {
+        "response": "One roadtrip.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D1:22",
+          "D2:1",
+          "D2:2",
+          "D2:3",
+          "D3:11",
+          "D6:4",
+          "D7:6",
+          "D7:14",
+          "D7:15",
+          "D8:26",
+          "D9:18",
+          "D13:12",
+          "D13:13",
+          "D13:14",
+          "D15:5",
+          "D15:6",
+          "D15:7",
+          "D16:7",
+          "D21:17",
+          "D22:1",
+          "D23:31",
+          "D23:32",
+          "D23:33",
+          "D24:12"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c8_q96",
+    "conversation": 8,
+    "category": "4_single_hop",
+    "question": "What does the bonsai tree symbolize for Evan?",
+    "gold": "strength and resilience",
+    "gold_evidence": [
+      "D5:17"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Strength and resilience.",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D5:15",
+          "D8:22",
+          "D5:17",
+          "D25:12",
+          "D25:8",
+          "D8:20",
+          "D22:8",
+          "D25:14",
+          "D21:2",
+          "D19:7"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Strength and resilience.",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D5:15",
+          "D8:22",
+          "D19:6",
+          "D25:14",
+          "D21:2",
+          "D5:17",
+          "D25:12",
+          "D25:8",
+          "D8:20",
+          "D22:8"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Strength and resilience.",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:2",
+          "D2:4",
+          "D3:2",
+          "D5:14",
+          "D5:15",
+          "D5:16",
+          "D5:17",
+          "D8:19",
+          "D8:20",
+          "D8:21",
+          "D8:22",
+          "D8:23",
+          "D10:14",
+          "D11:3",
+          "D13:2",
+          "D19:6",
+          "D21:2",
+          "D21:3",
+          "D22:8",
+          "D25:8",
+          "D25:12",
+          "D25:13",
+          "D25:14",
+          "D25:15"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c9_q11",
+    "conversation": 9,
+    "category": "1_multi_hop",
+    "question": "What mishaps has Calvin run into?",
+    "gold": "flooding of his mansion, car accident",
+    "gold_evidence": [
+      "D6:1",
+      "D9:1"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Car issues and delays.",
+        "llm_correct": 0,
+        "token_f1": 0.2,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D4:16",
+          "D27:3",
+          "D2:19",
+          "D1:19",
+          "D15:3",
+          "D2:9",
+          "D20:17",
+          "D9:7",
+          "D15:15",
+          "D2:7"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Car issues and delays.",
+        "llm_correct": 0,
+        "token_f1": 0.2,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D5:15",
+          "D15:3",
+          "D15:15",
+          "D4:16",
+          "D27:3",
+          "D2:19",
+          "D1:19",
+          "D2:9",
+          "D20:17",
+          "D9:7"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Car issues and collaboration challenges.",
+        "llm_correct": 0,
+        "token_f1": 0.1818,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D1:19",
+          "D2:8",
+          "D2:9",
+          "D2:19",
+          "D4:15",
+          "D4:16",
+          "D4:17",
+          "D5:14",
+          "D5:15",
+          "D9:7",
+          "D13:15",
+          "D15:2",
+          "D15:3",
+          "D15:4",
+          "D15:15",
+          "D16:17",
+          "D18:10",
+          "D20:17",
+          "D23:11",
+          "D27:2",
+          "D27:3",
+          "D27:8",
+          "D27:10",
+          "D30:3"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c9_q117",
+    "conversation": 9,
+    "category": "4_single_hop",
+    "question": "What does Dave find satisfying about restoring old cars?",
+    "gold": "Transforming something old and beat-up into something beautiful",
+    "gold_evidence": [
+      "D21:10"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Bringing cars back to life.",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D4:7",
+          "D17:3",
+          "D4:21",
+          "D21:6",
+          "D12:4",
+          "D12:2",
+          "D21:4",
+          "D14:11",
+          "D17:2",
+          "D25:17"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Bringing old cars back to life.",
+        "llm_correct": 1,
+        "token_f1": 0.1538,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D14:11",
+          "D4:21",
+          "D21:6",
+          "D12:4",
+          "D4:20",
+          "D22:6",
+          "D12:2",
+          "D17:2",
+          "D4:7",
+          "D17:3"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Bringing old cars back to life.",
+        "llm_correct": 1,
+        "token_f1": 0.1538,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D4:6",
+          "D4:7",
+          "D4:20",
+          "D4:21",
+          "D4:22",
+          "D6:5",
+          "D7:1",
+          "D9:1",
+          "D12:1",
+          "D12:2",
+          "D12:3",
+          "D12:4",
+          "D13:1",
+          "D14:10",
+          "D14:11",
+          "D14:12",
+          "D17:1",
+          "D17:2",
+          "D17:3",
+          "D21:5",
+          "D21:6",
+          "D21:7",
+          "D22:2",
+          "D22:6"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c9_q118",
+    "conversation": 9,
+    "category": "4_single_hop",
+    "question": "What do Calvin and Dave use to reach their goals?",
+    "gold": "Hard work and determination",
+    "gold_evidence": [
+      "D21:15"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Collaboration and motivation.",
+        "llm_correct": 0,
+        "token_f1": 0.2857,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D22:14",
+          "D21:18",
+          "D26:15",
+          "D12:10",
+          "D4:27",
+          "D12:12",
+          "D11:11",
+          "D12:9",
+          "D22:8",
+          "D26:12"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Working together and staying motivated.",
+        "llm_correct": 1,
+        "token_f1": 0.2222,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D12:12",
+          "D22:14",
+          "D26:15",
+          "D21:18",
+          "D12:10",
+          "D26:12",
+          "D22:8",
+          "D28:6",
+          "D22:13",
+          "D4:27"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Collaboration and hard work.",
+        "llm_correct": 1,
+        "token_f1": 0.75,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D4:2",
+          "D4:27",
+          "D6:3",
+          "D6:4",
+          "D6:5",
+          "D12:9",
+          "D12:10",
+          "D12:11",
+          "D12:12",
+          "D12:13",
+          "D13:15",
+          "D16:2",
+          "D21:17",
+          "D21:18",
+          "D22:8",
+          "D22:13",
+          "D22:14",
+          "D23:11",
+          "D26:12",
+          "D26:14",
+          "D26:15",
+          "D28:5",
+          "D28:6"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c9_q151",
+    "conversation": 9,
+    "category": "4_single_hop",
+    "question": "What hobby did Calvin take up recently?",
+    "gold": "Photography",
+    "gold_evidence": [
+      "D30:1"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Trying out new sounds",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D13:6",
+          "D6:7",
+          "D25:14",
+          "D18:13",
+          "D29:15",
+          "D4:16",
+          "D9:17",
+          "D5:7",
+          "D22:5",
+          "D7:5"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Making music",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D22:5",
+          "D5:7",
+          "D18:13",
+          "D13:6",
+          "D12:3",
+          "D6:7",
+          "D29:17",
+          "D25:14",
+          "D13:18",
+          "D29:15"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Music creation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D4:1",
+          "D5:6",
+          "D5:7",
+          "D5:8",
+          "D6:7",
+          "D12:3",
+          "D13:5",
+          "D13:6",
+          "D13:18",
+          "D18:12",
+          "D18:13",
+          "D18:14",
+          "D22:4",
+          "D22:5",
+          "D22:6",
+          "D25:14",
+          "D25:17",
+          "D25:27",
+          "D27:2",
+          "D28:8",
+          "D28:10",
+          "D29:15",
+          "D29:17",
+          "D29:18"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c9_q54",
+    "conversation": 9,
+    "category": "1_multi_hop",
+    "question": "What does help Calvin stay connected to the creative process?",
+    "gold": "Calvin stays connected to the creative process by always staying up-to-date on world events and watching documentaries about artists.",
+    "gold_evidence": [
+      "D25:8",
+      "D28:31"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "This notebook helps.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D28:33",
+          "D29:18",
+          "D25:8",
+          "D10:14",
+          "D29:16",
+          "D4:12",
+          "D13:6",
+          "D28:12",
+          "D29:15",
+          "D28:11"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "This notebook helps.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D28:33",
+          "D25:8",
+          "D28:35",
+          "D28:11",
+          "D29:18",
+          "D12:12",
+          "D10:14",
+          "D29:16",
+          "D5:14",
+          "D4:12"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Notebook and music videos",
+        "llm_correct": 0,
+        "token_f1": 0.087,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D4:12",
+          "D5:13",
+          "D5:14",
+          "D9:3",
+          "D10:14",
+          "D12:11",
+          "D12:12",
+          "D12:13",
+          "D13:1",
+          "D25:7",
+          "D25:8",
+          "D25:9",
+          "D28:10",
+          "D28:11",
+          "D28:12",
+          "D28:31",
+          "D28:32",
+          "D28:33",
+          "D28:34",
+          "D28:35",
+          "D28:36",
+          "D28:38",
+          "D29:16",
+          "D29:18"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c9_q57",
+    "conversation": 9,
+    "category": "2_temporal",
+    "question": "Which hobby did Dave pick up in October 2023?",
+    "gold": "photography",
+    "gold_evidence": [
+      "D27:2"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Repairing cars",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D14:3",
+          "D18:6",
+          "D6:7",
+          "D9:6",
+          "D5:7",
+          "D1:4",
+          "D11:13",
+          "D22:5",
+          "D9:14",
+          "D28:30"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Fixing up things",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D6:7",
+          "D22:5",
+          "D13:14",
+          "D18:7",
+          "D14:3",
+          "D7:6",
+          "D18:6",
+          "D9:6",
+          "D5:7",
+          "D28:43"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Custom car building",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D5:6",
+          "D5:7",
+          "D5:8",
+          "D6:6",
+          "D6:7",
+          "D6:8",
+          "D7:6",
+          "D10:2",
+          "D13:13",
+          "D13:14",
+          "D13:15",
+          "D14:3",
+          "D15:2",
+          "D18:6",
+          "D18:7",
+          "D18:8",
+          "D20:2",
+          "D22:4",
+          "D22:5",
+          "D22:6",
+          "D28:1",
+          "D28:43",
+          "D29:16",
+          "D29:17"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c9_q72",
+    "conversation": 9,
+    "category": "4_single_hop",
+    "question": "Which band was Dave's favorite at the music festival in April 2023?",
+    "gold": "Aerosmith",
+    "gold_evidence": [
+      "D2:10"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Aerosmith",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D15:7",
+          "D23:7",
+          "D2:10",
+          "D23:6",
+          "D23:9",
+          "D2:8",
+          "D2:12",
+          "D7:16",
+          "D2:14",
+          "D7:14"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Aerosmith",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D23:6",
+          "D3:3",
+          "D23:9",
+          "D2:10",
+          "D2:8",
+          "D15:8",
+          "D7:14",
+          "D9:19",
+          "D19:1",
+          "D15:7"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Aerosmith",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:7",
+          "D2:8",
+          "D2:10",
+          "D3:2",
+          "D3:3",
+          "D3:4",
+          "D7:13",
+          "D7:14",
+          "D7:15",
+          "D9:18",
+          "D9:19",
+          "D15:8",
+          "D19:1",
+          "D19:2",
+          "D23:4",
+          "D23:5",
+          "D23:6",
+          "D23:7",
+          "D23:8",
+          "D23:9",
+          "D23:10",
+          "D26:9",
+          "D28:24",
+          "D28:25"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c9_q92",
+    "conversation": 9,
+    "category": "4_single_hop",
+    "question": "What is Calvin's biggest current goal?",
+    "gold": "expand his brand worldwide and grow his fanbase",
+    "gold_evidence": [
+      "D12:11"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Striving for success together.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D4:16",
+          "D12:10",
+          "D21:13",
+          "D21:15",
+          "D21:17",
+          "D22:8",
+          "D26:15",
+          "D22:14",
+          "D13:6",
+          "D26:13"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Striving for success together.",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D12:10",
+          "D13:6",
+          "D4:16",
+          "D21:13",
+          "D21:15",
+          "D21:17",
+          "D22:8",
+          "D26:15",
+          "D22:14",
+          "D26:13"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Expand brand worldwide.",
+        "llm_correct": 1,
+        "token_f1": 0.6,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:2",
+          "D4:1",
+          "D4:15",
+          "D4:16",
+          "D4:17",
+          "D12:9",
+          "D12:10",
+          "D12:11",
+          "D13:5",
+          "D13:6",
+          "D13:7",
+          "D21:13",
+          "D21:15",
+          "D21:17",
+          "D22:7",
+          "D22:8",
+          "D22:14",
+          "D23:11",
+          "D25:27",
+          "D26:8",
+          "D26:13",
+          "D26:15",
+          "D27:2",
+          "D27:10"
+        ]
+      }
+    }
+  }
+]

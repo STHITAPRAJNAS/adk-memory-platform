@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 import io
 import json
@@ -45,6 +45,8 @@ from typing import Any, Awaitable, Callable, Sequence
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+
+from pydantic import ValidationError
 
 from .models import (
     DecomposedQueryPlan,
@@ -851,24 +853,60 @@ class HarmonicFrontierExpander:
         self,
         ctx: PlatformTenantContext,
         episodes: Sequence[EpisodicRecord],
+        *,
+        max_parents: int = 10,
+        collapse_covered_children: bool = False,
     ) -> tuple[list[EpisodicRecord], list[str]]:
         """
-        Dereferences `parent_segment_id` links on atomic factual episodes so callers with
-        `hydrate_parent_segments=True` receive the full coherent topical conversation episode.
+        Dereferences `parent_segment_id` links on atomic factual or child turn episodes so callers
+        with `hydrate_parent_segments=True` receive full coherent topical conversation episodes,
+        ranked by corroborating child hit count and score.
         """
-        if not hasattr(self.seed_store, "get_episodes_by_ids"):
+        if not hasattr(self.seed_store, "get_episodes_by_ids") or not episodes:
             return list(episodes), []
         existing_ids = {ep.episode_id for ep in episodes}
-        missing_parent_ids: list[str] = []
+        parent_rank: dict[str, tuple[int, float]] = {}
         for ep in episodes:
             pid = ep.metadata.get("parent_segment_id")
-            if isinstance(pid, str) and pid and pid not in existing_ids and pid not in missing_parent_ids:
-                missing_parent_ids.append(pid)
-        if not missing_parent_ids:
+            if isinstance(pid, str) and pid and pid not in existing_ids:
+                cnt, best_sc = parent_rank.get(pid, (0, 0.0))
+                parent_rank[pid] = (cnt + 1, max(best_sc, float(ep.score or 0.0)))
+        active_parents: list[EpisodicRecord] = []
+        if parent_rank:
+            ranked_pids = sorted(
+                parent_rank.keys(),
+                key=lambda pid: parent_rank[pid],
+                reverse=True,
+            )[: max(1, max_parents)]
+            parents = await getattr(self.seed_store, "get_episodes_by_ids")(ctx, ranked_pids)
+            active_parents = HarmonicWeightedRRF._filter_active(parents)
+
+        covered_child_ids: set[str] = set()
+        if collapse_covered_children:
+            for p_ep in active_parents:
+                for cid in p_ep.metadata.get("child_episode_ids") or []:
+                    if isinstance(cid, str) and cid:
+                        covered_child_ids.add(cid)
+            for ep in episodes:
+                if ep.metadata.get("is_parent_segment"):
+                    for cid in ep.metadata.get("child_episode_ids") or []:
+                        if isinstance(cid, str) and cid:
+                            covered_child_ids.add(cid)
+
+        if not active_parents and not covered_child_ids:
             return list(episodes), []
-        parents = await getattr(self.seed_store, "get_episodes_by_ids")(ctx, missing_parent_ids)
-        active_parents = HarmonicWeightedRRF._filter_active(parents)
-        hydrated = list(episodes)
+
+        hydrated: list[EpisodicRecord] = []
+        for ep in episodes:
+            if (
+                collapse_covered_children
+                and ep.episode_id in covered_child_ids
+                and not ep.metadata.get("is_atomic_fact")
+                and not ep.metadata.get("is_parent_segment")
+            ):
+                continue
+            hydrated.append(ep)
+
         added_ids: list[str] = []
         for p_ep in active_parents:
             if p_ep.episode_id not in existing_ids:
@@ -1143,18 +1181,35 @@ class IterativePolicyRetriever:
                 ),
             )
             raw = await self.policy_llm_fn(prompt)
-            if isinstance(raw, str):
-                cleaned = raw.strip()
-                if cleaned.startswith("```json"):
-                    cleaned = cleaned[7:]
-                elif cleaned.startswith("```"):
-                    cleaned = cleaned[3:]
-                if cleaned.endswith("```"):
-                    cleaned = cleaned[:-3]
-                parsed = json.loads(cleaned.strip())
+            parsed = dict(HarmonicAtomicFactDistiller._parse_json_payload(raw))
+            raw_act = str(parsed.get("action") or "").strip().upper().replace("-", "_")
+            if raw_act == "REQUERY":
+                raw_act = "RE_QUERY"
+            if raw_act in ("EXPAND", "RE_QUERY", "STOP"):
+                parsed["action"] = raw_act
+            elif parsed.get("frontier_ids"):
+                parsed["action"] = "EXPAND"
+            elif str(parsed.get("new_query") or "").strip():
+                parsed["action"] = "RE_QUERY"
+            elif "answer" in parsed:
+                parsed["action"] = "STOP"
+                parsed.setdefault("reason", "Working set already answers the question")
             else:
-                parsed = dict(raw)
-            decision = PolicyRetrievalDecision.model_validate(parsed)
+                return self._decide_heuristic(
+                    user_question=user_question,
+                    working_set=working_set,
+                    frontier=frontier,
+                    queried_history=queried_history,
+                )
+            try:
+                decision = PolicyRetrievalDecision.model_validate(parsed)
+            except ValidationError:
+                return self._decide_heuristic(
+                    user_question=user_question,
+                    working_set=working_set,
+                    frontier=frontier,
+                    queried_history=queried_history,
+                )
             if decision.action == "EXPAND":
                 valid_ids: list[str] = []
                 for fid in decision.frontier_ids:
@@ -1182,14 +1237,18 @@ class IterativePolicyRetriever:
                         confidence=0.80,
                         reason="Avoided duplicate or empty RE_QUERY",
                     )
-            elif decision.action == "STOP" and not any(t.action == "RE_QUERY" for t in trace):
+            elif decision.action == "STOP":
                 heur = self._decide_heuristic(
                     user_question=user_question,
                     working_set=working_set,
                     frontier=frontier,
                     queried_history=queried_history,
                 )
-                if "pointer" in heur.reason.lower():
+                if "pointer" in heur.reason.lower() and not any(
+                    t.action == "RE_QUERY" for t in trace
+                ):
+                    return heur
+                if step == 1 and heur.action == "EXPAND" and heur.frontier_ids:
                     return heur
             return decision
 
@@ -1210,6 +1269,8 @@ class IterativePolicyRetriever:
         decompose_query: bool = False,
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
+        max_parent_segments: int = 10,
+        collapse_covered_children: bool = False,
         hydrate_session_window: bool = False,
         chronological_order: bool = False,
         max_filtered_k: int | None = None,
@@ -1403,7 +1464,10 @@ class IterativePolicyRetriever:
         if hydrate_parent_segments:
             th = time.perf_counter()
             working_set, parent_ids = await self.expander.hydrate_parent_segments(
-                ctx, working_set
+                ctx,
+                working_set,
+                max_parents=max_parent_segments,
+                collapse_covered_children=collapse_covered_children,
             )
             if parent_ids:
                 trace.append(
@@ -1886,6 +1950,9 @@ class HarmonicRelevanceFilter:
             key=lambda ep: (
                 int(ep.metadata.get("session_idx", 0) or 0),
                 int(ep.metadata.get("session_turn_index", 0) or 0),
+                0
+                if ep.metadata.get("is_parent_segment")
+                else (2 if ep.metadata.get("is_atomic_fact") else 1),
                 ep.created_at,
             ),
         )
@@ -2541,3 +2608,229 @@ class HarmonicDocumentProcessor:
                 )
             )
         return fmt, entries
+
+
+ATOMIC_FACT_DISTILL_PROMPT_TEMPLATE = """You are a precision factual memory extraction specialist.
+Read the conversation segment below and extract ALL distinct, verifiable factual memories (identities, events, dates, plans, preferences, relationships, quantities, locations, hobbies, goals, or state updates). Ignore pure greetings or filler.
+
+RULES:
+1. Replace all pronouns ("I", "me", "my", "you", "your", "he", "she", "they", "them", "there") with explicit speaker or entity names.
+2. Convert relative time references ("yesterday", "last week", "last month", "last year", "two months ago", "next week", "next month", "a year ago") into explicit calendar dates, months, or years calculated from the Conversation Timestamp ({reference_timestamp}), and include the resolved date directly in `fact_text`.
+3. Preserve exact proper nouns, titles, numbers, frequencies, locations, and any shared image details.
+4. For each fact, produce:
+   - "index": concise 5-10 word self-contained retrieval phrase naming the specific entity and event/attribute.
+   - "fact_text": 1-2 complete, self-contained factual sentences with pronouns and relative dates resolved.
+   - "cues": list of 2-4 short 2-5 word "<Entity> <key aspect>" cue anchor phrases.
+
+Return STRICT JSON ONLY:
+{{"facts": [{{"index": "...", "fact_text": "...", "cues": ["...", "..."]}}]}}
+
+Conversation Timestamp: {reference_timestamp}
+Conversation Segment:
+{segment_text}
+"""
+
+
+class DistilledAtomicFact:
+    """Self-contained, pronoun- and date-decontextualized atomic factual memory distilled from a dialogue segment."""
+
+    __slots__ = ("index", "fact_text", "cues")
+
+    def __init__(self, index: str, fact_text: str, cues: list[str] | None = None):
+        self.index = index
+        self.fact_text = fact_text
+        self.cues = list(cues or [])
+
+
+class HarmonicAtomicFactDistiller:
+    """
+    Distills multi-turn topical conversation segments into self-contained, pronoun-resolved,
+    and timestamp-anchored atomic factual memories linked bidirectionally to their parent segment.
+    """
+
+    _MONTH_MAP: dict[str, int] = {
+        "jan": 1,
+        "january": 1,
+        "feb": 2,
+        "february": 2,
+        "mar": 3,
+        "march": 3,
+        "apr": 4,
+        "april": 4,
+        "may": 5,
+        "jun": 6,
+        "june": 6,
+        "jul": 7,
+        "july": 7,
+        "aug": 8,
+        "august": 8,
+        "sep": 9,
+        "sept": 9,
+        "september": 9,
+        "oct": 10,
+        "october": 10,
+        "nov": 11,
+        "november": 11,
+        "dec": 12,
+        "december": 12,
+    }
+    _WEEKDAY_NAMES = (
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    )
+
+    @classmethod
+    def _enrich_reference_timestamp(cls, reference_timestamp: str) -> str:
+        ts = reference_timestamp.strip()
+        if not ts:
+            return "N/A"
+        low = ts.lower()
+        if any(w.lower() in low for w in cls._WEEKDAY_NAMES):
+            return ts
+
+        parsed_date: date | None = None
+        m_iso = re.search(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b", ts)
+        if m_iso:
+            try:
+                parsed_date = date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+            except ValueError:
+                parsed_date = None
+        if parsed_date is None:
+            m_dmy = re.search(
+                r"\b(\d{1,2})\s+([A-Za-z]{3,9}),?\s+(\d{4})\b",
+                ts,
+            )
+            if m_dmy and m_dmy.group(2).lower() in cls._MONTH_MAP:
+                try:
+                    parsed_date = date(
+                        int(m_dmy.group(3)),
+                        cls._MONTH_MAP[m_dmy.group(2).lower()],
+                        int(m_dmy.group(1)),
+                    )
+                except ValueError:
+                    parsed_date = None
+        if parsed_date is None:
+            m_mdy = re.search(
+                r"\b([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})\b",
+                ts,
+            )
+            if m_mdy and m_mdy.group(1).lower() in cls._MONTH_MAP:
+                try:
+                    parsed_date = date(
+                        int(m_mdy.group(3)),
+                        cls._MONTH_MAP[m_mdy.group(1).lower()],
+                        int(m_mdy.group(2)),
+                    )
+                except ValueError:
+                    parsed_date = None
+        if parsed_date is None:
+            return ts
+        weekday = cls._WEEKDAY_NAMES[parsed_date.weekday()]
+        return f"{ts} ({weekday}, {parsed_date.isoformat()})"
+
+    @staticmethod
+    def _parse_json_payload(raw: str | dict[str, Any]) -> dict[str, Any]:
+        if isinstance(raw, dict):
+            return raw
+        cleaned = re.sub(r"<think>.*?</think>", "", str(raw), flags=re.S | re.I).strip()
+        fence = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.S)
+        if fence:
+            cleaned = fence.group(1).strip()
+        try:
+            obj = json.loads(cleaned)
+            return obj if isinstance(obj, dict) else {}
+        except json.JSONDecodeError:
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start != -1 and end > start:
+                try:
+                    obj = json.loads(cleaned[start : end + 1])
+                    return obj if isinstance(obj, dict) else {}
+                except json.JSONDecodeError:
+                    return {}
+            return {}
+
+    @classmethod
+    async def distill_segment(
+        cls,
+        segment_text: str,
+        *,
+        reference_timestamp: str = "",
+        llm_fn: Callable[[str], Awaitable[str | dict[str, Any]]] | None = None,
+        max_facts: int = 12,
+    ) -> list[DistilledAtomicFact]:
+        clean_seg = segment_text.strip()
+        if not clean_seg:
+            return []
+
+        if llm_fn is not None:
+            enriched_ts = cls._enrich_reference_timestamp(reference_timestamp)
+            prompt = ATOMIC_FACT_DISTILL_PROMPT_TEMPLATE.format(
+                reference_timestamp=enriched_ts,
+                segment_text=clean_seg,
+            )
+            raw = await llm_fn(prompt)
+            parsed = cls._parse_json_payload(raw)
+
+            raw_items = (
+                parsed.get("facts")
+                or parsed.get("entries")
+                or parsed.get("memories")
+                or []
+            )
+            out: list[DistilledAtomicFact] = []
+            seen_texts: set[str] = set()
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                ft = " ".join(str(item.get("fact_text") or item.get("value") or "").split())
+                if len(ft) < 8:
+                    continue
+                low_ft = ft.lower()
+                if low_ft in seen_texts:
+                    continue
+                seen_texts.add(low_ft)
+                idx_str = " ".join(str(item.get("index") or "").split())
+                if not idx_str:
+                    idx_str = HarmonicDistiller.distill_primary_abstraction(ft)
+                raw_cues = item.get("cues") or item.get("cue_anchors") or []
+                cues = [
+                    " ".join(str(c).split())
+                    for c in (raw_cues if isinstance(raw_cues, list) else [])
+                    if str(c).strip()
+                ][:5]
+                if not cues:
+                    cues = HarmonicDistiller.distill_cue_anchors(
+                        ft, primary_abstraction=idx_str
+                    )
+                out.append(DistilledAtomicFact(index=idx_str, fact_text=ft, cues=cues))
+                if len(out) >= max_facts:
+                    break
+            if out:
+                return out
+
+        # Deterministic zero-LLM fallback: extract non-ephemeral speaker statements
+        fallback_out: list[DistilledAtomicFact] = []
+        for line in clean_seg.splitlines():
+            line_clean = line.strip()
+            if len(line_clean) < 12:
+                continue
+            p_abs, cues = HarmonicDistiller.distill(line_clean)
+            if p_abs:
+                prefix = f"[{reference_timestamp}] " if reference_timestamp else ""
+                fallback_out.append(
+                    DistilledAtomicFact(
+                        index=p_abs,
+                        fact_text=f"{prefix}{line_clean}",
+                        cues=cues,
+                    )
+                )
+            if len(fallback_out) >= max_facts:
+                break
+        return fallback_out
+

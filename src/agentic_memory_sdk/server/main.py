@@ -391,6 +391,7 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
         service.segmenter_llm_fn = ollama_json_fn
         service.query_decomposer_llm_fn = ollama_json_fn
         service.relevance_filter_llm_fn = ollama_json_fn
+        service.fact_distiller_llm_fn = ollama_json_fn
 
     # Pre-load standard sample Domain Packs if present
     repo_root = Path(__file__).resolve().parents[3]

@@ -1,19 +1,25 @@
 # Session Handoff — `adk-memory-platform`
 
-1. **Last Updated**: 2026-12-11 19:10 EST (`Windows`)
+1. **Last Updated**: 2026-12-23 02:45 EST (`Windows`)
 2. **Current Goal & Status**:
-   - **Released `v0.5.0` (GitHub `main` + tag `v0.5.0` -> PyPI — `28/28` pytest + `12/12` live Docker + `qwen3:8b` enterprise lift scenarios + `ruff` 0 errors)**:
-     1. **Standardized plain-spoken SDK & benchmark naming across all code, tests, examples, and docs** (`0` third-party paper product names remaining): `IterativePolicyRetriever`, `ITERATIVE_POLICY_PROMPT`, `Dual-Fidelity Cue-Anchored Retrieval`, and benchmark arm `iterative_policy`.
-     2. **Engineered & Verified Statistically Significant Lift Over Bare Vector RAG on Unseen Held-Out Public LoCoMo (`conversations 2..3`, `n = 351` paired questions, `nomic-embed-text` + `qwen3:8b`, zero retrieval-time LLM calls)**:
-        - **Over-Retrieved Calibrated Hybrid RRF** (`pool_k = max(3*K, 24)`, weights `[3.5, 0.6, 0.7]`) + **Bidirectional Session-Turn Adjacency (`prev_episode_id` / `next_episode_id`)** + **`±1` Neighbor Hydration (`hydrate_session_window=True`)** + **Chronological Timeline Ordering (`chronological_order=True`)** + **`M1`..`Mn` Relevance Filter aliases**:
-        - **`flat_rag`**: **71.51%** `[66.57, 75.98]` · Token F1 `0.4160` · Evidence Recall@10 `0.6464` · `731.6` prompt tokens
-        - **`harmonic_rrf` (same `top-K = 10`)**: **76.07%** `[71.34, 80.23]` (**`+4.56 pp`**, 34 wins vs. 18 losses, exact McNemar **$p = 0.0365$**) · Token F1 `0.4386` · Evidence Recall@10 `0.6795` · `737.2` prompt tokens (`+0.8%`)
-        - **`iterative_policy` (zero retrieval-time LLM calls)**: **78.63%** `[74.05, 82.60]` (**`+7.12 pp`**, 43 wins vs. 18 losses, exact McNemar **$p = 0.00187$**) · **Token F1 `0.4577`** · **Evidence Recall `0.7307` (`+8.43 pp`, 33 vs. 8 full-evidence wins, $p = 0.000112$)**, beating `flat_rag` in **all 4 categories** (`multi_hop` `+4.41 pp`, `temporal` **`+13.43 pp`, $p = 0.049$**, `open_domain` `+10.53 pp`, `single_hop` `+5.58 pp`; tradeoff: `1,579.9` prompt tokens vs. `731.6`).
+   - **Releasing `agentic-composite-memory` `v0.6.0` to GitHub & PyPI (`32/32` pytest [`27` unit/stat + `5` live Docker E2E] + `ruff` 0 errors)**:
+     1. **Dual-Layer Decontextualized Atomic-Fact Distiller & Clustered Parent-Segment Hydration (`harmonic.py`, `service.py`, `governance.py`, `server/api.py`, `adk_integration.py`)**:
+        - Added `HarmonicAtomicFactDistiller` (`DistilledAtomicFact`, `ATOMIC_FACT_DISTILL_PROMPT_TEMPLATE`, deterministic stdlib weekday/ISO timestamp enrichment `_enrich_reference_timestamp`), `extract_atomic_facts=True`, and `collapse_covered_children=True` on `hydrate_parent_segments`.
+     2. **Two-Tier Held-Out Production PostgreSQL RLS LoCoMo Benchmarks + Independent `qwen2.5:14b` Judge + 50-Item Human Audits (`benchmarks/locomo_ablation.py`, `docs/benchmarks_locomo.md`)**:
+        - **Tier B — LLM-Distilled Dual-Layer Mode (`conversations 2..5`, `n = 652` unseen paired questions, live PostgreSQL RLS `platform_app_user`, `qwen3:8b` distiller, fair CoT across all arms, `top-K = 15`, independent `qwen2.5:14b` judge)**:
+          - `flat_rag`: `66.56%` · Token F1 `0.4371` · Verbatim Evidence Recall@15 `0.7106` · `1,043` tokens · `73.6 ms`
+          - `harmonic_rrf`: `70.40%` (`+3.83 pp`, 95W/70L, $p = 0.0614$) · **Token F1 `0.4488`** · **`1,010` tokens (`-3.2%`)** · `241.9 ms`
+          - `iterative_policy`: **`72.55%` (`+5.98 pp`**, 100W/61L, exact McNemar **$p = 0.002635$**; Multi-Hop **`+10.85 pp`** [$p = 0.0243$], Open-Domain **`+10.00 pp`**, Temporal **`+6.84 pp`**, Single-Hop **`+3.55 pp`**) · **Verbatim Evidence Recall@K `0.8436` (`+13.30 pp`**, 94W/22L, $p < 10^{-11}$; `91.94%` Single-Hop, `91.24%` Temporal) · `3,759` tokens · `749.1 ms`
+          - 50-question human audit ([`audit_sample.md`](benchmarks/results/locomo_heldout_c2_c5_pg_llm_dual/audit_sample.md)): **`141 / 150` (`94.0%`)** exact agreement with `qwen2.5:14b`, zero directional bias.
+        - **Tier A — Zero-LLM Fast-Path Mode (`conversations 2..9`, `n = 1,307` unseen paired questions, `0` LLM calls at ingest/retrieval)**: `iterative_policy` `63.96%` vs. `58.68%` `flat_rag` (`+5.28 pp`, 146W/77L, $p = 4 \times 10^{-6}$, Token F1 `0.4582`, Evidence Recall `0.7224`, 50-item audit `139 / 150` [`92.7%`]).
+     3. **Atomic Write Consistency, Single-Fetch Batch Reconciliation & Slim Base Install**:
+        - `commit_ingestion_batch` single-tx ACID writes, `21.8×` fewer reconciliation SQL reads (`1.26 ms`/turn), >28-char PostgreSQL `NAMEDATALEN` partition fix, and `pydantic`+`httpx`-only base install with modular extras.
 3. **Recent Changes**:
-   - `adk-memory-platform/src/agentic_memory_sdk/{harmonic.py,service.py,models.py,__init__.py}`
+   - `adk-memory-platform/src/agentic_memory_sdk/{harmonic.py,service.py,governance.py,cli.py,adk_integration.py,__init__.py,server/api.py,server/main.py,server/mcp_server.py,adapters/in_memory.py,adapters/postgres_pgvector.py,sql/001_postgres_rls_and_partitions.sql}`
+   - `adk-memory-platform/docs/sql/001_postgres_rls_and_partitions.sql`
+   - `adk-memory-platform/pyproject.toml` & `adk-memory-platform/.github/workflows/{ci.yml,release.yml}`
    - `adk-memory-platform/tests/{test_composite_memory_platform.py,test_a2a_docker_e2e.py}`
-   - `adk-memory-platform/examples/enterprise_agent_lift_benchmark.py`
-   - `adk-memory-platform/benchmarks/locomo_ablation.py` & `benchmarks/results/locomo_heldout_c2_c3_qwen3_v2/`
-   - `adk-memory-platform/{NOTICE,README.md,CHANGELOG.md,docs/README.md,docs/benchmarks_locomo.md,docs/best_practices_guide.md,docs/local_setup_and_testing.md,docs/api_and_mcp_reference.md,docs/architecture_and_ontology_guide.md,docs/real_world_usage_and_recipes.md}`
+   - `adk-memory-platform/benchmarks/locomo_ablation.py` & `adk-memory-platform/benchmarks/results/{locomo_heldout_c2_c5_pg_llm_dual,locomo_heldout_c2_c9_pg_indep_judge,locomo_heldout_c2_c9_mem_ret,locomo_heldout_c2_c9_pg_ret}/`
+   - `adk-memory-platform/{README.md,CHANGELOG.md,docs/README.md,docs/benchmarks_locomo.md,docs/api_and_mcp_reference.md,docs/architecture_and_ontology_guide.md,docs/local_setup_and_testing.md}`
 4. **Next Steps / Blockers**:
-   - Optional: Run full 10-conversation (`n = 1,540`) or LongMemEval (500-history) paired evaluation with `qwen3:8b` and Tier-2 bi-temporal ontology extraction enabled (`--extractor-model qwen3:8b`).
+   - Optional future evaluation: unmodified LongMemEval (500 long multi-session histories).

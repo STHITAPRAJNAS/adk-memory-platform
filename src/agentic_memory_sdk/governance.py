@@ -1539,9 +1539,11 @@ class MemoryReconciliationEngine:
         best_overlap = 0.0
 
         for ep in existing_episodes:
-            if ep.metadata.get("is_summary") or ep.metadata.get("reconciled_status") in (
-                "SUPERSEDED",
-                "RESOLVED",
+            if (
+                ep.metadata.get("is_summary")
+                or ep.metadata.get("is_parent_segment")
+                or ep.metadata.get("is_atomic_fact")
+                or ep.metadata.get("reconciled_status") in ("SUPERSEDED", "RESOLVED")
             ):
                 continue
             norm_old = " ".join(ep.content_text.strip().lower().split())

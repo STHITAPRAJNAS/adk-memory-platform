@@ -99,7 +99,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "serve-api":
         import os
-        import uvicorn
+
+        try:
+            import uvicorn
+        except ImportError:
+            print(
+                "ERROR: 'uvicorn' and 'fastapi' are required for 'serve-api'. "
+                "Install with: pip install 'agentic-composite-memory[server]'",
+                file=sys.stderr,
+            )
+            return 2
 
         if args.backend:
             os.environ["MEMORY_BACKEND"] = args.backend

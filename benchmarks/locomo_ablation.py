@@ -50,6 +50,7 @@ import json
 import math
 import operator
 from pathlib import Path
+import random
 import re
 import sqlite3
 import sys
@@ -63,12 +64,15 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from agentic_memory_sdk import (  # noqa: E402
+    AppMemoryManifest,
     CompositeMemoryService,
     HarmonicQueryMode,
     HarmonicWeightedRRF,
     InMemoryUnifiedAdapter,
     IterativePolicyRetriever,
     OllamaOntologyExtractorAdapter,
+    PlatformOntologyRegistrar,
+    PostgresPgVectorAdapter,
     build_ollama_json_llm_fn,
 )
 from agentic_memory_sdk.governance import PIIScrubber  # noqa: E402
@@ -95,6 +99,7 @@ FROZEN_SOURCE_FILES = [
     "src/agentic_memory_sdk/service.py",
     "src/agentic_memory_sdk/governance.py",
     "src/agentic_memory_sdk/adapters/in_memory.py",
+    "src/agentic_memory_sdk/adapters/postgres_pgvector.py",
     "src/agentic_memory_sdk/llm_extractors.py",
     "benchmarks/locomo_ablation.py",
     "benchmarks/stats.py",
@@ -122,6 +127,27 @@ Question: {question}
 
 Respond with a single line in the form:
 FINAL ANSWER: <answer>
+"""
+
+# Step-by-step Chain-of-Thought answer prompt (applied identically across ALL arms when --cot-answer is set).
+COT_ANSWER_PROMPT = """You are an intelligent memory assistant that answers questions based on conversation memories.
+
+# CONTEXT:
+You have access to timestamped conversation memories and extracted factual details from a long-running conversation between two speakers.
+
+# INSTRUCTIONS:
+1. Carefully analyze all provided memories and session dates.
+2. Extract exact proper nouns, person/place names, titles, numbers, and frequencies directly from the memories.
+3. If memories contain updated or contradictory information, prioritize the most recent session date.
+4. Always convert relative time references ("last year", "two months ago", "yesterday", "next month", "last Friday") into specific calendar dates, months, or years calculated from the memory's session date. For example, if a memory dated 4 May 2022 says "went to India last year", the calculated answer is "2021".
+5. Do not confuse character names mentioned in memories with the speakers.
+6. First write 1-3 short REASONING lines identifying the exact supporting evidence and calculating any dates, then finish with a final line in the exact form:
+FINAL ANSWER: <concise answer in 1 to 6 words>
+
+Memories:
+{memories}
+
+Question: {question}
 """
 
 # Standard public LoCoMo LLM-judge prompt (MIT License; see NOTICE).
@@ -180,10 +206,16 @@ def build_manifest(args: argparse.Namespace, dataset_path: Path) -> dict[str, An
         "dataset": {"name": "LoCoMo (locomo10.json)", "url": LOCOMO_URL, "sha256": sha256_file(dataset_path)},
         "source_sha256": {rel: sha256_file(REPO_ROOT / rel) for rel in FROZEN_SOURCE_FILES},
         "config": {
+            "backend": args.backend,
             "embedding_model": args.embed_model,
             "answer_model": None if args.retrieval_only else args.answer_model,
             "judge_model": None if args.retrieval_only else args.judge_model,
             "policy_model": args.policy_model or None,
+            "fact_distiller_model": args.fact_distiller_model or None,
+            "segment_topically": bool(args.segment_topically or args.fact_distiller_model),
+            "hydrate_parent_segments": bool(args.hydrate_parent_segments or args.fact_distiller_model),
+            "max_parent_segments": args.max_parent_segments,
+            "cot_answer": bool(args.cot_answer),
             "composite_model": args.composite_model or None,
             "composite_max_k": args.composite_max_k,
             "extractor_model": args.extractor_model or None,
@@ -195,6 +227,7 @@ def build_manifest(args: argparse.Namespace, dataset_path: Path) -> dict[str, An
             "start_conversation": args.start_conversation,
             "limit_conversations": args.limit_conversations,
             "limit_questions": args.limit_questions,
+            "audit_sample_size": args.audit_sample_size,
             "temperature": 0.0,
             "seed": 42,
             "num_ctx": args.num_ctx,
@@ -208,14 +241,29 @@ def build_manifest(args: argparse.Namespace, dataset_path: Path) -> dict[str, An
 class CachedOllamaEmbedder(EmbeddingAdapter):
     """Ollama `/api/embed` client with a persistent SQLite cache keyed by (model, sha256(text))."""
 
-    def __init__(self, model: str, base_url: str, cache_path: Path, http: httpx.AsyncClient):
+    def __init__(
+        self,
+        model: str,
+        base_url: str,
+        cache_path: Path,
+        http: httpx.AsyncClient,
+        target_dim: int | None = None,
+    ):
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.http = http
+        self.target_dim = target_dim
         self.mem: dict[str, list[float]] = {}
         self.db = sqlite3.connect(cache_path)
         self.db.execute("CREATE TABLE IF NOT EXISTS emb (k TEXT PRIMARY KEY, v BLOB)")
         self.calls = 0
+
+    def _pad(self, vec: list[float]) -> list[float]:
+        if self.target_dim is None or len(vec) == self.target_dim:
+            return vec
+        if len(vec) < self.target_dim:
+            return [*vec, *([0.0] * (self.target_dim - len(vec)))]
+        return vec[: self.target_dim]
 
     def _key(self, text: str) -> str:
         return hashlib.sha256(f"{self.model}\x00{text}".encode("utf-8")).hexdigest()
@@ -270,9 +318,9 @@ class CachedOllamaEmbedder(EmbeddingAdapter):
         k = self._key(text)
         cached = self._get_cached(k)
         if cached is not None:
-            return cached
+            return self._pad(cached)
         await self.embed_many([text])
-        return self.mem[k]
+        return self._pad(self.mem[k])
 
 
 class NoOpExtractor(OntologyExtractorAdapter):
@@ -280,6 +328,53 @@ class NoOpExtractor(OntologyExtractorAdapter):
 
     async def extract(self, transcript: str, tbox: Any) -> ExtractionPayload:
         return ExtractionPayload(entities=[], facts=[])
+
+
+class CachedOllamaJsonFn:
+    """SQLite-cached deterministic JSON LLM callable keyed by `(model, sha256(prompt))`."""
+
+    def __init__(
+        self,
+        model: str,
+        base_url: str,
+        cache_path: Path,
+        http: httpx.AsyncClient,
+        *,
+        num_ctx: int = 8192,
+        think: bool = False,
+    ):
+        self.model = model
+        self.base_url = base_url
+        self.http = http
+        self.num_ctx = num_ctx
+        self.think = think
+        self.db = sqlite3.connect(cache_path)
+        self.db.execute("CREATE TABLE IF NOT EXISTS llm_json (k TEXT PRIMARY KEY, v TEXT)")
+        self.calls = 0
+
+    def _key(self, prompt: str) -> str:
+        return hashlib.sha256(
+            f"{self.model}\x00{int(self.think)}\x00{prompt}".encode("utf-8")
+        ).hexdigest()
+
+    async def __call__(self, prompt: str) -> str:
+        k = self._key(prompt)
+        row = self.db.execute("SELECT v FROM llm_json WHERE k = ?", (k,)).fetchone()
+        if row is not None:
+            return str(row[0])
+        raw, _ = await ollama_chat(
+            self.http,
+            self.base_url,
+            self.model,
+            prompt,
+            num_ctx=self.num_ctx,
+            json_mode=True,
+            think=self.think,
+        )
+        self.calls += 1
+        self.db.execute("INSERT OR REPLACE INTO llm_json (k, v) VALUES (?, ?)", (k, raw))
+        self.db.commit()
+        return raw
 
 
 async def ollama_chat(
@@ -385,12 +480,15 @@ async def run_retrieval(
     sample: dict[str, Any],
     embedder: CachedOllamaEmbedder,
     args: argparse.Namespace,
+    fact_llm_fn: Any = None,
+    cached_policy_llm_fn: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    from agentic_memory_sdk.harmonic import HarmonicDistiller
+    from agentic_memory_sdk.harmonic import HarmonicDistiller, HarmonicQueryDecomposer
 
     conversation = sample["conversation"]
     sessions = iter_sessions(conversation)
-    tenant = f"locomo{conv_idx}"
+    safe_run = re.sub(r"[^a-zA-Z0-9_]", "_", args.run_name)
+    tenant = f"locomo_{safe_run}_{conv_idx}" if args.backend == "postgres" else f"locomo{conv_idx}"
     app = f"{tenant}:conversation"
     user_id = "speaker_pair"
 
@@ -425,13 +523,42 @@ async def run_retrieval(
         for qa in (sample["qa"][: args.limit_questions] if args.limit_questions else sample["qa"])
         if int(qa.get("category", 0)) != 5 or args.include_adversarial
     ]
-    await embedder.embed_many(flat_texts + harmonic_texts + qa_questions)
+    plans = await asyncio.gather(*(HarmonicQueryDecomposer.decompose(q) for q in qa_questions))
+    sub_queries = [sq for pl in plans for sq in pl.sub_queries]
+    await embedder.embed_many(flat_texts + harmonic_texts + qa_questions + sub_queries)
 
     # Arm A index (independent flat baseline)
     flat_index = [(t, await embedder.embed(ft)) for t, ft in zip(turns, flat_texts)]
 
     # Arms B/C: production ingestion path, one call per LoCoMo session
-    store = InMemoryUnifiedAdapter()
+    in_mem_aux = InMemoryUnifiedAdapter()
+    pg_store: PostgresPgVectorAdapter | None = None
+    if args.backend == "postgres":
+        admin_pg = PostgresPgVectorAdapter(
+            dsn=args.postgres_admin_dsn,
+            min_pool_size=1,
+            max_pool_size=2,
+        )
+        await admin_pg.init_schema(embedding_dim=1536, default_tenant=tenant)
+        admin_pool = await admin_pg._get_pool()
+        async with admin_pool.acquire() as aconn:
+            await aconn.execute("DELETE FROM episodic_memories WHERE tenant_id = $1", tenant)
+            await aconn.execute("DELETE FROM harmonic_cue_anchors WHERE tenant_id = $1", tenant)
+            await aconn.execute("DELETE FROM memory_revisions WHERE tenant_id = $1", tenant)
+        await admin_pg.close()
+
+        pg_store = PostgresPgVectorAdapter(
+            dsn=args.postgres_dsn,
+            min_pool_size=1,
+            max_pool_size=6,
+        )
+        await PlatformOntologyRegistrar(pg_store).register_adk_app(
+            AppMemoryManifest(tenant_id=tenant, app_name="conversation")
+        )
+        store: Any = pg_store
+    else:
+        store = in_mem_aux
+
     extractor: OntologyExtractorAdapter = (
         OllamaOntologyExtractorAdapter(
             model=args.extractor_model,
@@ -441,7 +568,7 @@ async def run_retrieval(
         if args.extractor_model
         else NoOpExtractor()
     )
-    policy_llm_fn = (
+    policy_llm_fn = cached_policy_llm_fn or (
         build_ollama_json_llm_fn(
             model=args.policy_model,
             base_url=args.ollama_url,
@@ -450,206 +577,315 @@ async def run_retrieval(
         if args.policy_model
         else None
     )
+    use_segmentation = bool(args.segment_topically or args.fact_distiller_model)
+    use_extract_facts = bool(args.fact_distiller_model)
+    use_hydrate_parents = bool(args.hydrate_parent_segments or args.fact_distiller_model)
+
     service = CompositeMemoryService(
         registry_adapter=store,
         seed_store_adapter=store,
-        graph_adapter=store,
-        playbook_adapter=store,
+        graph_adapter=in_mem_aux,
+        playbook_adapter=in_mem_aux,
         embedding_adapter=embedder,
         extractor_adapter=extractor,
         policy_llm_fn=policy_llm_fn,
+        fact_distiller_llm_fn=fact_llm_fn,
         sync_outbox_immediately=True,
     )
-    t_ing = time.perf_counter()
-    for s_idx, s_date, s_turns in sessions:
-        events = []
-        for t in s_turns:
-            txt = turn_text(t)
-            if not txt:
-                continue
-            events.append(
-                Event(
-                    author=str(t.get("speaker", "speaker")),
-                    content=types.Content(role="user", parts=[types.Part.from_text(text=txt)]),
+    try:
+        t_ing = time.perf_counter()
+        sessions_ingested = 0
+        for s_idx, s_date, s_turns in sessions:
+            events = []
+            for t in s_turns:
+                txt = turn_text(t)
+                if not txt:
+                    continue
+                events.append(
+                    Event(
+                        author=str(t.get("speaker", "speaker")),
+                        content=types.Content(role="user", parts=[types.Part.from_text(text=txt)]),
+                    )
                 )
-            )
-        if events:
-            await service.add_events_to_memory(
-                app_name=app,
-                user_id=user_id,
-                events=events,
-                session_id=f"session_{s_idx}",
-                custom_metadata={"session_date": s_date, "session_idx": s_idx},
-                extraction_mode="hot",
-            )
-    ingest_ms = (time.perf_counter() - t_ing) * 1000.0
+            if events:
+                sessions_ingested += 1
+                await service.add_events_to_memory(
+                    app_name=app,
+                    user_id=user_id,
+                    events=events,
+                    session_id=f"session_{s_idx}",
+                    custom_metadata={"session_date": s_date, "session_idx": s_idx},
+                    extraction_mode="hot",
+                    segment_topically=use_segmentation,
+                    extract_atomic_facts=use_extract_facts,
+                )
+        ingest_ms = (time.perf_counter() - t_ing) * 1000.0
 
-    # Map stored episodes back to LoCoMo dia_ids (by scrubbed text + speaker within this conversation)
-    text_to_dia: dict[tuple[str, str], list[str]] = defaultdict(list)
-    for t in turns:
-        text_to_dia[(t["speaker"], t["clean"])].append(t["dia_id"])
-    stored = [e for e in store.episodes if e.tenant_id == tenant]
-    ep_dia: dict[str, str] = {}
-    used: dict[tuple[str, str], int] = defaultdict(int)
-    for e in stored:
-        key = (e.author, e.content_text)
-        ids = text_to_dia.get(key, [])
-        if ids:
-            ep_dia[e.episode_id] = ids[min(used[key], len(ids) - 1)]
-            used[key] += 1
-    superseded = sum(1 for e in stored if e.metadata.get("reconciled_status") == "SUPERSEDED")
-    ingest_stats = {
-        "conversation": conv_idx,
-        "turns_in_dataset": len(turns),
-        "episodes_stored": len(stored),
-        "turns_dropped_by_reconciliation_noop": len(turns) - len(stored),
-        "episodes_superseded_by_reconciliation": superseded,
-        "episodes_marked_ephemeral": sum(1 for e in stored if e.metadata.get("ephemeral")),
-        "cue_anchors_indexed": sum(1 for k in store.cue_anchors if k[0] == tenant),
-        "ingest_ms": round(ingest_ms, 1),
-    }
+        ctx = await service.registry.resolve_context(tenant, "conversation", user_id)
 
-    ctx = await service.registry.resolve_context(tenant, "conversation", user_id)
-    composite_llm_fn = (
-        build_ollama_json_llm_fn(
-            model=args.composite_model,
-            base_url=args.ollama_url,
-            think=args.think,
+        # Map stored episodes back to LoCoMo dia_ids (by scrubbed text + speaker within this conversation)
+        text_to_dia: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for t in turns:
+            text_to_dia[(t["speaker"], t["clean"])].append(t["dia_id"])
+        if pg_store is not None:
+            fetched_pg = await service._fetch_user_episodes_for_reconciliation(ctx, limit=5000)
+            stored = sorted(
+                fetched_pg,
+                key=lambda e: (
+                    int(e.metadata.get("session_idx", 0)),
+                    int(e.metadata.get("session_turn_index", 0)),
+                    e.created_at,
+                ),
+            )
+            async with pg_store._rls_tx(ctx) as conn:
+                cues_count = int(
+                    await conn.fetchval(
+                        "SELECT COUNT(*) FROM harmonic_cue_anchors WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3",
+                        ctx.tenant_id,
+                        ctx.app_name,
+                        ctx.user_id,
+                    )
+                    or 0
+                )
+        else:
+            stored = [e for e in store.episodes if e.tenant_id == tenant]
+            cues_count = sum(1 for k in store.cue_anchors if k[0] == tenant)
+
+        ep_dia: dict[str, str] = {}
+        used: dict[tuple[str, str], int] = defaultdict(int)
+        raw_turn_stored = 0
+        parent_seg_stored = 0
+        atomic_fact_stored = 0
+        for e in stored:
+            if e.metadata.get("is_parent_segment"):
+                parent_seg_stored += 1
+                continue
+            if e.metadata.get("is_atomic_fact"):
+                atomic_fact_stored += 1
+                continue
+            raw_turn_stored += 1
+            key = (e.author, e.content_text)
+            ids = text_to_dia.get(key, [])
+            if ids:
+                ep_dia[e.episode_id] = ids[min(used[key], len(ids) - 1)]
+                used[key] += 1
+        superseded = sum(1 for e in stored if e.metadata.get("reconciled_status") == "SUPERSEDED")
+        ingest_stats = {
+            "conversation": conv_idx,
+            "backend": args.backend,
+            "sessions_ingested": sessions_ingested,
+            "reconciliation_db_fetches": int(service.observability.counters["reconciliation_db_fetches"]),
+            "reconciliation_ms_total": round(sum(service.observability.latencies_ms["reconciliation_ms"]), 2),
+            "atomic_commit_ms_total": round(sum(service.observability.latencies_ms["atomic_commit_ms"]), 2),
+            "turns_in_dataset": len(turns),
+            "episodes_stored": len(stored),
+            "raw_turns_stored": raw_turn_stored,
+            "parent_segments_stored": parent_seg_stored,
+            "atomic_facts_stored": atomic_fact_stored,
+            "turns_dropped_by_reconciliation_noop": max(0, len(turns) - raw_turn_stored),
+            "episodes_superseded_by_reconciliation": superseded,
+            "episodes_marked_ephemeral": sum(1 for e in stored if e.metadata.get("ephemeral")),
+            "cue_anchors_indexed": cues_count,
+            "ingest_ms": round(ingest_ms, 1),
+        }
+
+        composite_llm_fn = (
+            build_ollama_json_llm_fn(
+                model=args.composite_model,
+                base_url=args.ollama_url,
+                think=args.think,
+            )
+            if args.composite_model
+            else None
         )
-        if args.composite_model
-        else None
-    )
 
-    def _ep_items(eps: list[Any]) -> list[dict[str, Any]]:
-        return [
-            {
-                "dia_id": ep_dia.get(e.episode_id, ""),
-                "date": str(e.metadata.get("session_date", "")),
-                "speaker": e.author,
-                "text": e.content_text,
-            }
-            for e in eps
+        def _ep_items(eps: list[Any]) -> list[dict[str, Any]]:
+            items_out: list[dict[str, Any]] = []
+            for e in eps:
+                date_str = str(e.metadata.get("session_date", ""))
+                if e.metadata.get("is_parent_segment"):
+                    c_dias = [
+                        ep_dia[cid]
+                        for cid in (e.metadata.get("child_episode_ids") or [])
+                        if ep_dia.get(cid)
+                    ]
+                    items_out.append(
+                        {
+                            "dia_id": c_dias[0] if c_dias else "",
+                            "dia_ids": c_dias,
+                            "date": date_str,
+                            "speaker": "Conversation Episode",
+                            "text": e.content_text,
+                            "kind": "segment",
+                        }
+                    )
+                elif e.metadata.get("is_atomic_fact"):
+                    label = f"Fact ({e.primary_abstraction})" if e.primary_abstraction else "Fact"
+                    items_out.append(
+                        {
+                            "dia_id": "",
+                            "dia_ids": [],
+                            "date": date_str,
+                            "speaker": label,
+                            "text": e.content_text,
+                            "kind": "atomic_fact",
+                        }
+                    )
+                else:
+                    d_single = ep_dia.get(e.episode_id, "")
+                    items_out.append(
+                        {
+                            "dia_id": d_single,
+                            "dia_ids": [d_single] if d_single else [],
+                            "date": date_str,
+                            "speaker": e.author,
+                            "text": e.content_text,
+                            "kind": "turn",
+                        }
+                    )
+            return items_out
+
+        qa_items = sample["qa"]
+        if args.limit_questions:
+            qa_items = qa_items[: args.limit_questions]
+
+        eval_pairs = [
+            (q_idx, qa)
+            for q_idx, qa in enumerate(qa_items)
+            if int(qa.get("category", 0)) != 5 or args.include_adversarial
         ]
+        q_sem = asyncio.Semaphore(
+            max(1, args.concurrency)
+            if (composite_llm_fn is not None or policy_llm_fn is not None)
+            else 1
+        )
 
-    qa_items = sample["qa"]
-    if args.limit_questions:
-        qa_items = qa_items[: args.limit_questions]
+        async def _eval_one_question(q_idx: int, qa: dict[str, Any]) -> list[dict[str, Any]]:
+            async with q_sem:
+                category = int(qa.get("category", 0))
+                question = str(qa["question"])
+                gold = str(qa.get("answer", qa.get("adversarial_answer", "")))
+                evidence = parse_evidence(qa.get("evidence"))
+                qid = f"c{conv_idx}_q{q_idx}"
+                q_vec = await embedder.embed(question)
 
-    eval_pairs = [
-        (q_idx, qa)
-        for q_idx, qa in enumerate(qa_items)
-        if int(qa.get("category", 0)) != 5 or args.include_adversarial
-    ]
-    q_sem = asyncio.Semaphore(max(1, args.concurrency) if composite_llm_fn is not None else 1)
+                # Arm A: Independent flat vector baseline
+                t0 = time.perf_counter()
+                scored = sorted(flat_index, key=lambda pair: cosine(pair[1], q_vec), reverse=True)[: args.top_k]
+                flat_ms = (time.perf_counter() - t0) * 1000.0
+                flat_items = [
+                    {"dia_id": t["dia_id"], "date": t["session_date"], "speaker": t["speaker"], "text": t["clean"]}
+                    for t, _v in scored
+                ]
 
-    async def _eval_one_question(q_idx: int, qa: dict[str, Any]) -> list[dict[str, Any]]:
-        async with q_sem:
-            category = int(qa.get("category", 0))
-            question = str(qa["question"])
-            gold = str(qa.get("answer", qa.get("adversarial_answer", "")))
-            evidence = parse_evidence(qa.get("evidence"))
-            qid = f"c{conv_idx}_q{q_idx}"
-            q_vec = await embedder.embed(question)
+                # Arm B: Single-pass Dual-Fidelity Weighted RRF + Okapi BM25
+                t0 = time.perf_counter()
+                h_eps = await HarmonicWeightedRRF.retrieve_episodes(
+                    ctx=ctx,
+                    seed_store=store,
+                    embedder=embedder,
+                    query_text=question,
+                    query_embedding=q_vec,
+                    query_mode=HarmonicQueryMode.BOTH,
+                    limit=args.top_k,
+                )
+                h_ms = (time.perf_counter() - t0) * 1000.0
 
-            # Arm A: Independent flat vector baseline
-            t0 = time.perf_counter()
-            scored = sorted(flat_index, key=lambda pair: cosine(pair[1], q_vec), reverse=True)[: args.top_k]
-            flat_ms = (time.perf_counter() - t0) * 1000.0
-            flat_items = [
-                {"dia_id": t["dia_id"], "date": t["session_date"], "speaker": t["speaker"], "text": t["clean"]}
-                for t, _v in scored
-            ]
-
-            # Arm B: Single-pass Dual-Fidelity Weighted RRF + Okapi BM25
-            t0 = time.perf_counter()
-            h_eps = await HarmonicWeightedRRF.retrieve_episodes(
-                ctx=ctx,
-                seed_store=store,
-                embedder=embedder,
-                query_text=question,
-                query_embedding=q_vec,
-                query_mode=HarmonicQueryMode.BOTH,
-                limit=args.top_k,
-            )
-            h_ms = (time.perf_counter() - t0) * 1000.0
-
-            # Arm C: Iterative Frontier Policy + Session-Window Neighbor Hydration + Chronological Order
-            policy = IterativePolicyRetriever(
-                seed_store=store,
-                embedder=embedder,
-                policy_llm_fn=policy_llm_fn,
-                max_steps=args.policy_max_steps,
-            )
-            t0 = time.perf_counter()
-            p_eps, p_trace = await policy.retrieve(
-                ctx=ctx,
-                query=question,
-                query_mode=HarmonicQueryMode.BOTH,
-                top_k=args.top_k,
-                decompose_query=True,
-                hydrate_session_window=True,
-                chronological_order=True,
-            )
-            p_ms = (time.perf_counter() - t0) * 1000.0
-
-            arm_tuples: list[tuple[str, list[dict[str, Any]], float, list[str]]] = [
-                ("flat_rag", flat_items, flat_ms, []),
-                ("harmonic_rrf", _ep_items(h_eps), h_ms, []),
-                ("iterative_policy", _ep_items(p_eps), p_ms, [s.action for s in p_trace]),
-            ]
-
-            # Arm D: Full Composite Memory Retrieval Pipeline (LLM Multi-Query + Neighbor Hydration + LLM 1-3 Filter + Chronological Order)
-            if composite_llm_fn is not None:
-                comp_policy = IterativePolicyRetriever(
+                # Arm C: Iterative Frontier Policy + Session-Window Neighbor Hydration + Chronological Order
+                policy = IterativePolicyRetriever(
                     seed_store=store,
                     embedder=embedder,
                     policy_llm_fn=policy_llm_fn,
                     max_steps=args.policy_max_steps,
                 )
                 t0 = time.perf_counter()
-                c_eps, c_trace = await comp_policy.retrieve(
+                p_eps, p_trace = await policy.retrieve(
                     ctx=ctx,
                     query=question,
                     query_mode=HarmonicQueryMode.BOTH,
                     top_k=args.top_k,
                     decompose_query=True,
+                    hydrate_parent_segments=use_hydrate_parents,
+                    max_parent_segments=args.max_parent_segments,
+                    collapse_covered_children=use_hydrate_parents,
                     hydrate_session_window=True,
-                    enable_relevance_filter=True,
                     chronological_order=True,
-                    max_filtered_k=args.composite_max_k,
-                    query_decomposer_llm_fn=composite_llm_fn,
-                    relevance_filter_llm_fn=composite_llm_fn,
                 )
-                c_ms = (time.perf_counter() - t0) * 1000.0
-                arm_tuples.append(
-                    ("composite_full", _ep_items(c_eps), c_ms, [s.action for s in c_trace])
-                )
+                p_ms = (time.perf_counter() - t0) * 1000.0
 
-            q_records: list[dict[str, Any]] = []
-            for arm, items, ms, trace in arm_tuples:
-                got = {it["dia_id"] for it in items if it["dia_id"]}
-                recall = (len(set(evidence) & got) / len(set(evidence))) if evidence else None
-                q_records.append(
-                    {
-                        "qid": qid,
-                        "conversation": conv_idx,
-                        "category": category,
-                        "question": question,
-                        "gold": gold,
-                        "evidence": evidence,
-                        "arm": arm,
-                        "items": items,
-                        "n_items": len(items),
-                        "evidence_recall": recall,
-                        "retrieval_ms": round(ms, 2),
-                        "policy_trace": trace,
+                arm_tuples: list[tuple[str, list[dict[str, Any]], float, list[str]]] = [
+                    ("flat_rag", flat_items, flat_ms, []),
+                    ("harmonic_rrf", _ep_items(h_eps), h_ms, []),
+                    ("iterative_policy", _ep_items(p_eps), p_ms, [s.action for s in p_trace]),
+                ]
+
+                # Arm D: Full Composite Memory Retrieval Pipeline (LLM Multi-Query + Neighbor Hydration + LLM 1-3 Filter + Chronological Order)
+                if composite_llm_fn is not None:
+                    comp_policy = IterativePolicyRetriever(
+                        seed_store=store,
+                        embedder=embedder,
+                        policy_llm_fn=policy_llm_fn,
+                        max_steps=args.policy_max_steps,
+                    )
+                    t0 = time.perf_counter()
+                    c_eps, c_trace = await comp_policy.retrieve(
+                        ctx=ctx,
+                        query=question,
+                        query_mode=HarmonicQueryMode.BOTH,
+                        top_k=args.top_k,
+                        decompose_query=True,
+                        hydrate_parent_segments=use_hydrate_parents,
+                        max_parent_segments=args.max_parent_segments,
+                        collapse_covered_children=use_hydrate_parents,
+                        hydrate_session_window=True,
+                        enable_relevance_filter=True,
+                        chronological_order=True,
+                        max_filtered_k=args.composite_max_k,
+                        query_decomposer_llm_fn=composite_llm_fn,
+                        relevance_filter_llm_fn=composite_llm_fn,
+                    )
+                    c_ms = (time.perf_counter() - t0) * 1000.0
+                    arm_tuples.append(
+                        ("composite_full", _ep_items(c_eps), c_ms, [s.action for s in c_trace])
+                    )
+
+                q_records: list[dict[str, Any]] = []
+                for arm, items, ms, trace in arm_tuples:
+                    got = {
+                        d
+                        for it in items
+                        for d in (
+                            it.get("dia_ids")
+                            if "dia_ids" in it
+                            else ([it["dia_id"]] if it.get("dia_id") else [])
+                        )
+                        if d
                     }
-                )
-            return q_records
+                    recall = (len(set(evidence) & got) / len(set(evidence))) if evidence else None
+                    q_records.append(
+                        {
+                            "qid": qid,
+                            "conversation": conv_idx,
+                            "category": category,
+                            "question": question,
+                            "gold": gold,
+                            "evidence": evidence,
+                            "arm": arm,
+                            "items": items,
+                            "n_items": len(items),
+                            "evidence_recall": recall,
+                            "retrieval_ms": round(ms, 2),
+                            "policy_trace": trace,
+                        }
+                    )
+                return q_records
 
-    nested = await asyncio.gather(*[_eval_one_question(qi, qa) for qi, qa in eval_pairs])
-    records = [rec for sub in nested for rec in sub]
-    return records, ingest_stats
+        nested = await asyncio.gather(*[_eval_one_question(qi, qa) for qi, qa in eval_pairs])
+        records = [rec for sub in nested for rec in sub]
+        return records, ingest_stats
+    finally:
+        if pg_store is not None:
+            await pg_store.close()
 
 
 def render_memories(items: list[dict[str, Any]]) -> str:
@@ -664,10 +900,16 @@ def _strip_think(raw: str) -> str:
 
 def parse_final_answer(raw: str) -> str:
     text = _strip_think(raw)
-    m = re.search(r"FINAL ANSWER:\s*(.+)", text, re.I | re.S)
-    if m:
-        text = m.group(1).strip()
-    return text.splitlines()[0].strip() if text else ""
+    matches = re.findall(r"FINAL ANSWER:\s*(.+)", text, re.I)
+    if matches:
+        cand = matches[-1].strip().strip("*_`\"' ")
+        return cand.splitlines()[0].strip() if cand else ""
+    ans_matches = re.findall(r"(?:^|\n)\s*Answer:\s*(.+)", text, re.I)
+    if ans_matches:
+        cand = ans_matches[-1].strip().strip("*_`\"' ")
+        return cand.splitlines()[0].strip() if cand else ""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
 
 
 def parse_judge_label(raw: str) -> str | None:
@@ -711,10 +953,12 @@ async def run_answers(
     fh = out_path.open("a", encoding="utf-8")
     completed = 0
 
+    ans_template = COT_ANSWER_PROMPT if getattr(args, "cot_answer", False) else ANSWER_PROMPT
+
     async def _one(r: dict[str, Any]) -> None:
         nonlocal completed
         async with sem:
-            prompt = ANSWER_PROMPT.format(memories=render_memories(r["items"]), question=r["question"])
+            prompt = ans_template.format(memories=render_memories(r["items"]), question=r["question"])
             error = None
             t0 = time.perf_counter()
             try:
@@ -934,10 +1178,18 @@ def build_report(
     report["ingestion"] = {
         "per_conversation": ingest_stats,
         "totals": {
-            k: sum(s[k] for s in ingest_stats)
+            k: round(sum(s.get(k, 0) for s in ingest_stats), 2)
             for k in (
+                "sessions_ingested",
+                "reconciliation_db_fetches",
+                "reconciliation_ms_total",
+                "atomic_commit_ms_total",
+                "ingest_ms",
                 "turns_in_dataset",
                 "episodes_stored",
+                "raw_turns_stored",
+                "parent_segments_stored",
+                "atomic_facts_stored",
                 "turns_dropped_by_reconciliation_noop",
                 "episodes_superseded_by_reconciliation",
                 "episodes_marked_ephemeral",
@@ -948,6 +1200,124 @@ def build_report(
     return report
 
 
+def export_audit_sample(
+    manifest: dict[str, Any],
+    retrievals: list[dict[str, Any]],
+    answers: dict[str, dict[str, Any]],
+    judgments: dict[str, dict[str, Any]],
+    out_dir: Path,
+    sample_size: int = 50,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """
+    Exports a deterministic stratified random sample (`seed=42`) of paired QA items
+    across categories (`audit_sample.json` + `audit_sample.md`) so reviewers can
+    independently audit generated answers against gold answers and judge labels.
+    """
+    if sample_size <= 0 or not answers or not judgments:
+        return []
+    arms = active_arms(manifest)
+    by_arm: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    for r in retrievals:
+        key = f"{r['qid']}|{r['arm']}"
+        by_arm[r["arm"]][r["qid"]] = {**r, **answers.get(key, {}), **judgments.get(key, {})}
+    qids = sorted(set.intersection(*[set(by_arm[a].keys()) for a in arms]))
+    if not qids:
+        return []
+
+    by_cat: dict[int, list[str]] = defaultdict(list)
+    for q in qids:
+        by_cat[int(by_arm[arms[0]][q]["category"])].append(q)
+
+    rng = random.Random(seed)
+    target = min(sample_size, len(qids))
+    selected: list[str] = []
+    cats = sorted(by_cat.keys())
+    remaining_slots = target
+    for idx, cat in enumerate(cats):
+        pool = list(by_cat[cat])
+        rng.shuffle(pool)
+        if idx == len(cats) - 1:
+            take = min(len(pool), remaining_slots)
+        else:
+            prop = max(1, round(target * (len(pool) / len(qids))))
+            take = min(len(pool), prop, remaining_slots)
+        selected.extend(pool[:take])
+        remaining_slots -= take
+
+    if len(selected) < target:
+        leftover = [q for q in qids if q not in set(selected)]
+        rng.shuffle(leftover)
+        selected.extend(leftover[: target - len(selected)])
+
+    selected.sort()
+    audit_rows: list[dict[str, Any]] = []
+    for q in selected:
+        base = by_arm[arms[0]][q]
+        arm_entries: dict[str, Any] = {}
+        labels_seen: set[int] = set()
+        for arm in arms:
+            row = by_arm[arm][q]
+            lbl = int(row.get("llm_correct", 0))
+            labels_seen.add(lbl)
+            arm_entries[arm] = {
+                "response": row.get("response", ""),
+                "llm_correct": lbl,
+                "token_f1": row.get("token_f1", 0.0),
+                "evidence_recall": row.get("evidence_recall"),
+                "retrieved_dia_ids": list(
+                    dict.fromkeys(
+                        d
+                        for it in row.get("items", [])
+                        for d in (
+                            it.get("dia_ids")
+                            if "dia_ids" in it
+                            else ([it["dia_id"]] if it.get("dia_id") else [])
+                        )
+                        if d
+                    )
+                ),
+            }
+        audit_rows.append(
+            {
+                "qid": q,
+                "conversation": base["conversation"],
+                "category": f"{base['category']}_{CATEGORY_NAMES.get(base['category'], 'unknown')}",
+                "question": base["question"],
+                "gold": base["gold"],
+                "gold_evidence": base["evidence"],
+                "discordant_across_arms": len(labels_seen) > 1,
+                "arms": arm_entries,
+            }
+        )
+
+    (out_dir / "audit_sample.json").write_text(
+        json.dumps(audit_rows, indent=2), encoding="utf-8"
+    )
+    md_lines = [
+        f"# Stratified Audit Sample (n = {len(audit_rows)}, seed = {seed})",
+        "",
+        f"- Answerer: `{manifest['config'].get('answer_model')}` | Judge: `{manifest['config'].get('judge_model')}` | Backend: `{manifest['config'].get('backend')}`",
+        "",
+        "| QID | Category | Question | Gold | " + " | ".join(f"`{a}` Answer (Judge)" for a in arms) + " |",
+        "| :--- | :--- | :--- | :--- | " + " | ".join(":---" for _ in arms) + " |",
+    ]
+    for item in audit_rows:
+        q_clean = str(item["question"]).replace("|", "\\|").replace("\n", " ")
+        g_clean = str(item["gold"]).replace("|", "\\|").replace("\n", " ")
+        cells = []
+        for arm in arms:
+            ae = item["arms"][arm]
+            ans_clean = str(ae["response"]).replace("|", "\\|").replace("\n", " ")
+            mark = "OK" if ae["llm_correct"] == 1 else "ERR"
+            cells.append(f"{ans_clean} (`{mark}`)")
+        md_lines.append(
+            f"| `{item['qid']}` | `{item['category']}` | {q_clean} | {g_clean} | " + " | ".join(cells) + " |"
+        )
+    (out_dir / "audit_sample.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    return audit_rows
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     m = report["manifest"]["config"]
     lines = [
@@ -956,7 +1326,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Dataset: LoCoMo `locomo10.json` (SHA-256 `{report['manifest']['dataset']['sha256'][:16]}...`)",
         f"- Paired questions: **{report['n_questions_paired']}** "
         f"({'including' if m['include_adversarial'] else 'excluding'} category 5 adversarial)",
-        f"- Embeddings: `{m['embedding_model']}` | Answerer: `{m['answer_model']}` | Judge: `{m['judge_model']}` | top-K = {m['top_k']}",
+        f"- Embeddings: `{m['embedding_model']}` | Backend: `{m.get('backend', 'memory')}` | Answerer: `{m['answer_model']}` | Judge: `{m['judge_model']}` | top-K = {m['top_k']}",
         "",
         "## Overall",
         "",
@@ -1021,26 +1391,81 @@ async def main_async(args: argparse.Namespace) -> None:
     cache_path = Path(args.embedding_cache) if args.embedding_cache else (out_dir / "embedding_cache.sqlite")
     cache_path.parent.mkdir(parents=True, exist_ok=True)
 
+    fact_cache_path = (
+        Path(args.fact_cache) if args.fact_cache else (out_dir / "fact_cache.sqlite")
+    )
+    fact_cache_path.parent.mkdir(parents=True, exist_ok=True)
+
     async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as http:
         embedder = CachedOllamaEmbedder(
-            args.embed_model, args.ollama_url, cache_path, http
+            args.embed_model,
+            args.ollama_url,
+            cache_path,
+            http,
+            target_dim=1536 if args.backend == "postgres" else None,
+        )
+        fact_llm_fn = (
+            CachedOllamaJsonFn(
+                args.fact_distiller_model,
+                args.ollama_url,
+                fact_cache_path,
+                http,
+                num_ctx=args.num_ctx,
+                think=args.think,
+            )
+            if args.fact_distiller_model
+            else None
+        )
+        policy_cached_fn = (
+            CachedOllamaJsonFn(
+                args.policy_model,
+                args.ollama_url,
+                fact_cache_path,
+                http,
+                num_ctx=args.num_ctx,
+                think=args.think,
+            )
+            if args.policy_model
+            else None
         )
 
-        print(
-            f"[1/4] Ingestion + retrieval over {len(indexed_samples)} conversation(s) "
-            f"(indices {[idx for idx, _ in indexed_samples]})...",
-            flush=True,
-        )
-        retrievals: list[dict[str, Any]] = []
-        ingest_stats: list[dict[str, Any]] = []
-        for conv_idx, sample in indexed_samples:
-            recs, stats = await run_retrieval(conv_idx, sample, embedder, args)
-            retrievals.extend(recs)
-            ingest_stats.append(stats)
-            print(f"  conversation {conv_idx}: {stats}", flush=True)
-        (out_dir / "retrievals.jsonl").write_text(
-            "\n".join(json.dumps(r) for r in retrievals) + "\n", encoding="utf-8"
-        )
+        ret_path = out_dir / "retrievals.jsonl"
+        ing_path = out_dir / "ingest_stats.json"
+        if ret_path.exists() and ing_path.exists():
+            retrievals = [
+                json.loads(line)
+                for line in ret_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            ingest_stats = json.loads(ing_path.read_text(encoding="utf-8"))
+            print(
+                f"[1/4] Loaded checkpointed retrievals ({len(retrievals)} records across {len(ingest_stats)} conversation(s)).",
+                flush=True,
+            )
+        else:
+            print(
+                f"[1/4] Ingestion + retrieval over {len(indexed_samples)} conversation(s) "
+                f"(indices {[idx for idx, _ in indexed_samples]})...",
+                flush=True,
+            )
+            retrievals = []
+            ingest_stats = []
+            for conv_idx, sample in indexed_samples:
+                recs, stats = await run_retrieval(
+                    conv_idx,
+                    sample,
+                    embedder,
+                    args,
+                    fact_llm_fn=fact_llm_fn,
+                    cached_policy_llm_fn=policy_cached_fn,
+                )
+                retrievals.extend(recs)
+                ingest_stats.append(stats)
+                print(f"  conversation {conv_idx}: {stats}", flush=True)
+            ret_path.write_text(
+                "\n".join(json.dumps(r) for r in retrievals) + "\n", encoding="utf-8"
+            )
+            ing_path.write_text(json.dumps(ingest_stats, indent=2), encoding="utf-8")
 
         answers: dict[str, dict[str, Any]] = {}
         judgments: dict[str, dict[str, Any]] = {}
@@ -1057,6 +1482,16 @@ async def main_async(args: argparse.Namespace) -> None:
 
     print("[4/4] Building report...", flush=True)
     report = build_report(manifest, retrievals, answers, judgments, ingest_stats)
+    if not args.retrieval_only and args.audit_sample_size > 0:
+        audit_rows = export_audit_sample(
+            manifest,
+            retrievals,
+            answers,
+            judgments,
+            out_dir,
+            sample_size=args.audit_sample_size,
+        )
+        report["audit_sample_count"] = len(audit_rows)
     (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     md = render_markdown(report)
     (out_dir / "report.md").write_text(md, encoding="utf-8")
@@ -1066,11 +1501,27 @@ async def main_async(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run-name", default="locomo_full")
+    parser.add_argument("--backend", choices=["memory", "postgres"], default="memory")
+    parser.add_argument(
+        "--postgres-dsn",
+        default="postgresql://platform_app_user:platform_secret@127.0.0.1:5433/adk_memory_platform",
+    )
+    parser.add_argument(
+        "--postgres-admin-dsn",
+        default="postgresql://platform_admin:platform_secret@127.0.0.1:5433/adk_memory_platform",
+    )
+    parser.add_argument("--audit-sample-size", type=int, default=50)
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
     parser.add_argument("--embed-model", default="nomic-embed-text")
     parser.add_argument("--answer-model", default="qwen3:8b")
     parser.add_argument("--judge-model", default="qwen3:8b")
     parser.add_argument("--policy-model", default="")
+    parser.add_argument("--fact-distiller-model", default="")
+    parser.add_argument("--fact-cache", default="")
+    parser.add_argument("--segment-topically", action="store_true")
+    parser.add_argument("--hydrate-parent-segments", action="store_true")
+    parser.add_argument("--max-parent-segments", type=int, default=10)
+    parser.add_argument("--cot-answer", action="store_true")
     parser.add_argument("--composite-model", default="")
     parser.add_argument("--composite-max-k", type=int, default=16)
     parser.add_argument("--extractor-model", default="")

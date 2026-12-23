@@ -1,6 +1,6 @@
 # Agentic Composite Memory (`agentic-composite-memory`)
 
-An enterprise-grade, **domain-agnostic**, multi-tenant **Composite Memory SDK, FastAPI Service & Model Context Protocol (MCP) Server** engineered for **Google Agent Development Kit (ADK)** and multi-agent A2A ecosystems.
+A lightweight-first, **Dual-Fidelity Conversational & Composite Memory SDK** for Python AI agents—built around **measured retrieval quality/cost tradeoffs** and **atomic write consistency**, with modular opt-in adapters for **PostgreSQL (`pgvector` + RLS)**, **Redis**, **Neo4j**, **Google ADK**, **LangGraph**, **FastAPI**, and **Model Context Protocol (MCP)**.
 
 [![PyPI version](https://img.shields.io/pypi/v/agentic-composite-memory.svg)](https://pypi.org/project/agentic-composite-memory/)
 [![Python Versions](https://img.shields.io/pypi/pyversions/agentic-composite-memory.svg)](https://pypi.org/project/agentic-composite-memory/)
@@ -22,13 +22,24 @@ An enterprise-grade, **domain-agnostic**, multi-tenant **Composite Memory SDK, F
 
 ---
 
-## Installation
+## Installation (Lightweight Core + Modular Extras)
+
+The base package installs **only `pydantic` and `httpx`** so you can prototype dual-fidelity retrieval, iterative frontier expansion, and atomic in-memory reconciliation with zero database or web-framework bloat, then opt into production backends and agent frameworks via extras:
 
 ```bash
-# Core SDK, ADK Integration, FastAPI + MCP Server, Postgres/Redis/Neo4j adapters
+# Minimal core SDK (pydantic + httpx only)
 pip install agentic-composite-memory
 
-# With Cloud IAM Auth & Bedrock / GCP / Azure / Ontology extras
+# Production storage backends (pick only what your stack uses)
+pip install "agentic-composite-memory[postgres]"             # PostgreSQL + pgvector + RLS (asyncpg)
+pip install "agentic-composite-memory[postgres,neo4j,redis]" # Multi-backend 3-tier stack
+
+# Co-hosted FastAPI REST + MCP Server + Visual Governance UI
+pip install "agentic-composite-memory[server]"               # or [mcp] for standalone stdio MCP
+
+# Agent framework & cloud integrations
+pip install "agentic-composite-memory[adk]"                  # Google ADK + A2A
+pip install "agentic-composite-memory[langgraph]"            # LangGraph BaseStore + StateGraph nodes
 pip install "agentic-composite-memory[aws,gcp,azure,ontology]"
 
 # Everything included
@@ -97,18 +108,22 @@ from agentic_memory_sdk import CompositeMemoryService, RemoteCompositeMemoryServ
    - **Bring-Your-Own-Auth (BYOA), Service-Layer AuthZ, Rate Limiting & Observability (`security.py`)**: Plug in API Gateway / mTLS headers (`custom_request_authenticator`), OIDC/JWKS (`custom_token_verifier`), HS256 JWTs (`MEMORY_JWT_SECRET` `>= 32` bytes), or API keys with service-layer `AuthPrincipal` tenant/app/user enforcement, bounded + Redis-backed `ApiRateLimiter`, `adk-memory migrate-db` schema upgrades, and `GET /v1/metrics` + `GET /metrics` (Prometheus).
    - **Synthetic 6-Category Memory Evaluation Harness (`examples/locomo_longmemeval_harness.py`)**: Lightweight 6-scenario synthetic check covering LoCoMo/LongMemEval-inspired reasoning categories (single-hop, multi-hop, temporal updates, contradiction reconciliation, unanswerable abstention, TTL retention; not the official external datasets), supporting `--mode deterministic`, `--mode gemini`, `--mode openai`, and `--mode ollama`.
 
-8. **Dual-Fidelity Cue-Anchored Memory & Iterative Retrieval Suite (`v0.4.0`+)**:
+8. **Dual-Fidelity Cue-Anchored Memory, Atomic Write Consistency & Measured Cost/Quality Tradeoffs (`v0.4.0`+ — Core Center of Gravity)**:
 
    > [!TIP]
-   > **Public LoCoMo Benchmark (`docs/benchmarks_locomo.md`):** On unseen held-out public LoCoMo conversations (`conversations 2..3`, `n = 351` paired questions, `nomic-embed-text` + `qwen3:8b` answerer/judge, **zero retrieval-time LLM calls**):
-   > - **`flat_rag` (flat vector baseline)**: **71.51%** `[66.57, 75.98]` · Token F1 `0.4160` · Evidence Recall@10 `0.6464` · `732` prompt tokens
-   > - **`harmonic_rrf` (single-pass Dual-Fidelity Weighted RRF + Okapi BM25 at identical `top-K = 10`)**: **76.07%** `[71.34, 80.23]` (**`+4.56 pp`**, 34 wins vs. 18 losses, exact McNemar **$p = 0.0365$**) · Token F1 `0.4386` · Evidence Recall@10 `0.6795` · `737` prompt tokens (`+0.8%`)
-   > - **`iterative_policy` (`IterativePolicyRetriever` + `±1` adjacent session-turn hydration + chronological timeline ordering)**: **78.63%** `[74.05, 82.60]` (**`+7.12 pp`**, 43 wins vs. 18 losses, exact McNemar **$p = 0.00187$**) · **Token F1 `0.4577`** · **Evidence Recall `0.7307` (`+8.43 pp`, $p = 0.000112$)**, beating `flat_rag` across **all 4 categories** (including **`+13.43 pp` on Temporal**, $p = 0.049$), at `1,580` prompt tokens (`2.16×`). Full details & tradeoffs: **[docs/benchmarks_locomo.md](./docs/benchmarks_locomo.md)**.
+   > **Public LoCoMo Production-Backend Benchmarks ([`docs/benchmarks_locomo.md`](./docs/benchmarks_locomo.md)):** Evaluated strictly on **unseen held-out LoCoMo conversations** against live **PostgreSQL 16 (`pgvector` HNSW + FTS + `platform_app_user` RLS)** using `nomic-embed-text`, `qwen3:8b` as answerer, and an **independent `qwen2.5:14b` judge** (audited against 50-question human samples, `92.7%–94.0%` agreement):
+   > - **LLM-Distilled Dual-Layer Mode (`extract_atomic_facts=True`, `hydrate_parent_segments=True`, `top-K = 15`, identical CoT prompt across all arms, held-out `conversations 2..5`, `n = 652`)**:
+   >   - `flat_rag` (`top-K = 15` + CoT): **66.56%** `[62.86, 70.08]` · Token F1 `0.4371` · Verbatim Evidence Recall@15 `0.7106` · `1,043` prompt tokens · `73.6 ms`
+   >   - `harmonic_rrf` (`top-K = 15` + CoT): **70.40%** `[66.78, 73.78]` (`+3.83 pp`, $p = 0.0614$) · **Token F1 `0.4488`** · **`1,010` prompt tokens (`-3.2%` fewer than `flat_rag`)** · `241.9 ms`
+   >   - **`iterative_policy` (`IterativePolicyRetriever` + Parent-Segment Hydration)**: **72.55%** `[69.00, 75.83]` (**`+5.98 pp`**, 100 wins vs. 61 losses, exact McNemar **$p = 0.002635$**; **Multi-Hop `+10.85 pp`** [$p = 0.0243$], **Open-Domain `+10.00 pp`**, **Temporal `+6.84 pp`**, **Single-Hop `+3.55 pp`**) · **Strict Verbatim Evidence Recall@K `0.8436` (`+13.30 pp`, 94 vs. 22 full-hit wins, $p < 10^{-11}$; `91.94%` on Single-Hop, `91.24%` on Temporal)**, at `3,759` prompt tokens (`3.60×`) and `749.1 ms` SQL latency.
+   > - **Zero-LLM Fast-Path Mode (`0` LLM calls at ingest or retrieval, `top-K = 10`, all 8 held-out `conversations 2..9`, `n = 1,307`)**:
+   >   - `flat_rag` **58.68%** (F1 `0.4252`, Recall `0.6384`) $\rightarrow$ `harmonic_rrf` **60.67%** (`+1.99 pp`, $p = 0.0563$) $\rightarrow$ **`iterative_policy` 63.96%** (**`+5.28 pp`**, 146 wins vs. 77 losses, **$p = 4 \times 10^{-6}$**, **Token F1 `0.4582`**, **Evidence Recall `0.7224` [`+8.40 pp`, $p < 10^{-17}$]**) at `1,557` prompt tokens (`2.14×`) and `445.4 ms` SQL retrieval latency.
+   > - **Atomic Single-Transaction Writes & `21.8×` Fewer Reconciliation Reads:** `add_events_to_memory` and `ingest_document` reconcile against a single-fetch per-batch working pool (`234` SQL reads vs. `5,094` across `5,094` turns, `1.26 ms`/turn) and commit episodes, reconciliation patches, cue anchors, `memory_revisions`, and outbox events inside **one ACID transaction** (`11.45 ms`/turn on HNSW-indexed PostgreSQL). Full category wins/losses & audit samples: **[docs/benchmarks_locomo.md](./docs/benchmarks_locomo.md)**.
 
    - **3-Part Dual-Fidelity Cue-Anchored Memory Across All 4 Backends (`InMemory`, `PostgreSQL + pgvector RLS`, `Redis`, `OpenSearch`)**: Preserves speaker-attributed turn semantics on `ep.embedding` alongside many-to-many **`cue_anchors`** (2–5 word `[Main Entity] + [Key Aspect]` hooks stored in RLS-isolated `harmonic_cue_anchors`), bidirectional session-turn adjacency links (`prev_episode_id` / `next_episode_id`), and lossless `content_text`.
    - **Multi-Channel Weighted RRF (`HarmonicWeightedRRF`, `HarmonicQueryMode`)**: Configurable `query_mode="both"` (`3.5` Primary + `0.6` Cue-to-Memory dereferencing + `0.7` IDF-weighted Okapi BM25 with `max(3*K, 24)` per-channel candidate over-retrieval and `[0, 1]` score normalization), `"primary_only"`, or `"cue_only"`.
    - **Cue-Graph Frontier Expander & Iterative Policy Loop (`HarmonicFrontierExpander`, `IterativePolicyRetriever`)**: Set `retrieval_strategy="iterative_policy"` on `search_memory()` / `search_memory_with_trace()`, `POST /v1/memory/search`, or MCP `recall_context` to run multi-step `INIT_RETRIEVE -> EXPAND | RE_QUERY | STOP` reasoning—traversing shared cue anchors and adjacent conversation turns (`EXPAND`), resolving relative/pointer facts like *"ORD-99002 uses the same agency as ORD-88410"* (`RE_QUERY`), and returning a step-by-step `retrieval_trace` (supports both zero-LLM deterministic heuristics and pluggable `policy_llm_fn` controllers).
-   - **Topical Conversation Segmentation (`TopicalConversationSegmenter`, `segment_topically=True`, `hydrate_parent_segments=True`)**: Splits multi-topic chats at discourse transitions, temporal gaps, and semantic shifts into coherent multi-turn parent episodes bidirectionally linked to atomic turn memories.
+   - **Topical Conversation Segmentation & Decontextualized Atomic-Fact Distillation (`TopicalConversationSegmenter`, `HarmonicAtomicFactDistiller`, `segment_topically=True`, `extract_atomic_facts=True`, `hydrate_parent_segments=True`)**: Splits multi-topic chats into coherent multi-turn parent episodes, optionally distills pronoun-resolved and weekday/ISO-timestamp-anchored atomic factual memories bidirectionally linked to their parent segment, and clusters covered child hits into deduplicated chronological parent segments at retrieval time (`collapse_covered_children=True`).
    - **Pre-Retrieval Multi-Query Decomposition (`decompose_query=True`) & Post-Retrieval 1–3 Relevance Filter (`enable_relevance_filter=True`)**: Runs parallel Cross-Query Weighted RRF across compound questions and prunes `score == 1` off-topic noise while pinning active `p:PolicyGuardrail` safety rules.
    - **Hierarchical Multi-Format Document & Runbook Builder (`service.ingest_document`, `POST /v1/memory/documents`, MCP `ingest_document`)**: Zero-hard-dependency ingestion for Markdown, Text, HTML, CSV/TSV, JSON, YAML, Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), and PDF (`.pdf`), preserving `Document > H1 > H2` breadcrumbs in `primary_abstraction` and auto-registering numbered SOPs into Tier-3 Procedural Playbooks.
 
@@ -268,7 +283,7 @@ finally:
 | **Certify Domain Pack (`certified=True`)** | `registrar.certify_domain_pack(pack_id)` | `POST /v1/domains/packs/certify` | Tool: `certify_domain_pack` |
 | **Onboard / Inspect Agent App** | `registrar.register_adk_app(manifest)` | `POST /v1/apps/register`, `GET /v1/apps/{tenant}/{app}` | Tool: `register_app_manifest`<br>Resource: `memory://apps/{tenant_id}/{app_name}/tbox` |
 | **Pre-Flight Answerability & Coverage** | `service.check_answerable(app_name, user_id, query)` | `POST /v1/memory/check-answerable` | Tool: `check_answerable` (`readOnlyHint=true`) |
-| **Ingest Turns (Hot-Path, Sleep-Time, or Topical Segmentation)** | `service.add_events_to_memory(..., extraction_mode=..., segment_topically=...)` | `POST /v1/memory/events` | Tool: `commit_episode` / `ingest_memory` |
+| **Ingest Turns (Hot-Path, Sleep-Time, Topical Segmentation, or Atomic Facts)** | `service.add_events_to_memory(..., extraction_mode=..., segment_topically=..., extract_atomic_facts=...)` | `POST /v1/memory/events` | Tool: `commit_episode` / `ingest_memory` |
 | **Ingest Hierarchical Documents & Runbook SOPs** | `service.ingest_document(..., content=..., filename=...)` | `POST /v1/memory/documents` | Tool: `ingest_document` |
 | **3-Tier Harmonic Recall + Iterative Policy + Point-in-Time** | `service.search_memory` / `search_memory_with_trace(..., query_mode=..., retrieval_strategy=..., decompose_query=..., enable_relevance_filter=...)` | `POST /v1/memory/search` | Tool: `recall_context`<br>Prompt: `memory_grounded_assistant` |
 | **Record Tier-3 Reasoning Trace** | `service.record_decision_trace(...)` | `POST /v1/traces` | Tool: `record_decision_trace` |
@@ -294,11 +309,11 @@ You can test the full multi-backend platform locally using the included [`docker
 # 1. Start PostgreSQL 16 (pgvector + RLS), Neo4j 5, and Redis 7
 docker compose up -d --wait
 
-# 2. Run the standalone unit & statistical regression test suite (24 tests)
+# 2. Run the standalone unit & statistical regression test suite (27 tests)
 uv run --extra dev pytest tests/test_composite_memory_platform.py tests/test_benchmark_stats.py -v
 
-# 3. Run the live Docker + Multi-Agent Google ADK A2A + Ollama qwen3:8b E2E suite (4 tests)
-uv run --extra dev pytest tests/test_a2a_docker_e2e.py -v -s
+# 3. Run the live Docker + Multi-Agent Google ADK A2A + Ollama qwen3:8b + Postgres ACID Rollback E2E suite (5 tests)
+uv run --extra all --extra dev pytest tests/test_a2a_docker_e2e.py -v -s
 
 # 4. Run the 4-Agent Omnichannel Retail Suite & 3 Consumption Patterns (SDK, FastAPI, MCP) Demo
 uv run python examples/retail_omnichannel_suite.py

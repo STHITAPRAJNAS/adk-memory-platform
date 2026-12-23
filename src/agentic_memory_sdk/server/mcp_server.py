@@ -99,7 +99,7 @@ class MemoryMcpServerTools:
     ) -> dict[str, Any]:
         """
         Runs 3-Tier Harmonic hybrid recall: Tier-3 Procedural Playbooks + Tier-1 Harmonic Weighted RRF
-        (Primary Abstractions + Cue Anchors + Lexical Hybrid) or Memora-Control Iterative Policy
+        (Primary Abstractions + Cue Anchors + Lexical Hybrid) or Iterative Frontier Policy
         (`EXPAND` / `RE_QUERY` / `STOP`), with optional multi-query decomposition, parent-segment
         hydration, and 1-3 relevance filtering + Tier-2 multi-hop bi-temporal graph expansion.
         """

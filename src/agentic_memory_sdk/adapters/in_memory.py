@@ -153,6 +153,60 @@ class InMemoryUnifiedAdapter(
         if outbox_op is not None:
             self.outbox[outbox_op.outbox_id] = outbox_op
 
+    async def commit_ingestion_batch(
+        self,
+        ctx: PlatformTenantContext,
+        *,
+        episodes: Sequence[EpisodicRecord],
+        vertex_upserts: Sequence[GraphVertexUpsert],
+        outbox_op: OutboxOperation | None,
+        cue_anchors: Sequence[HarmonicCueAnchorRecord] = (),
+        reconciliation_patches: Sequence[dict[str, Any]] = (),
+        revisions: Sequence[Any] = (),
+    ) -> None:
+        """
+        Atomically applies reconciliation patches, cue unlinks, new episodes, seed vertices,
+        cue anchors, and transactional outbox entries with full all-or-nothing rollback.
+        """
+        prev_ep_len = len(self.episodes)
+        patched_originals: list[tuple[EpisodicRecord, dict[str, Any], str | None]] = []
+        seeds_snapshot = dict(self.seeds)
+        cues_snapshot = dict(self.cue_anchors)
+        outbox_snapshot = dict(self.outbox)
+        try:
+            unlink_ids: list[str] = []
+            for patch in reconciliation_patches:
+                target_id = str(patch["episode_id"])
+                status_val = str(patch["status"])
+                exp_iso = patch.get("expires_at")
+                for existing in self.episodes:
+                    if existing.episode_id == target_id and existing.tenant_id == ctx.tenant_id:
+                        patched_originals.append(
+                            (existing, dict(existing.metadata), existing.expires_at)
+                        )
+                        existing.metadata["reconciled_status"] = status_val
+                        if exp_iso:
+                            existing.expires_at = str(exp_iso)
+                            existing.metadata["expires_at"] = str(exp_iso)
+                        break
+                if patch.get("unlink_cues"):
+                    unlink_ids.append(target_id)
+            if unlink_ids:
+                await self.unlink_episodes_from_cues(ctx, unlink_ids)
+
+            await self.commit_episodes_and_outbox(ctx, episodes, vertex_upserts, outbox_op)
+            if cue_anchors:
+                await self.upsert_cue_anchors(ctx, cue_anchors)
+        except Exception:
+            del self.episodes[prev_ep_len:]
+            for orig_ep, orig_meta, orig_exp in reversed(patched_originals):
+                orig_ep.metadata = orig_meta
+                orig_ep.expires_at = orig_exp
+            self.seeds = seeds_snapshot
+            self.cue_anchors = cues_snapshot
+            self.outbox = outbox_snapshot
+            raise
+
     async def hybrid_seed_search(
         self,
         ctx: PlatformTenantContext,

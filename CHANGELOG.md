@@ -5,6 +5,31 @@ All notable changes to `agentic-composite-memory` will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-23
+
+### Added
+- **Dual-Layer Decontextualized Atomic-Fact Distiller & Clustered Parent-Segment Hydration (`HarmonicAtomicFactDistiller`, `extract_atomic_facts=True`, `collapse_covered_children=True`)**:
+  - Added `HarmonicAtomicFactDistiller` (`DistilledAtomicFact`, `ATOMIC_FACT_DISTILL_PROMPT_TEMPLATE`) with deterministic stdlib weekday/ISO timestamp enrichment (`_enrich_reference_timestamp`) to distill multi-turn topical conversation segments into self-contained, pronoun-resolved, and calendar-anchored atomic factual memories bidirectionally linked (`parent_segment_episode_id`) to their parent segment and committed inside the same single-transaction ACID batch.
+  - Wired `extract_atomic_facts: bool = False` and `fact_distiller_llm_fn` across `CompositeMemoryService`, `POST /v1/memory/events`, `RemoteCompositeMemoryService`, and `ADK_LLM_PROVIDER=ollama` (`server/main.py`).
+  - Upgraded `HarmonicFrontierExpander.hydrate_parent_segments(..., collapse_covered_children=True)` and `HarmonicRelevanceFilter.sort_chronologically` (`[Parent Segment -> Raw Turn -> Atomic Fact]`) to collapse redundant covered child turns into deduplicated chronological parent segments.
+- **Two-Tier Held-Out Production PostgreSQL RLS LoCoMo Benchmarks + Independent `qwen2.5:14b` Judge + 50-Item Human Audits (`benchmarks/locomo_ablation.py`, `docs/benchmarks_locomo.md`)**:
+  - **Tier B — LLM-Distilled Dual-Layer Mode (`conversations 2..5`, `n = 652` unseen paired questions, live PostgreSQL RLS, `qwen3:8b` distiller, identical CoT answering across all arms, `top-K = 15`, independent `qwen2.5:14b` judge)**: `iterative_policy` achieved **`72.55%`** vs. **`66.56%`** `flat_rag` (**`+5.98 pp`**, 100W/61L, exact McNemar $p = 0.002635$; Multi-Hop **`+10.85 pp`** [$p = 0.0243$], Open-Domain **`+10.00 pp`**, Temporal **`+6.84 pp`**, Single-Hop **`+3.55 pp`**) and **`0.8436` (`84.36%`) strict verbatim Evidence Recall@K** (**`+13.30 pp`** over `0.7106`, 94W/22L, $p < 10^{-11}$; `91.94%` Single-Hop, `91.24%` Temporal), while single-pass `harmonic_rrf` reached **`70.40%`** (`+3.83 pp`, $p = 0.0614$, Token F1 **`0.4488`**) using `-3.2%` fewer tokens than `flat_rag`. Stratified 50-question human audit (`audit_sample.md`): **`141 / 150` (`94.0%`)** judge agreement.
+  - **Tier A — Zero-LLM Fast-Path Mode (`conversations 2..9`, `n = 1,307` unseen paired questions, `0` LLM calls at ingest or retrieval, live PostgreSQL RLS, independent `qwen2.5:14b` judge)**: `iterative_policy` reached **`63.96%`** vs. **`58.68%`** `flat_rag` (**`+5.28 pp`**, 146W/77L, $p = 4 \times 10^{-6}$, Token F1 `0.4582` vs. `0.4252`, Evidence Recall `0.7224` vs. `0.6384` [`+8.40 pp`, $p < 10^{-17}$]). Stratified 50-question human audit: **`139 / 150` (`92.7%`)** judge agreement.
+- **Adversarial Consistency, Dual-Layer & Minimal-Install Regression Tests (`tests/`)**: Added 4 new unit and live Docker PostgreSQL E2E tests (**`32/32` total tests**: `27` unit/statistical + `5` live Docker E2E) covering PostgreSQL ACID transaction rollback, once-per-batch reconciliation reads, >50-character colliding-prefix tenant partitions, zero-extra minimal SDK imports, and Dual-Layer atomic-fact distillation + parent-segment clustering + API parity.
+
+### Changed
+- **Atomic Ingestion Commit & Single-Fetch Batch Reconciliation (`service.py`, `postgres_pgvector.py`, `in_memory.py`)**:
+  - `add_events_to_memory` and `ingest_document` now complete all turn/cue embedding and ontology extraction before mutating storage, then commit reconciliation patches, cue unlinks, episodes, seed vertices, cue anchors, `MemoryRevisionRecord`s, and the graph outbox inside **one atomic transaction** (`PostgresPgVectorAdapter.commit_ingestion_batch` via `conn.transaction()`, and $O(\text{patches})$ undo-log rollback on `InMemoryUnifiedAdapter.commit_ingestion_batch`), preventing orphaned revisions or half-mutated superseded targets on failure.
+  - `add_events_to_memory` now fetches existing user episodes **once per batch** (instead of once per turn), reconciles against and updates an in-memory working pool (supporting intra-batch superseding), and records `reconciliation_db_fetches`, `reconciliation_ms`, and `atomic_commit_ms` in `MemoryObservability` (`234` SQL reads vs. `5,094` across `5,094` LoCoMo turns — **`21.8×` fewer DB reads**, `1.26 ms`/turn reconciliation overhead).
+- **Lightweight Base Install & Modular Extras (`pyproject.toml`, `server/api.py`, `cli.py`)**:
+  - Reduced base `dependencies` to `["pydantic>=2.7.0", "httpx>=0.27.0"]` and moved optional integrations behind modular extras (`postgres`, `neo4j`, `redis`, `server`, `mcp`, `adk`, `langgraph`, `aws`, `gcp`, `azure`, `opensearch`, `neptune`, `ontology`, `local-embed`, `all`), with lazy `fastapi`/`uvicorn` guards and CI minimal-install verification.
+
+### Fixed
+- **PostgreSQL 63-Byte `NAMEDATALEN` Tenant Partition Collision (`001_postgres_rls_and_partitions.sql`)**:
+  - Fixed `provision_tenant_memory_partitions(p_tenant_id)` so >28-character or hyphenated `tenant_id`s check `pg_inherits` partition bounds and append a deterministic 10-char `md5` suffix (`<= 57` bytes total), preventing colliding truncated partition table names.
+- **PostgreSQL FTS Speaker Attribution & Okapi BM25 Re-Ranking (`postgres_pgvector.py`)**:
+  - Included `author` in `PostgresPgVectorAdapter.hybrid_lexical_episodes` `to_tsvector` and re-ranked FTS candidate pools with IDF-weighted Okapi BM25 so rare entities/dates outrank high-frequency speaker names.
+
 ## [0.5.0] - 2026-12-11
 
 ### Changed

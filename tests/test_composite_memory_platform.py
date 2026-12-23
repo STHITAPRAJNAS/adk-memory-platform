@@ -3628,6 +3628,354 @@ Trigger this SOP whenever `pay-gw-eu-01` error rate exceeds 3% for 5 consecutive
     assert os_fetched[0].linked_episode_ids == ["ep-2"]
 
 
+@pytest.mark.asyncio
+async def test_atomic_write_consistency_rollback_and_single_fetch_batch_reconciliation():
+    """
+    Adversarial verification of:
+      1. Single-fetch batch reconciliation (`reconciliation_db_fetches == 1` for a multi-turn batch)
+         with intra-batch preference superseding (`vegetarian -> pescatarian -> vegan`) and measured
+         `reconciliation_ms` + `atomic_commit_ms` latency metrics.
+      2. All-or-nothing atomic rollback when cue-anchor indexing or commit fails mid-transaction:
+         zero orphaned `MemoryRevisionRecord`s, zero partial episodes, zero unlinked prior cues,
+         and zero premature `SUPERSEDED` status mutations on existing episodes.
+    """
+    store = InMemoryUnifiedAdapter()
+    embedder = DeterministicHashEmbeddingAdapter()
+    extractor = RuleBasedMockExtractorAdapter()
+    service = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        embedding_adapter=embedder,
+        extractor_adapter=extractor,
+    )
+    app_id = "t_atomic:travel_concierge"
+    user_id = "maya"
+
+    def _ev(txt: str) -> Event:
+        return Event(
+            author="user",
+            content=types.Content(role="user", parts=[types.Part.from_text(text=txt)]),
+        )
+
+    # Seed pre-existing preference
+    await service.add_events_to_memory(
+        app_name=app_id,
+        user_id=user_id,
+        events=[_ev("I prefer vegetarian meals on long-haul flights.")],
+    )
+    assert len(store.episodes) == 1
+    initial_ep_id = store.episodes[0].episode_id
+
+    # Spy on `_fetch_user_episodes_for_reconciliation` during a 12-turn batch
+    fetch_call_count = 0
+    orig_fetch = service._fetch_user_episodes_for_reconciliation
+
+    async def _counted_fetch(ctx, limit: int = 50):
+        nonlocal fetch_call_count
+        fetch_call_count += 1
+        return await orig_fetch(ctx, limit=limit)
+
+    service._fetch_user_episodes_for_reconciliation = _counted_fetch  # type: ignore[method-assign]
+    before_db_fetches = service.observability.counters["reconciliation_db_fetches"]
+
+    batch_events = [
+        _ev("Actually, I no longer eat vegetarian meals; I prefer pescatarian meals on long-haul flights."),
+        _ev("Update: I switched from pescatarian meals and now prefer vegan meals on long-haul flights."),
+        _ev("Update: I switched from pescatarian meals and now prefer vegan meals on long-haul flights."),  # NOOP duplicate
+        *[
+            _ev(f"Flight itinerary segment {idx} departs gate B{10 + idx} with seat {idx}A confirmed.")
+            for idx in range(1, 10)
+        ],
+    ]
+    await service.add_events_to_memory(
+        app_name=app_id,
+        user_id=user_id,
+        session_id="sess_batch_1",
+        events=batch_events,
+    )
+
+    # Must fetch existing episodes ONCE for the entire 12-turn batch (not 12 times)
+    assert fetch_call_count == 1
+    assert service.observability.counters["reconciliation_db_fetches"] - before_db_fetches == 1
+    assert len(service.observability.latencies_ms["reconciliation_ms"]) >= 2
+    assert len(service.observability.latencies_ms["atomic_commit_ms"]) >= 2
+    assert service.observability.counters["reconcile_noop"] == 1
+
+    # Both the pre-existing vegetarian turn AND the intra-batch pescatarian turn must be SUPERSEDED,
+    # leaving only the final vegan turn active among meal preferences!
+    by_text = {ep.content_text: ep for ep in store.episodes}
+    assert store.episodes[0].episode_id == initial_ep_id
+    assert store.episodes[0].metadata.get("reconciled_status") == "SUPERSEDED"
+    pesc_ep = by_text[
+        "Actually, I no longer eat vegetarian meals; I prefer pescatarian meals on long-haul flights."
+    ]
+    vegan_ep = by_text[
+        "Update: I switched from pescatarian meals and now prefer vegan meals on long-haul flights."
+    ]
+    assert pesc_ep.metadata.get("reconciled_status") == "SUPERSEDED"
+    assert vegan_ep.metadata.get("reconciled_status") is None
+    # Intra-batch superseded episode must not remain linked in cue anchors
+    all_linked_cue_ep_ids = {
+        eid for cue in store.cue_anchors.values() for eid in cue.linked_episode_ids
+    }
+    assert initial_ep_id not in all_linked_cue_ep_ids
+    assert pesc_ep.episode_id not in all_linked_cue_ep_ids
+
+    # Part B: Simulate failure inside cue-anchor persistence during a batch that updates `vegan_ep`
+    pre_ep_count = len(store.episodes)
+    pre_rev_count = len(service.memory_revisions)
+    pre_cue_snapshot = {k: list(v.linked_episode_ids) for k, v in store.cue_anchors.items()}
+    orig_upsert_cues = store.upsert_cue_anchors
+
+    async def _failing_upsert_cues(ctx, cues):
+        raise RuntimeError("simulated cue index failure mid-transaction")
+
+    store.upsert_cue_anchors = _failing_upsert_cues  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="simulated cue index failure mid-transaction"):
+            await service.add_events_to_memory(
+                app_name=app_id,
+                user_id=user_id,
+                session_id="sess_failed_tx",
+                events=[
+                    _ev("Actually, I no longer eat vegan meals; I prefer gluten-free meals on long-haul flights."),
+                    _ev("Carry-on baggage allowance confirmed at 10 kilograms."),
+                ],
+            )
+    finally:
+        store.upsert_cue_anchors = orig_upsert_cues  # type: ignore[method-assign]
+
+    # Strict atomic rollback assertions: zero orphaned revisions, zero new episodes, zero mutated targets
+    assert len(store.episodes) == pre_ep_count
+    assert len(service.memory_revisions) == pre_rev_count
+    current_vegan = [
+        ep
+        for ep in store.episodes
+        if "now prefer vegan meals" in ep.content_text
+    ][0]
+    assert current_vegan.metadata.get("reconciled_status") is None
+    post_cue_snapshot = {k: list(v.linked_episode_ids) for k, v in store.cue_anchors.items()}
+    assert post_cue_snapshot == pre_cue_snapshot
+
+
+def test_minimal_base_dependency_import_without_optional_extras():
+    """
+    Verifies that the core SDK (`agentic_composite_memory` / `agentic_memory_sdk`) imports and runs
+    dual-fidelity ingestion + iterative policy retrieval when ALL optional integration packages
+    (`fastapi`, `uvicorn`, `asyncpg`, `neo4j`, `redis`, `mcp`, `google`, `a2a`, `rdflib`, etc.)
+    are absent, and that `create_memory_platform_app` raises a clear `[server]` extra ImportError.
+    """
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    src_dir = repo_root / "src"
+    probe_code = """
+import asyncio
+import importlib.abc
+import os
+import sys
+
+BLOCKED_PREFIXES = (
+    "fastapi",
+    "uvicorn",
+    "asyncpg",
+    "neo4j",
+    "redis",
+    "mcp",
+    "google",
+    "a2a",
+    "boto3",
+    "opensearchpy",
+    "rdflib",
+    "pyshacl",
+    "langgraph",
+    "langchain_core",
+    "sentence_transformers",
+)
+
+class BlockOptionalExtrasFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        top = fullname.split(".", 1)[0]
+        if top in BLOCKED_PREFIXES:
+            raise ModuleNotFoundError(f"Blocked optional package in minimal test: {fullname}", name=top)
+        return None
+
+sys.meta_path.insert(0, BlockOptionalExtrasFinder())
+
+import agentic_composite_memory as acm
+from agentic_composite_memory import (
+    CompositeMemoryService,
+    DeterministicHashEmbeddingAdapter,
+    Event,
+    InMemoryUnifiedAdapter,
+    RetrievalStrategy,
+    RuleBasedMockExtractorAdapter,
+    create_memory_platform_app,
+    types,
+)
+
+async def _run():
+    store = InMemoryUnifiedAdapter()
+    svc = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        embedding_adapter=DeterministicHashEmbeddingAdapter(),
+        extractor_adapter=RuleBasedMockExtractorAdapter(),
+    )
+    ev = Event(author="user", content=types.Content(role="user", parts=[types.Part.from_text(text=" Alice migrated cluster alpha to Tokio runtime. ")]))
+    await svc.add_events_to_memory(app_name="t_min:core_app", user_id="u1", events=[ev])
+    resp, trace = await svc.search_memory_with_trace(
+        app_name="t_min:core_app",
+        user_id="u1",
+        query="Which runtime did Alice migrate cluster alpha to?",
+        retrieval_strategy=RetrievalStrategy.ITERATIVE_POLICY,
+    )
+    assert any("Tokio" in m.content.parts[0].text for m in resp.memories)
+    assert len(trace) >= 1
+
+    try:
+        create_memory_platform_app(svc)
+    except ImportError as exc:
+        assert "agentic-composite-memory[server]" in str(exc)
+    else:
+        raise AssertionError("Expected ImportError when FastAPI is not installed")
+
+asyncio.run(_run())
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(src_dir)
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"Minimal dependency probe failed:\\nSTDOUT:\\n{proc.stdout}\\nSTDERR:\\n{proc.stderr}"
+
+
+@pytest.mark.asyncio
+async def test_dual_layer_atomic_fact_distiller_parent_segment_clustering_and_api_parity():
+    """
+    Verifies Dual-Layer Segment + Decontextualized Atomic-Fact Ingestion & Clustered Retrieval:
+      1. `HarmonicAtomicFactDistiller` resolves pronouns + relative timestamps via pluggable `llm_fn`
+         (including `<think>` + markdown fence stripping) and deterministic zero-LLM fallback.
+      2. `add_events_to_memory(..., segment_topically=True, extract_atomic_facts=True)` links atomic
+         facts (`is_atomic_fact=True`) to parent topical segments (`parent_segment_id`, `source_episode_ids`)
+         and commits turns + parent segments + atomic facts + cues + revisions in one atomic batch.
+      3. `IterativePolicyRetriever.retrieve(..., hydrate_parent_segments=True, collapse_covered_children=True)`
+         hydrates corroborated parent segments, collapses duplicate child turns while retaining atomic facts,
+         and sorts `[Parent Segment -> Atomic Facts]` chronologically.
+    """
+    import json
+    from agentic_memory_sdk import (
+        HarmonicAtomicFactDistiller,
+        HarmonicQueryMode,
+        IterativePolicyRetriever,
+    )
+
+    async def _mock_fact_llm(prompt: str) -> str:
+        assert "16 June 2023" in prompt
+        return (
+            "<think>Resolving 'last year' from 16 June 2023 -> 2022 and 'she' -> Elena.</think>\n"
+            "```json\n"
+            + json.dumps(
+                {
+                    "facts": [
+                        {
+                            "index": "Elena Kyoto pottery apprenticeship in 2022",
+                            "fact_text": "Elena completed a 3-month stoneware pottery apprenticeship in Kyoto in 2022.",
+                            "cues": ["Elena Kyoto pottery", "stoneware apprenticeship 2022"],
+                        }
+                    ]
+                }
+            )
+            + "\n```"
+        )
+
+    parsed_facts = await HarmonicAtomicFactDistiller.distill_segment(
+        "Marco: When did you study ceramics in Japan?\nElena: I finished my 3-month stoneware apprenticeship in Kyoto last year!",
+        reference_timestamp="16 June 2023",
+        llm_fn=_mock_fact_llm,
+    )
+    assert len(parsed_facts) == 1
+    assert "2022" in parsed_facts[0].fact_text
+    assert parsed_facts[0].index == "Elena Kyoto pottery apprenticeship in 2022"
+
+    store = InMemoryUnifiedAdapter()
+    embedder = DeterministicHashEmbeddingAdapter()
+    service = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        embedding_adapter=embedder,
+        extractor_adapter=RuleBasedMockExtractorAdapter(),
+        fact_distiller_llm_fn=_mock_fact_llm,
+    )
+
+    def _ev(author: str, txt: str) -> Event:
+        return Event(
+            author=author,
+            content=types.Content(role="user", parts=[types.Part.from_text(text=txt)]),
+        )
+
+    await service.add_events_to_memory(
+        app_name="t_dual:concierge",
+        user_id="pair_1",
+        session_id="s1",
+        custom_metadata={"session_date": "16 June 2023", "session_idx": 1},
+        segment_topically=True,
+        extract_atomic_facts=True,
+        events=[
+            _ev("Marco", "When did you study ceramics in Japan?"),
+            _ev("Elena", "I finished my 3-month stoneware apprenticeship in Kyoto last year!"),
+            _ev("Marco", "That sounds incredible, do you still use a kick wheel?"),
+        ],
+    )
+
+    assert service.observability.counters["topical_segments_created"] >= 1
+    assert service.observability.counters["atomic_facts_distilled"] >= 1
+    atomic_eps = [e for e in store.episodes if e.metadata.get("is_atomic_fact")]
+    parent_eps = [e for e in store.episodes if e.metadata.get("is_parent_segment")]
+    assert len(atomic_eps) >= 1 and len(parent_eps) >= 1
+    assert atomic_eps[0].primary_abstraction == "Elena Kyoto pottery apprenticeship in 2022"
+    assert atomic_eps[0].metadata.get("parent_segment_id") == parent_eps[0].episode_id
+    assert atomic_eps[0].metadata.get("source_episode_ids") == parent_eps[0].metadata.get("child_episode_ids")
+
+    ctx = await store.resolve_context("t_dual", "concierge", "pair_1")
+    policy = IterativePolicyRetriever(seed_store=store, embedder=embedder, max_steps=2)
+    eps, trace = await policy.retrieve(
+        ctx=ctx,
+        query="What year did Elena study stoneware pottery in Kyoto?",
+        query_mode=HarmonicQueryMode.BOTH,
+        top_k=4,
+        hydrate_parent_segments=True,
+        collapse_covered_children=True,
+        chronological_order=True,
+    )
+    # Parent segment must appear before its distilled atomic fact, and its covered raw child turns must be collapsed
+    covered_ids = set(parent_eps[0].metadata.get("child_episode_ids") or [])
+    retrieved_ids = {e.episode_id for e in eps}
+    assert parent_eps[0].episode_id in retrieved_ids
+    assert atomic_eps[0].episode_id in retrieved_ids
+    assert not (covered_ids & retrieved_ids)
+    kinds = [
+        "parent"
+        if e.metadata.get("is_parent_segment")
+        else ("fact" if e.metadata.get("is_atomic_fact") else "turn")
+        for e in eps
+    ]
+    assert kinds.index("parent") < kinds.index("fact")
+
+
+
+
 
 
 

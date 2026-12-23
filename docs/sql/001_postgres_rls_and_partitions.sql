@@ -90,33 +90,61 @@ CREATE INDEX IF NOT EXISTS idx_outbox_pending
 CREATE OR REPLACE FUNCTION provision_tenant_memory_partitions(p_tenant_id TEXT)
 RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE
-    safe_suffix TEXT := regexp_replace(lower(p_tenant_id), '[^a-z0-9_]', '_', 'g');
+    raw_clean TEXT := regexp_replace(lower(p_tenant_id), '[^a-z0-9_]', '_', 'g');
+    safe_suffix TEXT := CASE
+        WHEN length(raw_clean) > 28 OR raw_clean <> lower(p_tenant_id)
+            THEN left(raw_clean, 28) || '_' || substr(md5(p_tenant_id), 1, 10)
+        ELSE raw_clean
+    END;
+    bound_expr TEXT := format('FOR VALUES IN (%L)', p_tenant_id);
+    has_ep_part BOOLEAN;
+    has_seed_part BOOLEAN;
 BEGIN
-    EXECUTE format(
-        'CREATE TABLE IF NOT EXISTS episodic_memories_%s PARTITION OF episodic_memories FOR VALUES IN (%L)',
-        safe_suffix, p_tenant_id
-    );
-    EXECUTE format(
-        'CREATE INDEX IF NOT EXISTS idx_episodic_%s_hnsw ON episodic_memories_%s USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)',
-        safe_suffix, safe_suffix
-    );
-    EXECUTE format(
-        'CREATE INDEX IF NOT EXISTS idx_episodic_%s_tsv ON episodic_memories_%s USING gin (content_tsv)',
-        safe_suffix, safe_suffix
-    );
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_inherits i
+        JOIN pg_class c ON c.oid = i.inhrelid
+        WHERE i.inhparent = 'episodic_memories'::regclass
+          AND pg_get_expr(c.relpartbound, c.oid) = bound_expr
+    ) INTO has_ep_part;
 
-    EXECUTE format(
-        'CREATE TABLE IF NOT EXISTS graph_seed_index_%s PARTITION OF graph_seed_index FOR VALUES IN (%L)',
-        safe_suffix, p_tenant_id
-    );
-    EXECUTE format(
-        'CREATE INDEX IF NOT EXISTS idx_seed_%s_hnsw ON graph_seed_index_%s USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)',
-        safe_suffix, safe_suffix
-    );
-    EXECUTE format(
-        'CREATE INDEX IF NOT EXISTS idx_seed_%s_tsv ON graph_seed_index_%s USING gin (summary_tsv)',
-        safe_suffix, safe_suffix
-    );
+    IF NOT has_ep_part THEN
+        EXECUTE format(
+            'CREATE TABLE IF NOT EXISTS episodic_memories_%s PARTITION OF episodic_memories FOR VALUES IN (%L)',
+            safe_suffix, p_tenant_id
+        );
+        EXECUTE format(
+            'CREATE INDEX IF NOT EXISTS idx_episodic_%s_hnsw ON episodic_memories_%s USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)',
+            safe_suffix, safe_suffix
+        );
+        EXECUTE format(
+            'CREATE INDEX IF NOT EXISTS idx_episodic_%s_tsv ON episodic_memories_%s USING gin (content_tsv)',
+            safe_suffix, safe_suffix
+        );
+    END IF;
+
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_inherits i
+        JOIN pg_class c ON c.oid = i.inhrelid
+        WHERE i.inhparent = 'graph_seed_index'::regclass
+          AND pg_get_expr(c.relpartbound, c.oid) = bound_expr
+    ) INTO has_seed_part;
+
+    IF NOT has_seed_part THEN
+        EXECUTE format(
+            'CREATE TABLE IF NOT EXISTS graph_seed_index_%s PARTITION OF graph_seed_index FOR VALUES IN (%L)',
+            safe_suffix, p_tenant_id
+        );
+        EXECUTE format(
+            'CREATE INDEX IF NOT EXISTS idx_seed_%s_hnsw ON graph_seed_index_%s USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)',
+            safe_suffix, safe_suffix
+        );
+        EXECUTE format(
+            'CREATE INDEX IF NOT EXISTS idx_seed_%s_tsv ON graph_seed_index_%s USING gin (summary_tsv)',
+            safe_suffix, safe_suffix
+        );
+    END IF;
 END;
 $$;
 
@@ -165,7 +193,7 @@ CREATE TABLE IF NOT EXISTS working_memory_blocks (
     PRIMARY KEY (tenant_id, app_name, user_id, label)
 );
 
--- 7c. Memora-Inspired Harmonic Cue Anchor Index (Many-to-Many Semantic Scaffolding)
+-- 7c. Dual-Fidelity Harmonic Cue Anchor Index (Many-to-Many Semantic Scaffolding)
 CREATE TABLE IF NOT EXISTS harmonic_cue_anchors (
     tenant_id          TEXT NOT NULL,
     app_name           TEXT NOT NULL,
