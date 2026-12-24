@@ -1065,3 +1065,180 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                 ctx.user_id,
             )
             return [r["episode_id"] for r in rows]
+
+    async def upsert_semantic_seeds(
+        self,
+        ctx: PlatformTenantContext,
+        vertex_upserts: Sequence[GraphVertexUpsert],
+    ) -> None:
+        if not vertex_upserts:
+            return
+        await self._ensure_tenant_partitions(ctx.tenant_id)
+        async with self._rls_tx(ctx) as conn:
+            for v in vertex_upserts:
+                await conn.execute(
+                    """
+                    INSERT INTO graph_seed_index
+                        (tenant_id, neptune_vertex_id, namespace, entity_class, upper_class,
+                         canonical_name, summary_text, embedding, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8::vector, NOW())
+                    ON CONFLICT (tenant_id, neptune_vertex_id) DO UPDATE
+                    SET namespace = EXCLUDED.namespace,
+                        entity_class = EXCLUDED.entity_class,
+                        upper_class = EXCLUDED.upper_class,
+                        summary_text = EXCLUDED.summary_text,
+                        embedding = EXCLUDED.embedding,
+                        updated_at = NOW()
+                    """,
+                    v.tenant_id,
+                    v.vertex_id,
+                    v.namespace,
+                    v.entity_class,
+                    v.upper_class,
+                    v.canonical_name,
+                    v.summary,
+                    str(v.embedding),
+                )
+
+    async def list_namespace_seeds(
+        self,
+        ctx: PlatformTenantContext,
+        namespace: str,
+        limit: int = 200,
+    ) -> list[GraphVertexUpsert]:
+        async with self._rls_tx(ctx) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT neptune_vertex_id, namespace, entity_class, upper_class,
+                       canonical_name, summary_text
+                FROM graph_seed_index
+                WHERE tenant_id = $1 AND namespace = $2
+                ORDER BY updated_at DESC
+                LIMIT $3
+                """,
+                ctx.tenant_id,
+                namespace,
+                limit,
+            )
+            return [
+                GraphVertexUpsert(
+                    vertex_id=str(r["neptune_vertex_id"]),
+                    tenant_id=ctx.tenant_id,
+                    namespace=str(r["namespace"]),
+                    entity_class=str(r["entity_class"]),
+                    upper_class=str(r["upper_class"]),
+                    canonical_name=str(r["canonical_name"]),
+                    summary=str(r["summary_text"]),
+                    embedding=[],
+                )
+                for r in rows
+            ]
+
+    async def update_seed_dossier(
+        self,
+        tenant_id: str,
+        vertex_id: str,
+        dossier_summary: str,
+        embedding: list[float] | None = None,
+    ) -> bool:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT set_config('app.tenant_id', $1, true)", tenant_id
+                )
+                row = await conn.fetchrow(
+                    """
+                    SELECT namespace FROM graph_seed_index
+                    WHERE tenant_id = $1 AND neptune_vertex_id = $2
+                    """,
+                    tenant_id,
+                    vertex_id,
+                )
+                if not row:
+                    return False
+                ns = str(row["namespace"])
+                await conn.execute(
+                    "SELECT set_config('app.read_namespaces', $1, true)", ns
+                )
+                await conn.execute(
+                    "SELECT set_config('app.write_namespace', $1, true)", ns
+                )
+                if embedding:
+                    await conn.execute(
+                        """
+                        UPDATE graph_seed_index
+                        SET summary_text = $3, embedding = $4::vector, updated_at = NOW()
+                        WHERE tenant_id = $1 AND neptune_vertex_id = $2
+                        """,
+                        tenant_id,
+                        vertex_id,
+                        dossier_summary,
+                        str(embedding),
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        UPDATE graph_seed_index
+                        SET summary_text = $3, updated_at = NOW()
+                        WHERE tenant_id = $1 AND neptune_vertex_id = $2
+                        """,
+                        tenant_id,
+                        vertex_id,
+                        dossier_summary,
+                    )
+                return True
+
+    async def purge_user_semantic_seeds(self, ctx: PlatformTenantContext) -> int:
+        user_ns = f"user:{ctx.tenant_id}:{ctx.user_id}"
+        async with self._rls_tx(ctx) as conn:
+            rows = await conn.fetch(
+                """
+                DELETE FROM graph_seed_index
+                WHERE tenant_id = $1 AND namespace = $2
+                RETURNING neptune_vertex_id
+                """,
+                ctx.tenant_id,
+                user_ns,
+            )
+            return len(rows)
+
+    async def list_user_episodes(
+        self, ctx: PlatformTenantContext, limit: int = 50
+    ) -> list[EpisodicRecord]:
+        async with self._rls_tx(ctx) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT episode_id::text, session_id, namespace, author, content_text,
+                       created_at, custom_metadata
+                FROM episodic_memories
+                WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3
+                ORDER BY created_at DESC
+                LIMIT $4
+                """,
+                ctx.tenant_id,
+                ctx.app_name,
+                ctx.user_id,
+                limit,
+            )
+            return [self._hydrate_episode_row(ctx, dict(r)) for r in rows]
+
+    async def patch_episode_metadata(
+        self,
+        ctx: PlatformTenantContext,
+        episode_id: str,
+        metadata_patch: dict,
+    ) -> str | None:
+        async with self._rls_tx(ctx) as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE episodic_memories
+                SET custom_metadata = COALESCE(custom_metadata, '{}'::jsonb) || $3::jsonb
+                WHERE tenant_id = $1 AND episode_id = $2::uuid
+                RETURNING content_text
+                """,
+                ctx.tenant_id,
+                episode_id,
+                json.dumps(metadata_patch),
+            )
+            return str(row["content_text"]) if row else None

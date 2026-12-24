@@ -16,17 +16,37 @@ from .redis_unified import (
     RedisUnifiedAdapter,
 )
 
+# Explicit Hexagonal Per-Layer Adapter Aliases (Episodic, Semantic, Graph)
+PostgresEpisodicAdapter = PostgresPgVectorAdapter
+PostgresSemanticAdapter = PostgresPgVectorAdapter
+OpenSearchEpisodicAdapter = OpenSearchSeedAdapter
+OpenSearchSemanticAdapter = OpenSearchSeedAdapter
+RedisEpisodicAdapter = RedisEpisodicAndSeedAdapter
+RedisSemanticAdapter = RedisEpisodicAndSeedAdapter
+InMemoryEpisodicAdapter = InMemoryUnifiedAdapter
+InMemorySemanticAdapter = InMemoryUnifiedAdapter
+InMemoryGraphAdapter = InMemoryUnifiedAdapter
+
 __all__ = [
     "InMemoryUnifiedAdapter",
+    "InMemoryEpisodicAdapter",
+    "InMemorySemanticAdapter",
+    "InMemoryGraphAdapter",
     "PostgresPgVectorAdapter",
+    "PostgresEpisodicAdapter",
+    "PostgresSemanticAdapter",
     "PostgresGraphAdapter",
     "PostgresPlaybookAdapter",
     "PostgresUnifiedAdapter",
     "OpenSearchSeedAdapter",
+    "OpenSearchEpisodicAdapter",
+    "OpenSearchSemanticAdapter",
     "NeptuneOpenCypherAdapter",
     "Neo4jGraphAdapter",
     "RedisRegistryAdapter",
     "RedisEpisodicAndSeedAdapter",
+    "RedisEpisodicAdapter",
+    "RedisSemanticAdapter",
     "RedisGraphAdapter",
     "RedisPlaybookAndWorkingAdapter",
     "RedisUnifiedAdapter",

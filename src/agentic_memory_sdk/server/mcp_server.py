@@ -61,6 +61,11 @@ class MemoryMcpServerTools:
         "edit_working_memory_block",
         "list_user_memories",
         "get_memory_revisions",
+        "trigger_auto_dream",
+        "inspect_background_tasks",
+        "inspect_graph_facts",
+        "invalidate_graph_fact",
+        "inspect_ontology_overflow",
     ]
 
     RESOURCE_URIS: list[str] = [
@@ -68,6 +73,7 @@ class MemoryMcpServerTools:
         "memory://domains/packs",
         "memory://audit/ontology",
         "memory://apps/{tenant_id}/{app_name}/tbox",
+        "memory://tasks/status",
     ]
 
     PROMPT_NAMES: list[str] = [
@@ -161,22 +167,44 @@ class MemoryMcpServerTools:
         author: str = "agent",
         session_id: str = "mcp_session",
         extraction_mode: str | None = None,
+        segment_topically: bool = False,
+        extract_atomic_facts: bool = False,
+        background: bool = False,
     ) -> dict[str, Any]:
         """
         Triggers PII scrubbing, episodic vector indexing, TBox-constrained extraction
-        (or deferred Sleep-Time extraction when `extraction_mode='sleep_time'`),
+        (or deferred Sleep-Time extraction / non-blocking background task when `background=True`),
         two-bucket validation, and bi-temporal edge updates.
         """
         ev = Event(
             author=author,
             content=types.Content(role="user", parts=[types.Part.from_text(text=raw_payload)]),
         )
+        if background:
+            rec = await self.service.enqueue_events_to_memory(
+                app_name=app_name,
+                user_id=user_id,
+                events=[ev],
+                session_id=session_id,
+                extraction_mode=extraction_mode,
+                segment_topically=segment_topically,
+                extract_atomic_facts=extract_atomic_facts,
+            )
+            return {
+                "status": "queued",
+                "task_id": rec.task_id,
+                "app_name": app_name,
+                "session_id": session_id,
+                "extraction_mode": extraction_mode or "default",
+            }
         await self.service.add_events_to_memory(
             app_name=app_name,
             user_id=user_id,
             events=[ev],
             session_id=session_id,
             extraction_mode=extraction_mode,
+            segment_topically=segment_topically,
+            extract_atomic_facts=extract_atomic_facts,
         )
         return {
             "status": "committed",
@@ -193,6 +221,9 @@ class MemoryMcpServerTools:
         author: str = "user",
         session_id: str = "mcp_session",
         extraction_mode: str | None = None,
+        segment_topically: bool = False,
+        extract_atomic_facts: bool = False,
+        background: bool = False,
     ) -> dict[str, Any]:
         """Alias for `commit_episode` with `text` parameter."""
         return await self.commit_episode(
@@ -202,6 +233,9 @@ class MemoryMcpServerTools:
             author=author,
             session_id=session_id,
             extraction_mode=extraction_mode,
+            segment_topically=segment_topically,
+            extract_atomic_facts=extract_atomic_facts,
+            background=background,
         )
 
     async def ingest_document(
@@ -525,6 +559,90 @@ class MemoryMcpServerTools:
             app_name=app_name, user_id=user_id, limit=limit
         )
         return {"count": len(revs), "revisions": [r.model_dump() for r in revs]}
+
+    async def trigger_auto_dream(
+        self,
+        app_name: str | None = None,
+        wait: bool = True,
+    ) -> dict[str, Any]:
+        """Triggers or enqueues a 7-Stage Auto-Dreaming cognitive consolidation cycle via MCP."""
+        _enforce_mcp_tool_rbac("trigger_auto_dream")
+        if not wait:
+            rec = await self.service.enqueue_auto_dream(
+                app_name=app_name, triggered_by="mcp_async", registrar=self.registrar
+            )
+            return {"status": "queued", "task_id": rec.task_id, "task_type": rec.task_type}
+        rep = await self.service.background_tasks.run_dream_with_distributed_lock(
+            triggered_by="mcp_sync", app_name=app_name, registrar=self.registrar
+        )
+        return {"status": "completed", **rep.model_dump()}
+
+    async def inspect_background_tasks(
+        self,
+        app_name: str | None = None,
+        status: str | None = None,
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        """Inspects managed background task workers, queue depth, Auto-Dreaming telemetry, and recent jobs."""
+        _enforce_mcp_tool_rbac("inspect_background_tasks")
+        tasks = await self.service.background_tasks.list_tasks(
+            app_name=app_name, status=status, limit=limit
+        )
+        return {
+            "status_snapshot": self.service.background_tasks.status_snapshot(),
+            "tasks_count": len(tasks),
+            "tasks": [t.model_dump() for t in tasks],
+        }
+
+    async def inspect_graph_facts(
+        self,
+        app_name: str,
+        user_id: str = "inspector",
+        query: str = "",
+        as_of_timestamp: str | None = None,
+        include_historical: bool = False,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Lists active or point-in-time (`as_of_timestamp`) structured Tier-2 Bi-Temporal Knowledge Graph facts."""
+        _enforce_mcp_tool_rbac("inspect_graph_facts")
+        facts = await self.service.query_graph_facts(
+            app_name=app_name,
+            user_id=user_id,
+            query=query,
+            as_of_iso=as_of_timestamp,
+            include_historical=include_historical,
+            limit=limit,
+        )
+        return {"count": len(facts), "facts": [f.model_dump() for f in facts]}
+
+    async def invalidate_graph_fact(
+        self,
+        app_name: str,
+        source_name: str,
+        predicate: str,
+        target_name: str,
+        user_id: str = "steward",
+        reason: str = "Manual steward invalidation via MCP",
+    ) -> dict[str, Any]:
+        """Manually closes `t_invalid` on an erroneous active graph edge (requires ONTOLOGY_STEWARD)."""
+        _enforce_mcp_tool_rbac("invalidate_graph_fact")
+        return await self.service.invalidate_graph_fact(
+            app_name=app_name,
+            source_name=source_name,
+            predicate=predicate,
+            target_name=target_name,
+            user_id=user_id,
+            actor="mcp_steward",
+            reason=reason,
+        )
+
+    async def inspect_ontology_overflow(
+        self,
+        app_name: str,
+    ) -> dict[str, Any]:
+        """Inspects quarantined Bucket-2 candidate classes and predicates awaiting steward promotion."""
+        _enforce_mcp_tool_rbac("inspect_ontology_overflow")
+        return await self.service.inspect_app_ontology_overflow(app_name=app_name)
 
 
 def create_mcp_server(
@@ -878,6 +996,80 @@ def create_mcp_server(
         structured_output=True,
     )(tools.get_memory_revisions)
 
+    mcp.tool(
+        name="trigger_auto_dream",
+        title="Trigger 7-Stage Auto-Dreaming Consolidation Cycle",
+        description=(
+            "Runs or enqueues a 7-stage Auto-Dreaming consolidation cycle (Sleep-Time extraction, "
+            "outbox flush, TTL sweep, session compaction, implicit playbook synthesis from traces, "
+            "overflow consensus scan, and Layer-3 entity dossiers)."
+        ),
+        annotations=_ann(
+            "Trigger Auto-Dreaming Consolidation",
+            read_only=False,
+            destructive=False,
+            idempotent=True,
+            open_world=False,
+        ),
+        structured_output=True,
+    )(tools.trigger_auto_dream)
+
+    mcp.tool(
+        name="inspect_background_tasks",
+        title="Inspect Managed Background Tasks & Auto-Dreaming Status",
+        description="Inspect worker pool health, queue depth, last Auto-Dreaming report, and recent jobs.",
+        annotations=_ann(
+            "Inspect Background Tasks",
+            read_only=True,
+            destructive=False,
+            idempotent=True,
+            open_world=False,
+        ),
+        structured_output=True,
+    )(tools.inspect_background_tasks)
+
+    mcp.tool(
+        name="inspect_graph_facts",
+        title="Inspect Bi-Temporal Knowledge Graph Facts",
+        description="Query active or historical (`as_of_timestamp`) structured ontology graph facts.",
+        annotations=_ann(
+            "Inspect Graph Facts",
+            read_only=True,
+            destructive=False,
+            idempotent=True,
+            open_world=False,
+        ),
+        structured_output=True,
+    )(tools.inspect_graph_facts)
+
+    mcp.tool(
+        name="invalidate_graph_fact",
+        title="Invalidate Erroneous Active Graph Fact",
+        description="Closes `t_invalid` on an erroneous active graph edge and logs an immutable revision.",
+        annotations=_ann(
+            "Invalidate Graph Fact",
+            read_only=False,
+            destructive=True,
+            idempotent=True,
+            open_world=False,
+        ),
+        structured_output=True,
+    )(tools.invalidate_graph_fact)
+
+    mcp.tool(
+        name="inspect_ontology_overflow",
+        title="Inspect Bucket-2 Ontology Overflow Quarantine",
+        description="List novel candidate entity classes and relationships quarantined in `app:{tenant}:{app}`.",
+        annotations=_ann(
+            "Inspect Ontology Overflow",
+            read_only=True,
+            destructive=False,
+            idempotent=True,
+            open_world=False,
+        ),
+        structured_output=True,
+    )(tools.inspect_ontology_overflow)
+
     # -------------------------------------------------------------------------
     # 2. MCP RESOURCES (`resources/list`, `resources/templates/list`, `resources/read`)
     # -------------------------------------------------------------------------
@@ -948,6 +1140,16 @@ def create_mcp_server(
                 app_name=f"{tenant_id}:{app_name}"
             )
             return json.dumps(data.get("app_governance", data), indent=2)
+
+        @mcp.resource(
+            "memory://tasks/status",
+            name="background_tasks_and_dream_status",
+            title="Managed Background Tasks & Auto-Dreaming Status",
+            description="Live worker health, queue depth, Auto-Dreaming configuration, and last consolidation report.",
+            mime_type="application/json",
+        )
+        def resource_tasks_status() -> str:
+            return json.dumps(tools.service.background_tasks.status_snapshot(), indent=2)
 
     # -------------------------------------------------------------------------
     # 3. MCP PROMPTS (`prompts/list`, `prompts/get`)

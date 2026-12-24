@@ -727,7 +727,7 @@ async def test_hardened_entity_resolution_guard_multihop_outbox_and_mcp():
         adk_tools = get_adk_memory_tools(
             service, default_app_name="t1:sre_topology_agent", default_user_id="sre_1"
         )
-        assert len(adk_tools) == 2
+        assert len(adk_tools) == 7
         recall_res = await adk_tools[0](query="api-gateway-01")
         assert len(recall_res["memories"]) >= 1
     finally:
@@ -1538,13 +1538,14 @@ async def test_latest_mcp_protocol_2026_07_28_and_2025_11_25_streamable_http():
         assert meta_resp.status_code == 200
         meta_json = meta_resp.json()
         assert meta_json["protocol_version"] == "2026-07-28"
-        assert len(meta_json["tools"]) == 18
+        assert len(meta_json["tools"]) == 23
         assert "induce_domain_pack" in meta_json["tools"]
         assert "check_answerable" in meta_json["tools"]
         assert "certify_domain_pack" in meta_json["tools"]
         assert "edit_working_memory_block" in meta_json["tools"]
         assert "ingest_document" in meta_json["tools"]
-        assert len(meta_json["resources"]) == 4
+        assert "trigger_auto_dream" in meta_json["tools"]
+        assert len(meta_json["resources"]) == 5
         assert len(meta_json["prompts"]) == 2
 
         # 2. Verify 2025-11-25 Streamable HTTP tools/list + ToolAnnotations
@@ -1558,7 +1559,7 @@ async def test_latest_mcp_protocol_2026_07_28_and_2025_11_25_streamable_http():
         )
         assert r_tools.status_code == 200
         tools_list = r_tools.json()["result"]["tools"]
-        assert len(tools_list) == 18
+        assert len(tools_list) == 23
         by_name = {t["name"]: t for t in tools_list}
         assert by_name["recall_context"]["annotations"]["readOnlyHint"] is True
         assert by_name["recall_context"]["annotations"]["destructiveHint"] is False
@@ -2177,6 +2178,9 @@ async def test_langgraph_base_store_stategraph_nodes_tools_and_chat_history():
         "commit_memory_episode",
         "register_memory_playbook",
         "record_memory_decision_trace",
+        "ingest_memory_document",
+        "edit_working_memory_block",
+        "trigger_memory_dream",
     }
     pb_res = await lg_tools["register_memory_playbook"].ainvoke(
         {
@@ -2622,12 +2626,13 @@ async def test_v020_reconciliation_ttl_working_blocks_rbac_jwt_console_ui_and_me
         assert metrics_prom.status_code == 200
         assert "adk_memory_episodes_ingested_total" in metrics_prom.text
 
-        # Verify 18 MCP tools registered
+        # Verify 23 MCP tools registered
         mcp_list = await client.get("/v1/mcp/tools", headers={"X-API-Key": "admin-key-acme"})
         assert mcp_list.status_code == 200
-        assert len(mcp_list.json()["tools"]) == 18
+        assert len(mcp_list.json()["tools"]) == 23
         assert "edit_working_memory_block" in mcp_list.json()["tools"]
         assert "ingest_document" in mcp_list.json()["tools"]
+        assert "trigger_auto_dream" in mcp_list.json()["tools"]
 
 
 @pytest.mark.asyncio
@@ -4513,6 +4518,493 @@ async def test_opensearch_and_neptune_core_wiring_stack_presets_lifecycle_and_en
     assert len(purged_ids) == 3
     assert await aws_service.list_user_memories("t_aws:retail_concierge", "maya") == []
     assert fake_neptune.edges == []
+
+
+@pytest.mark.asyncio
+async def test_split_episodic_semantic_graph_adapters_auto_dreaming_bg_tasks_adk_plugin_and_langgraph_hooks(
+    monkeypatch,
+):
+    """
+    Adversarial verification of:
+      1. Independent Hexagonal Adapter Ports (`EpisodicStoreAdapter`, `SemanticStoreAdapter`,
+         `GraphStoreAdapter`, `PlaybookStoreAdapter`, `RegistryStoreAdapter`) running on
+         physically separate adapter instances (`split_episodic_and_semantic=True`) + env overrides.
+      2. App-Managed `BackgroundTaskManager` (bounded worker queue, `AuthPrincipal` tenant context
+         preservation across async jobs, exponential-backoff retry, dead-letter `/retry` replay,
+         and cross-tenant `403` isolation).
+      3. 7-Stage Auto-Dreaming Consolidation Engine (write-threshold reactive wake, Sleep-Time
+         deferred extraction, session compaction, Stage-5 implicit SOP Playbook synthesis from
+         recurring multi-step tool traces, Stage-6 Bucket-2 overflow auto-evolution, and Stage-7
+         Layer-3 semantic entity dossier re-embedding).
+      4. Native Zero-Boilerplate Google ADK `CompositeMemoryAdkPlugin` (`Runner(..., plugins=[...])`)
+         and Native LangGraph `create_langgraph_model_hooks` (`create_react_agent(..., pre_model_hook=..., post_model_hook=...)`)
+         + `LangGraphCompositeMemoryStore.abatch` batch coalescing.
+    """
+    import httpx
+    from agentic_memory_sdk import (
+        AppMemoryManifest,
+        AuthPolicyConfig,
+        AutoDreamConfig,
+        CompositeMemoryAdkPlugin,
+        CompositeMemoryService,
+        DeterministicHashEmbeddingAdapter,
+        DomainPackSpec,
+        EpisodicStoreAdapter,
+        ExtractedEntity,
+        ExtractedFact,
+        ExtractionMode,
+        ExtractionPayload,
+        GovernanceTier,
+        GraphStoreAdapter,
+        InMemoryEpisodicAdapter,
+        InMemoryGraphAdapter,
+        InMemorySemanticAdapter,
+        InMemoryUnifiedAdapter,
+        LangGraphCompositeMemoryStore,
+        MemoryRole,
+        PlatformOntologyRegistrar,
+        RelationRule,
+        RemoteCompositeMemoryService,
+        RuleBasedMockExtractorAdapter,
+        SemanticStoreAdapter,
+        create_langgraph_model_hooks,
+        create_memory_platform_app,
+        mint_hs256_jwt,
+    )
+    from agentic_memory_sdk.server.main import build_platform_service_from_env
+
+    # 1. Verify runtime Protocol conformance & env-based split (`ADK_EPISODIC_BACKEND != ADK_SEMANTIC_BACKEND`)
+    reg_store = InMemoryUnifiedAdapter()
+    ep_store = InMemoryEpisodicAdapter()
+    sem_store = InMemorySemanticAdapter()
+    graph_store = InMemoryGraphAdapter()
+    pb_store = InMemoryUnifiedAdapter()
+
+    assert isinstance(ep_store, EpisodicStoreAdapter)
+    assert isinstance(sem_store, SemanticStoreAdapter)
+    assert isinstance(graph_store, GraphStoreAdapter)
+    assert ep_store is not sem_store and sem_store is not graph_store
+
+    for k in (
+        "MEMORY_BACKEND",
+        "ADK_REGISTRY_BACKEND",
+        "ADK_EPISODIC_BACKEND",
+        "ADK_SEMANTIC_BACKEND",
+        "ADK_SEED_BACKEND",
+        "ADK_GRAPH_BACKEND",
+        "ADK_PLAYBOOK_BACKEND",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("ADK_REGISTRY_BACKEND", "memory")
+    monkeypatch.setenv("ADK_EPISODIC_BACKEND", "memory")
+    monkeypatch.setenv("ADK_SEMANTIC_BACKEND", "opensearch")
+    monkeypatch.setenv("OPENSEARCH_HOSTS", "https://os-semantic.internal:9200")
+    monkeypatch.setenv("ADK_GRAPH_BACKEND", "memory")
+    monkeypatch.setenv("ADK_PLAYBOOK_BACKEND", "memory")
+    split_env_svc, _ = build_platform_service_from_env()
+    assert split_env_svc.episodic_store is not split_env_svc.semantic_store
+    assert type(split_env_svc.semantic_store).__name__ == "OpenSearchSeedAdapter"
+
+    # 2. Build Modular Split Service with Auto-Dreaming & Background Task Supervisor
+    embedder = DeterministicHashEmbeddingAdapter(dim=64)
+    extractor = RuleBasedMockExtractorAdapter()
+    extractor.add_keyword_rule(
+        "ord-55100 is fulfilled by fc-chicago-01",
+        ExtractionPayload(
+            entities=[
+                ExtractedEntity(canonical_name="ORD-55100", entity_class="CustomerOrder", summary="Retail order ORD-55100"),
+                ExtractedEntity(canonical_name="FC-Chicago-01", entity_class="FulfillmentCenter", summary="Chicago fulfillment hub"),
+            ],
+            facts=[
+                ExtractedFact(
+                    source_entity="ORD-55100",
+                    source_class="CustomerOrder",
+                    predicate="FULFILLED_BY",
+                    target_entity="FC-Chicago-01",
+                    target_class="FulfillmentCenter",
+                    fact_summary="ORD-55100 is fulfilled by FC-Chicago-01",
+                    valid_from="2026-08-01T00:00:00Z",
+                )
+            ],
+        ),
+    )
+    extractor.add_keyword_rule(
+        "ord-55100 requires cold-chain-sensor-x9",
+        ExtractionPayload(
+            entities=[
+                ExtractedEntity(canonical_name="ORD-55100", entity_class="CustomerOrder", summary="Retail order ORD-55100"),
+                ExtractedEntity(
+                    canonical_name="Cold-Chain-Sensor-X9",
+                    entity_class="TelemetryProbe",
+                    summary="Sub-zero shipment probe",
+                    confidence=0.95,
+                ),
+            ],
+            facts=[
+                ExtractedFact(
+                    source_entity="ORD-55100",
+                    source_class="CustomerOrder",
+                    predicate="MONITORED_BY_PROBE",
+                    target_entity="Cold-Chain-Sensor-X9",
+                    target_class="TelemetryProbe",
+                    fact_summary="ORD-55100 monitored by Cold-Chain-Sensor-X9",
+                    confidence=0.94,
+                    valid_from="2026-08-02T00:00:00Z",
+                )
+            ],
+        ),
+    )
+
+    dream_cfg = AutoDreamConfig(
+        enabled=True,
+        interval_sec=60.0,
+        write_trigger_threshold=50,  # Explicit dream trigger tested deterministically below
+        min_episodes_to_compact=2,
+        synthesize_playbooks_from_traces=True,
+        min_trace_support_for_playbook=2,
+        auto_evolve_overflow=True,
+        auto_evolve_min_support=1,
+        auto_evolve_min_confidence=0.85,
+    )
+    service = CompositeMemoryService.from_modular_adapters(
+        registry_adapter=reg_store,
+        episodic_adapter=ep_store,
+        semantic_adapter=sem_store,
+        graph_adapter=graph_store,
+        playbook_adapter=pb_store,
+        embedding_adapter=embedder,
+        extractor_adapter=extractor,
+        default_tenant_id="t_mod",
+        auto_dream_config=dream_cfg,
+    )
+    registrar = PlatformOntologyRegistrar(reg_store)
+    registrar.register_domain_pack(
+        DomainPackSpec(
+            pack_id="retail_mod@1.0.0",
+            domain_name="retail_mod",
+            version="1.0.0",
+            classes={"CustomerOrder": "p:Object", "FulfillmentCenter": "p:SpatialLocation"},
+            relations={
+                "FULFILLED_BY": RelationRule(
+                    predicate="FULFILLED_BY",
+                    domain_class="CustomerOrder",
+                    range_class="FulfillmentCenter",
+                    is_functional=True,
+                )
+            },
+        )
+    )
+    await registrar.register_adk_app(
+        AppMemoryManifest(
+            tenant_id="t_mod",
+            app_name="retail_concierge",
+            governance_tier=GovernanceTier.TIER2_DOMAIN_SHARED,
+            subscribed_domain_packs=["retail_mod@1.0.0"],
+        )
+    )
+
+    jwt_secret = "modular-adapters-and-auto-dreaming-secret-key-2026"
+    auth_policy = AuthPolicyConfig(enabled=True, jwt_secret=jwt_secret)
+    app = create_memory_platform_app(
+        service=service,
+        registrar=registrar,
+        enable_auto_dream=True,
+        auth_policy=auth_policy,
+    )
+    await service.start_background_workers(enable_auto_dream=True)
+
+    agent_jwt = mint_hs256_jwt(
+        {"sub": "svc_retail", "tenant_id": "t_mod", "roles": [MemoryRole.AGENT.value]},
+        jwt_secret,
+    )
+    rival_jwt = mint_hs256_jwt(
+        {"sub": "svc_rival", "tenant_id": "t_rival", "roles": [MemoryRole.AGENT.value]},
+        jwt_secret,
+    )
+
+    try:
+        # 3. Test Managed Background Task Retry & Dead-Letter Replay
+        flaky_calls = {"n": 0}
+
+        async def _flaky_job():
+            flaky_calls["n"] += 1
+            if flaky_calls["n"] == 1:
+                raise RuntimeError("transient_network_blip")
+            return {"recovered_on_attempt": flaky_calls["n"]}
+
+        rec_flaky = await service.background_tasks.submit_job(
+            task_type="OUTBOX_FLUSH",
+            tenant_id="t_mod",
+            app_name="retail_concierge",
+            max_attempts=3,
+            runner_factory=_flaky_job,
+        )
+        hard_fail = {"should_fail": True}
+
+        async def _failing_job():
+            if hard_fail["should_fail"]:
+                raise RuntimeError("downstream_ outage")
+            return {"replayed": True}
+
+        rec_fail = await service.background_tasks.submit_job(
+            task_type="OUTBOX_FLUSH",
+            tenant_id="t_mod",
+            app_name="retail_concierge",
+            max_attempts=2,
+            runner_factory=_failing_job,
+        )
+        await service.drain_background_tasks()
+        assert rec_flaky.status == "SUCCEEDED" and rec_flaky.attempts == 2
+        assert rec_fail.status == "FAILED" and rec_fail.attempts == 2
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://memory.internal",
+        ) as http:
+            # Rival tenant MUST get 403 inspecting or retrying t_mod's background tasks!
+            assert (
+                await http.get(
+                    f"/v1/tasks/{rec_fail.task_id}",
+                    headers={"Authorization": f"Bearer {rival_jwt}"},
+                )
+            ).status_code == 403
+
+            # Fix downstream fault & replay failed task via `POST /v1/tasks/{task_id}/retry`
+            hard_fail["should_fail"] = False
+            retry_res = await http.post(
+                f"/v1/tasks/{rec_fail.task_id}/retry",
+                headers={"Authorization": f"Bearer {agent_jwt}"},
+            )
+            assert retry_res.status_code == 200
+            await service.drain_background_tasks()
+            assert rec_fail.status == "SUCCEEDED" and rec_fail.result == {"replayed": True}
+
+            remote = RemoteCompositeMemoryService(
+                base_url="http://memory.internal",
+                api_key=agent_jwt,
+                http_client=http,
+            )
+            topo = await remote.get_platform_topology()
+            assert topo["adapters"]["split_episodic_and_semantic"] is True
+
+            # 4. Native Google ADK `Runner` + `CompositeMemoryAdkPlugin` (Zero-Boilerplate Extraction!)
+            from google.adk.agents import LlmAgent
+            from google.adk.models.base_llm import BaseLlm
+            from google.adk.models.llm_response import LlmResponse
+            from google.adk.runners import Runner
+            from google.adk.sessions.in_memory_session_service import InMemorySessionService
+            from google.genai import types as genai_types
+
+            def lookup_order_hub(order_id: str) -> dict[str, str]:
+                """Look up fulfillment center for an order."""
+                return {"order_id": order_id, "hub": "FC-Chicago-01"}
+
+            def lock_carrier_slot(hub: str) -> dict[str, str]:
+                """Reserve carrier dock slot at a hub."""
+                return {"hub": hub, "slot": "DOCK-4B"}
+
+            seen_system_instructions: list[str] = []
+
+            class _ScriptedAdkLlm(BaseLlm):
+                model: str = "scripted-adk-llm"
+                step_counter: int = 0
+
+                async def generate_content_async(self, llm_request, stream: bool = False):
+                    sys_inst = str(getattr(llm_request.config, "system_instruction", "") or "")
+                    seen_system_instructions.append(sys_inst)
+                    self.step_counter += 1
+                    if self.step_counter == 1:
+                        yield LlmResponse(
+                            content=genai_types.Content(
+                                role="model",
+                                parts=[
+                                    genai_types.Part.from_function_call(
+                                        name="lookup_order_hub", args={"order_id": "ORD-55100"}
+                                    )
+                                ],
+                            )
+                        )
+                    elif self.step_counter == 2:
+                        yield LlmResponse(
+                            content=genai_types.Content(
+                                role="model",
+                                parts=[
+                                    genai_types.Part.from_function_call(
+                                        name="lock_carrier_slot", args={"hub": "FC-Chicago-01"}
+                                    )
+                                ],
+                            )
+                        )
+                    else:
+                        yield LlmResponse(
+                            content=genai_types.Content(
+                                role="model",
+                                parts=[
+                                    genai_types.Part.from_text(
+                                        text="Confirmed: ORD-55100 is fulfilled by FC-Chicago-01 at DOCK-4B."
+                                    )
+                                ],
+                            )
+                        )
+
+            adk_plugin = CompositeMemoryAdkPlugin(
+                remote,
+                default_app_name="t_mod:retail_concierge",
+                background_commit=True,
+            )
+            session_svc = InMemorySessionService()
+            await session_svc.create_session(
+                app_name="t_mod:retail_concierge", user_id="buyer_leo", session_id="adk_s1"
+            )
+            adk_agent = LlmAgent(
+                name="retail_concierge",
+                model=_ScriptedAdkLlm(),
+                tools=[lookup_order_hub, lock_carrier_slot],
+            )
+            runner = Runner(
+                app_name="t_mod:retail_concierge",
+                agent=adk_agent,
+                session_service=session_svc,
+                memory_service=remote,
+                plugins=[adk_plugin],
+            )
+            async for _ev_out in runner.run_async(
+                user_id="buyer_leo",
+                session_id="adk_s1",
+                new_message=genai_types.Content(
+                    role="user",
+                    parts=[genai_types.Part.from_text(text="ORD-55100 is fulfilled by FC-Chicago-01.")],
+                ),
+            ):
+                pass
+
+            assert len(adk_plugin.submitted_task_ids) >= 2  # queued turn + queued 2-step tool trace!
+            await service.drain_background_tasks()
+
+            # Verify physical hexagonal separation across the 3 adapters!
+            assert len(ep_store.episodes) >= 1 and len(ep_store.seeds) == 0
+            assert len(sem_store.seeds) >= 2 and len(sem_store.episodes) == 0
+            assert len(graph_store.edges) >= 1 and len(graph_store.episodes) == 0
+
+            # 5. Native LangGraph `create_react_agent` + `create_langgraph_model_hooks` + `BaseStore.abatch`
+            from langchain_core.language_models.chat_models import BaseChatModel
+            from langchain_core.messages import AIMessage, HumanMessage
+            from langchain_core.outputs import ChatGeneration, ChatResult
+            from langgraph.prebuilt import create_react_agent
+            from langgraph.store.base import PutOp
+
+            lg_seen_prompts: list[str] = []
+
+            class _ScriptedLangGraphChatModel(BaseChatModel):
+                call_idx: int = 0
+
+                @property
+                def _llm_type(self) -> str:
+                    return "scripted-lg"
+
+                def bind_tools(self, tools, **kwargs):
+                    return self
+
+                def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                    lg_seen_prompts.append(
+                        "\n".join(str(getattr(m, "content", "")) for m in messages)
+                    )
+                    self.call_idx += 1
+                    if self.call_idx == 1:
+                        msg = AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "id": "tc_1",
+                                    "name": "lookup_order_hub",
+                                    "args": {"order_id": "ORD-55100"},
+                                }
+                            ],
+                        )
+                    elif self.call_idx == 2:
+                        msg = AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "id": "tc_2",
+                                    "name": "lock_carrier_slot",
+                                    "args": {"hub": "FC-Chicago-01"},
+                                }
+                            ],
+                        )
+                    else:
+                        msg = AIMessage(
+                            content="ORD-55100 requires Cold-Chain-Sensor-X9 at FC-Chicago-01."
+                        )
+                    return ChatResult(generations=[ChatGeneration(message=msg)])
+
+            lg_store = LangGraphCompositeMemoryStore(
+                remote,
+                default_app_name="t_mod:retail_concierge",
+                default_user_id="buyer_leo",
+                extraction_mode=ExtractionMode.SLEEP_TIME,
+            )
+            # Coalesced `abatch` write of 2 Sleep-Time turns
+            await lg_store.abatch(
+                [
+                    PutOp(
+                        namespace=("t_mod:retail_concierge", "buyer_leo"),
+                        key="turn_a",
+                        value={"text": "ORD-55100 requires Cold-Chain-Sensor-X9.", "session_id": "lg_s1"},
+                    ),
+                    PutOp(
+                        namespace=("t_mod:retail_concierge", "buyer_leo"),
+                        key="turn_b",
+                        value={"text": "Buyer Leo requested sub-zero dock inspection.", "session_id": "lg_s1"},
+                    ),
+                ]
+            )
+
+            lg_hooks = create_langgraph_model_hooks(
+                remote,
+                default_app_name="t_mod:retail_concierge",
+                default_user_id="buyer_leo",
+                background_commit=True,
+            )
+            react_graph = create_react_agent(
+                _ScriptedLangGraphChatModel(),
+                tools=[lookup_order_hub, lock_carrier_slot],
+                store=lg_store,
+                pre_model_hook=lg_hooks.pre_model_hook,
+                post_model_hook=lg_hooks.post_model_hook,
+            )
+            await react_graph.ainvoke(
+                {"messages": [HumanMessage(content="Where is ORD-55100 fulfilled?")]},
+                config={"configurable": {"thread_id": "lg_thread_1"}},
+            )
+            # Verify `pre_model_hook` injected FC-Chicago-01 recalled from ADK's earlier turn!
+            assert any("FC-Chicago-01" in p for p in lg_seen_prompts)
+            await service.drain_background_tasks()
+
+            # 6. Trigger 7-Stage Auto-Dreaming Cycle via MCP `/v1/mcp/call` (`trigger_auto_dream`)
+            mcp_dream = await http.post(
+                "/v1/mcp/call",
+                headers={"Authorization": f"Bearer {agent_jwt}"},
+                json={
+                    "tool_name": "trigger_auto_dream",
+                    "arguments": {"app_name": "t_mod:retail_concierge", "wait": True},
+                },
+            )
+            assert mcp_dream.status_code == 200
+            dream_res = mcp_dream.json()["result"]
+            assert dream_res["sleep_time_extracted_batches"] >= 1
+            assert dream_res["summaries_created"] >= 1
+            assert dream_res["synthesized_playbooks"] >= 1  # Synthesized from ADK + LangGraph 2-step traces!
+            assert "t_mod:retail_concierge" in dream_res["auto_evolved_apps"]
+            assert dream_res["synthesized_entity_dossiers"] >= 1
+
+            # Verify `[AUTO_DREAM_SOP]` playbook exists in `pb_store` & `[Dossier: ...]` exists in `sem_store`!
+            pbs = await remote.list_playbooks("t_mod:retail_concierge", user_id="buyer_leo")
+            assert any("[AUTO_DREAM_SOP]" in p["trigger_intent"] for p in pbs["playbooks"])
+            assert any("[Dossier:" in s.summary for s in sem_store.seeds.values())
+    finally:
+        await service.stop_background_workers(drain=True)
+
 
 
 

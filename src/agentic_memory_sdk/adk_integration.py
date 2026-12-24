@@ -9,6 +9,19 @@ import httpx
 from .models import AppMemoryManifest, DomainPackSpec, ExtractionMode, ReasoningTraceStep
 from .service import BaseMemoryService, Event, MemoryEntry, SearchMemoryResponse, Session, types
 
+# Graceful ADK BasePlugin import so `CompositeMemoryAdkPlugin` is a real Google ADK `BasePlugin`
+try:
+    from google.adk.plugins.base_plugin import BasePlugin as _AdkPluginBase  # type: ignore
+except ImportError:
+
+    class _AdkPluginBase:  # type: ignore
+        def __init__(self, name: str = "composite_memory_plugin"):
+            self.name = name
+
+        async def close(self) -> None:
+            return None
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -164,6 +177,52 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         """Inspects transactional graph outbox status (`GET /v1/outbox/status`, requires global PLATFORM_ADMIN)."""
         return await self._request("GET", f"/v1/outbox/status?batch_size={batch_size}")
 
+    async def get_background_tasks_status(self) -> dict[str, Any]:
+        """Inspects app-managed background queue workers, outbox relay, and Auto-Dreaming status (`GET /v1/tasks/status`)."""
+        return await self._request("GET", "/v1/tasks/status")
+
+    async def list_background_tasks(
+        self,
+        *,
+        tenant_id: str | None = None,
+        app_name: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Lists tenant-scoped background jobs (`GET /v1/tasks`)."""
+        from urllib.parse import urlencode
+
+        params: dict[str, Any] = {"limit": limit}
+        if tenant_id:
+            params["tenant_id"] = tenant_id
+        if app_name:
+            params["app_name"] = app_name
+        if status:
+            params["status"] = status
+        return await self._request("GET", f"/v1/tasks?{urlencode(params)}")
+
+    async def get_background_task(self, task_id: str) -> dict[str, Any]:
+        """Fetches status and result of a specific managed background task (`GET /v1/tasks/{task_id}`)."""
+        return await self._request("GET", f"/v1/tasks/{task_id}")
+
+    async def retry_background_task(self, task_id: str) -> dict[str, Any]:
+        """Re-queues a failed background task (`POST /v1/tasks/{task_id}/retry`)."""
+        return await self._request("POST", f"/v1/tasks/{task_id}/retry")
+
+    async def trigger_auto_dream(
+        self,
+        *,
+        app_name: str | None = None,
+        tenant_id: str | None = None,
+        wait: bool = True,
+    ) -> dict[str, Any]:
+        """Triggers or enqueues a 7-Stage Auto-Dreaming consolidation cycle (`POST /v1/tasks/dream`)."""
+        return await self._request(
+            "POST",
+            "/v1/tasks/dream",
+            {"app_name": app_name, "tenant_id": tenant_id, "wait": wait},
+        )
+
     async def add_session_to_memory(self, session: Session) -> None:
         await self.add_events_to_memory(
             app_name=session.app_name,
@@ -184,7 +243,8 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         extraction_mode: ExtractionMode | str | None = None,
         segment_topically: bool = False,
         extract_atomic_facts: bool = False,
-    ) -> None:
+        background: bool = False,
+    ) -> dict[str, Any] | None:
         serialized_events = []
         for ev in events:
             if not getattr(ev, "content", None) or not getattr(ev.content, "parts", None):
@@ -198,14 +258,14 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                     }
                 )
         if not serialized_events:
-            return
+            return None
 
         mode_str = (
             extraction_mode.value
             if isinstance(extraction_mode, ExtractionMode)
             else extraction_mode
         )
-        await self._request(
+        return await self._request(
             "POST",
             "/v1/memory/events",
             {
@@ -218,7 +278,35 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "extraction_mode": mode_str,
                 "segment_topically": segment_topically,
                 "extract_atomic_facts": extract_atomic_facts,
+                "background": background,
             },
+        )
+
+    async def enqueue_events_to_memory(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        events: Sequence[Event],
+        session_id: str | None = None,
+        custom_metadata: dict[str, Any] | None = None,
+        defer_extraction: bool | None = None,
+        extraction_mode: ExtractionMode | str | None = None,
+        segment_topically: bool = False,
+        extract_atomic_facts: bool = False,
+    ) -> dict[str, Any] | None:
+        """Submits turn ingestion to the remote server's managed `BackgroundTaskManager` (`background=True`)."""
+        return await self.add_events_to_memory(
+            app_name=app_name,
+            user_id=user_id,
+            events=events,
+            session_id=session_id,
+            custom_metadata=custom_metadata,
+            defer_extraction=defer_extraction,
+            extraction_mode=extraction_mode,
+            segment_topically=segment_topically,
+            extract_atomic_facts=extract_atomic_facts,
+            background=True,
         )
 
     async def ingest_document(
@@ -367,6 +455,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         run_id: str,
         session_id: str,
         steps: Sequence[ReasoningTraceStep],
+        background: bool = False,
     ) -> dict[str, Any]:
         return await self._request(
             "POST",
@@ -377,7 +466,27 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "run_id": run_id,
                 "session_id": session_id,
                 "steps": [s.model_dump(mode="json") for s in steps],
+                "background": background,
             },
+        )
+
+    async def enqueue_decision_trace(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        run_id: str,
+        session_id: str,
+        steps: Sequence[ReasoningTraceStep],
+    ) -> dict[str, Any]:
+        """Submits Tier-3 decision trace persistence to the remote server's managed background queue."""
+        return await self.record_decision_trace(
+            app_name=app_name,
+            user_id=user_id,
+            run_id=run_id,
+            session_id=session_id,
+            steps=steps,
+            background=True,
         )
 
     async def register_playbook(
@@ -627,18 +736,367 @@ class RemoteCompositeMemoryService(BaseMemoryService):
 
 
 # ============================================================================
-# DROP-IN GOOGLE ADK CALLBACKS & EXPLICIT AGENT TOOLS
+# NATIVE GOOGLE ADK `BasePlugin`, LIFECYCLE CALLBACKS & EXPLICIT AGENT TOOLS
 # ============================================================================
+def _extract_adk_content_text(content: Any) -> str:
+    if content is None:
+        return ""
+    parts = getattr(content, "parts", None) or []
+    texts = [str(p.text) for p in parts if getattr(p, "text", None)]
+    return "\n".join(texts).strip()
+
+
+class CompositeMemoryAdkPlugin(_AdkPluginBase):
+    """
+    Zero-Boilerplate Native Google ADK `BasePlugin` (`Runner(..., plugins=[CompositeMemoryAdkPlugin(...)])`).
+
+    Automatically orchestrates the complete 3-Tier Composite Memory lifecycle across every ADK turn:
+      1. **`before_model_callback`**: Extracts the active user query, executes 3-tier hybrid recall
+         (Working Memory Blocks + Procedural Playbooks + 2-Hop Bi-Temporal Graph + Dual-Fidelity
+         Episodic / Iterative Policy) once per invocation, injects grounded context via
+         `llm_request.append_instructions([...])`, and writes `state["composite_memory_context"]`.
+      2. **`after_tool_callback`**: Captures every ADK tool execution (`tool.name`, args, result)
+         into an invocation-scoped `ReasoningTraceStep` trajectory (enabling Stage-5 Procedural
+         Auto-Dreaming to synthesize reusable SOP playbooks automatically).
+      3. **`after_run_callback` / `after_agent_callback`**: Slices only newly appended `session.events`
+         since the last commit cursor and submits turn ingestion + captured tool traces to the
+         app-managed `BackgroundTaskManager` (`background_commit=True`) or commits inline
+         (`background_commit=False`).
+    """
+
+    def __init__(
+        self,
+        memory_service: Any,
+        *,
+        name: str = "composite_memory_plugin",
+        default_app_name: str | None = None,
+        default_user_id: str = "default_user",
+        auto_recall: bool = True,
+        auto_commit: bool = True,
+        auto_record_tool_traces: bool = True,
+        background_commit: bool = True,
+        extraction_mode: ExtractionMode | str | None = None,
+        segment_topically: bool = False,
+        extract_atomic_facts: bool = False,
+        retrieval_strategy: str = "harmonic_rrf",
+        max_hops: int = 2,
+        decompose_query: bool = False,
+        hydrate_parent_segments: bool = False,
+        drain_on_close: bool = True,
+    ):
+        super().__init__(name=name)
+        self.memory_service = memory_service
+        self.default_app_name = default_app_name
+        self.default_user_id = default_user_id
+        self.auto_recall = auto_recall
+        self.auto_commit = auto_commit
+        self.auto_record_tool_traces = auto_record_tool_traces
+        self.background_commit = background_commit
+        self.extraction_mode = extraction_mode
+        self.segment_topically = segment_topically
+        self.extract_atomic_facts = extract_atomic_facts
+        self.retrieval_strategy = retrieval_strategy
+        self.max_hops = max_hops
+        self.decompose_query = decompose_query
+        self.hydrate_parent_segments = hydrate_parent_segments
+        self.drain_on_close = drain_on_close
+
+        self._recalled_invocations: set[str] = set()
+        self._committed_invocations: set[str] = set()
+        self._session_event_cursors: dict[tuple[str, str, str], int] = {}
+        self._invocation_trace_steps: dict[str, list[ReasoningTraceStep]] = {}
+        self.submitted_task_ids: list[str] = []
+
+    def _resolve_ids(self, ctx_obj: Any) -> tuple[str, str, str, str]:
+        session = getattr(ctx_obj, "session", None)
+        raw_app = (
+            self.default_app_name
+            or getattr(session, "app_name", None)
+            or getattr(ctx_obj, "agent_name", None)
+            or "adk_agent"
+        )
+        user_id = str(
+            getattr(ctx_obj, "user_id", None)
+            or getattr(session, "user_id", None)
+            or self.default_user_id
+        )
+        session_id = str(getattr(session, "id", None) or "adk_session")
+        inv_id = str(
+            getattr(ctx_obj, "invocation_id", None)
+            or getattr(ctx_obj, "run_id", None)
+            or f"inv_{session_id}_{len(getattr(session, 'events', []) or [])}"
+        )
+        return str(raw_app), user_id, session_id, inv_id
+
+    async def before_model_callback(
+        self, *, callback_context: Any, llm_request: Any
+    ) -> Any:
+        if not self.auto_recall:
+            return None
+        app_name, user_id, _session_id, inv_id = self._resolve_ids(callback_context)
+        if inv_id in self._recalled_invocations:
+            return None
+
+        query = _extract_adk_content_text(getattr(callback_context, "user_content", None))
+        if not query:
+            for c in reversed(getattr(llm_request, "contents", None) or []):
+                if getattr(c, "role", "user") == "user":
+                    query = _extract_adk_content_text(c)
+                    if query:
+                        break
+        if not query:
+            return None
+
+        self._recalled_invocations.add(inv_id)
+        if len(self._recalled_invocations) > 1000:
+            self._recalled_invocations.clear()
+            self._recalled_invocations.add(inv_id)
+
+        resp = await self.memory_service.search_memory(
+            app_name=app_name,
+            user_id=user_id,
+            query=query,
+            max_hops=self.max_hops,
+            retrieval_strategy=self.retrieval_strategy,
+            decompose_query=self.decompose_query,
+            hydrate_parent_segments=self.hydrate_parent_segments,
+        )
+        blocks: list[str] = []
+        for m in resp.memories:
+            txt = _extract_adk_content_text(getattr(m, "content", None))
+            if txt:
+                blocks.append(txt)
+        combined = "\n\n".join(blocks)
+        state = getattr(callback_context, "state", None)
+        if state is not None and hasattr(state, "__setitem__"):
+            state["composite_memory_context"] = combined
+
+        if combined and hasattr(llm_request, "append_instructions"):
+            llm_request.append_instructions(
+                [
+                    "Ground your response in the following 3-Tier Composite Memory context "
+                    "(Working Memory + Procedural Playbooks + Bi-Temporal Knowledge Graph + Episodic Memory):\n"
+                    f"{combined}"
+                ]
+            )
+        return None
+
+    async def after_tool_callback(
+        self,
+        *,
+        tool: Any,
+        tool_args: dict[str, Any],
+        tool_context: Any,
+        result: Any,
+    ) -> dict[str, Any] | None:
+        if not self.auto_record_tool_traces:
+            return None
+        import json
+
+        _app, _uid, _sid, inv_id = self._resolve_ids(tool_context)
+        steps = self._invocation_trace_steps.setdefault(inv_id, [])
+        tool_name = str(getattr(tool, "name", None) or getattr(tool, "__name__", None) or tool)
+        try:
+            in_sum = json.dumps(tool_args, default=str)[:300]
+        except Exception:
+            in_sum = str(tool_args)[:300]
+        try:
+            out_sum = json.dumps(result, default=str)[:300]
+        except Exception:
+            out_sum = str(result)[:300]
+        steps.append(
+            ReasoningTraceStep(
+                step_index=len(steps) + 1,
+                tool_name=tool_name,
+                tool_input_summary=in_sum,
+                tool_output_summary=out_sum,
+                touched_vertex_ids=[],
+            )
+        )
+        return None
+
+    async def _commit_from_context(self, ctx_obj: Any) -> None:
+        if not self.auto_commit:
+            return
+        app_name, user_id, session_id, inv_id = self._resolve_ids(ctx_obj)
+        if inv_id in self._committed_invocations:
+            return
+
+        session = getattr(ctx_obj, "session", None)
+        all_events = list(getattr(session, "events", None) or [])
+        cursor_key = (app_name, user_id, session_id)
+        prev_idx = self._session_event_cursors.get(cursor_key, 0)
+        if prev_idx > len(all_events):
+            prev_idx = 0
+        delta_events = [
+            ev
+            for ev in all_events[prev_idx:]
+            if _extract_adk_content_text(getattr(ev, "content", None))
+        ]
+        user_content = getattr(ctx_obj, "user_content", None)
+        if not delta_events and user_content is not None and _extract_adk_content_text(user_content):
+            delta_events = [Event(author="user", content=user_content)]
+
+        self._session_event_cursors[cursor_key] = len(all_events)
+        self._committed_invocations.add(inv_id)
+        trace_steps = self._invocation_trace_steps.pop(inv_id, [])
+
+        if delta_events:
+            if self.background_commit and hasattr(
+                self.memory_service, "enqueue_events_to_memory"
+            ):
+                rec = await self.memory_service.enqueue_events_to_memory(
+                    app_name=app_name,
+                    user_id=user_id,
+                    events=delta_events,
+                    session_id=session_id,
+                    extraction_mode=self.extraction_mode,
+                    segment_topically=self.segment_topically,
+                    extract_atomic_facts=self.extract_atomic_facts,
+                )
+                task_id = (
+                    rec.get("task_id")
+                    if isinstance(rec, dict)
+                    else getattr(rec, "task_id", None)
+                )
+                if task_id:
+                    self.submitted_task_ids.append(str(task_id))
+            else:
+                await self.memory_service.add_events_to_memory(
+                    app_name=app_name,
+                    user_id=user_id,
+                    events=delta_events,
+                    session_id=session_id,
+                    extraction_mode=self.extraction_mode,
+                    segment_topically=self.segment_topically,
+                    extract_atomic_facts=self.extract_atomic_facts,
+                )
+
+        if trace_steps:
+            if self.background_commit and hasattr(
+                self.memory_service, "enqueue_decision_trace"
+            ):
+                rec_tr = await self.memory_service.enqueue_decision_trace(
+                    app_name=app_name,
+                    user_id=user_id,
+                    run_id=inv_id,
+                    session_id=session_id,
+                    steps=trace_steps,
+                )
+                task_id = (
+                    rec_tr.get("task_id")
+                    if isinstance(rec_tr, dict)
+                    else getattr(rec_tr, "task_id", None)
+                )
+                if task_id:
+                    self.submitted_task_ids.append(str(task_id))
+            elif hasattr(self.memory_service, "record_decision_trace"):
+                await self.memory_service.record_decision_trace(
+                    app_name=app_name,
+                    user_id=user_id,
+                    run_id=inv_id,
+                    session_id=session_id,
+                    steps=trace_steps,
+                )
+
+    async def after_run_callback(self, *, invocation_context: Any) -> None:
+        await self._commit_from_context(invocation_context)
+        return None
+
+    async def after_agent_callback(
+        self, *, agent: Any = None, callback_context: Any
+    ) -> Any:
+        _ = agent
+        await self._commit_from_context(callback_context)
+        return None
+
+    async def close(self) -> None:
+        if self.drain_on_close and hasattr(
+            self.memory_service, "drain_background_tasks"
+        ):
+            await self.memory_service.drain_background_tasks(timeout_sec=10.0)
+
+
+def create_adk_memory_callbacks(
+    memory_service: Any,
+    *,
+    default_app_name: str | None = None,
+    default_user_id: str = "default_user",
+    background_commit: bool = True,
+    extraction_mode: ExtractionMode | str | None = None,
+    segment_topically: bool = False,
+    extract_atomic_facts: bool = False,
+    retrieval_strategy: str = "harmonic_rrf",
+) -> dict[str, Any]:
+    """
+    Returns ready-to-unpack `LlmAgent` callbacks (`LlmAgent(..., **create_adk_memory_callbacks(service))`)
+    backed by `CompositeMemoryAdkPlugin`.
+    """
+    plugin = CompositeMemoryAdkPlugin(
+        memory_service,
+        default_app_name=default_app_name,
+        default_user_id=default_user_id,
+        background_commit=background_commit,
+        extraction_mode=extraction_mode,
+        segment_topically=segment_topically,
+        extract_atomic_facts=extract_atomic_facts,
+        retrieval_strategy=retrieval_strategy,
+    )
+
+    async def _before_model(callback_context: Any, llm_request: Any) -> Any:
+        return await plugin.before_model_callback(
+            callback_context=callback_context, llm_request=llm_request
+        )
+
+    async def _after_tool(
+        tool: Any, tool_args: dict[str, Any], tool_context: Any, tool_response: Any
+    ) -> Any:
+        return await plugin.after_tool_callback(
+            tool=tool,
+            tool_args=tool_args,
+            tool_context=tool_context,
+            result=tool_response,
+        )
+
+    async def _after_agent(callback_context: Any) -> Any:
+        return await plugin.after_agent_callback(callback_context=callback_context)
+
+    return {
+        "before_model_callback": _before_model,
+        "after_tool_callback": _after_tool,
+        "after_agent_callback": _after_agent,
+    }
+
+
 async def non_blocking_memory_commit_callback(callback_context: Any) -> None:
     """
     Google ADK `after_agent_callback`.
-    Commits the latest user + agent turn delta asynchronously off the critical user response path.
+    Commits the latest user + agent turn delta via the managed `BackgroundTaskManager`
+    when available (falling back to `callback_context.add_events_to_memory`).
     """
     session = getattr(callback_context, "session", None)
     if not session or not getattr(session, "events", None):
         return None
     recent_events = session.events[-2:]
-    if recent_events and hasattr(callback_context, "add_events_to_memory"):
+    if not recent_events:
+        return None
+
+    inv_ctx = (
+        callback_context.get_invocation_context()
+        if hasattr(callback_context, "get_invocation_context")
+        else getattr(callback_context, "_invocation_context", None)
+    )
+    mem_svc = getattr(inv_ctx, "memory_service", None) if inv_ctx is not None else None
+    if mem_svc is not None and hasattr(mem_svc, "enqueue_events_to_memory"):
+        await mem_svc.enqueue_events_to_memory(
+            app_name=getattr(session, "app_name", "adk_agent"),
+            user_id=getattr(session, "user_id", "default_user"),
+            events=recent_events,
+            session_id=getattr(session, "id", "default_session"),
+        )
+        return None
+
+    if hasattr(callback_context, "add_events_to_memory"):
         asyncio.create_task(callback_context.add_events_to_memory(events=recent_events))
     return None
 
@@ -650,23 +1108,26 @@ def get_adk_memory_tools(
 ) -> list[Any]:
     """
     Returns ready-to-attach Google ADK tool functions (`recall_memory_context`,
-    `commit_memory_episode`, `record_agent_decision_trace`) backed by either
-    `RemoteCompositeMemoryService` (no DB credentials needed) or in-process `CompositeMemoryService`.
-    Can be added alongside `PreloadMemoryTool()` in `LlmAgent(tools=[...])`.
+    `commit_memory_episode`, `check_memory_answerable`, `ingest_memory_document`,
+    `edit_working_memory_block`, `record_agent_decision_trace`, `trigger_memory_dream`)
+    backed by either `RemoteCompositeMemoryService` or in-process `CompositeMemoryService`.
     """
+    import uuid
 
     async def recall_memory_context(
         query: str,
         as_of_timestamp: str | None = None,
+        retrieval_strategy: str = "harmonic_rrf",
         app_name: str = default_app_name,
         user_id: str = default_user_id,
     ) -> dict[str, Any]:
-        """Search composite memory (Bi-Temporal Knowledge Graph + Episodic Memory), optionally at a historical point in time (`as_of_timestamp`)."""
+        """Search 3-Tier Composite Memory (Playbooks + Bi-Temporal Knowledge Graph + Episodic Memory), optionally at a historical timestamp."""
         resp = await memory_service.search_memory(  # type: ignore[attr-defined]
             app_name=app_name,
             user_id=user_id,
             query=query,
             as_of_iso=as_of_timestamp,
+            retrieval_strategy=retrieval_strategy,
         )
         blocks = []
         for m in resp.memories:
@@ -679,16 +1140,23 @@ def get_adk_memory_tools(
 
     async def commit_memory_episode(
         fact_or_observation: str,
+        background: bool = False,
         app_name: str = default_app_name,
         user_id: str = default_user_id,
     ) -> dict[str, Any]:
-        """Explicitly commit an important observation or domain fact into Episodic Memory and the Bi-Temporal Knowledge Graph."""
+        """Explicitly commit an important observation or domain fact into Episodic, Semantic, and Bi-Temporal Graph Memory."""
         ev = Event(
             author="agent",
             content=types.Content(
                 role="user", parts=[types.Part.from_text(text=fact_or_observation)]
             ),
         )
+        if background and hasattr(memory_service, "enqueue_events_to_memory"):
+            rec = await getattr(memory_service, "enqueue_events_to_memory")(
+                app_name=app_name, user_id=user_id, events=[ev]
+            )
+            tid = rec.get("task_id") if isinstance(rec, dict) else getattr(rec, "task_id", None)
+            return {"status": "queued", "task_id": tid, "app_name": app_name}
         await memory_service.add_events_to_memory(  # type: ignore[attr-defined]
             app_name=app_name,
             user_id=user_id,
@@ -696,4 +1164,103 @@ def get_adk_memory_tools(
         )
         return {"status": "committed", "app_name": app_name}
 
-    return [recall_memory_context, commit_memory_episode]
+    async def check_memory_answerable(
+        query: str,
+        as_of_timestamp: str | None = None,
+        app_name: str = default_app_name,
+        user_id: str = default_user_id,
+    ) -> dict[str, Any]:
+        """Pre-flight check verifying whether governed ontology and 3-tier memory cover the concepts in `query`."""
+        return await getattr(memory_service, "check_answerable")(
+            app_name=app_name,
+            user_id=user_id,
+            query=query,
+            as_of_iso=as_of_timestamp,
+        )
+
+    async def ingest_memory_document(
+        document_title: str,
+        content: str,
+        filename: str = "document.md",
+        app_name: str = default_app_name,
+        user_id: str = default_user_id,
+    ) -> dict[str, Any]:
+        """Ingest a structured document or Markdown SOP runbook into Episodic Memory, Ontology Graph, and Procedural Playbooks."""
+        res = await getattr(memory_service, "ingest_document")(
+            app_name=app_name,
+            user_id=user_id,
+            document_title=document_title,
+            content=content,
+            filename=filename,
+        )
+        return res if isinstance(res, dict) else res.model_dump()
+
+    async def edit_working_memory_block(
+        label: str,
+        value: str,
+        mode: str = "replace",
+        app_name: str = default_app_name,
+        user_id: str = default_user_id,
+    ) -> dict[str, Any]:
+        """Pin, replace, or append a persistent Core Working Memory scratchpad block (`label` -> `value`)."""
+        if hasattr(memory_service, "async_upsert_working_memory_block"):
+            blk = await getattr(memory_service, "async_upsert_working_memory_block")(
+                app_name=app_name, user_id=user_id, label=label, value=value, mode=mode
+            )
+            return blk.model_dump()
+        return await getattr(memory_service, "upsert_working_memory_block")(
+            app_name=app_name, user_id=user_id, label=label, value=value, mode=mode
+        )
+
+    async def record_agent_decision_trace(
+        tool_name: str,
+        input_summary: str,
+        output_summary: str,
+        app_name: str = default_app_name,
+        user_id: str = default_user_id,
+    ) -> dict[str, Any]:
+        """Record a Tier-3 procedural tool execution trace step."""
+        run_id = f"adk_trace_{uuid.uuid4().hex[:10]}"
+        step = ReasoningTraceStep(
+            step_index=1,
+            tool_name=tool_name,
+            tool_input_summary=input_summary,
+            tool_output_summary=output_summary,
+        )
+        await getattr(memory_service, "record_decision_trace")(
+            app_name=app_name,
+            user_id=user_id,
+            run_id=run_id,
+            session_id="adk_tool_session",
+            steps=[step],
+        )
+        return {"status": "recorded", "run_id": run_id}
+
+    async def trigger_memory_dream(
+        wait: bool = False,
+        app_name: str = default_app_name,
+    ) -> dict[str, Any]:
+        """Trigger or enqueue an Auto-Dreaming cognitive consolidation cycle for this app."""
+        if hasattr(memory_service, "trigger_auto_dream"):
+            return await getattr(memory_service, "trigger_auto_dream")(
+                app_name=app_name, wait=wait
+            )
+        if wait:
+            rep = await getattr(memory_service, "run_auto_dream_cycle")(
+                triggered_by="adk_tool", app_name=app_name
+            )
+            return rep.model_dump()
+        rec = await getattr(memory_service, "enqueue_auto_dream")(
+            app_name=app_name, triggered_by="adk_tool"
+        )
+        return rec.model_dump()
+
+    return [
+        recall_memory_context,
+        commit_memory_episode,
+        check_memory_answerable,
+        ingest_memory_document,
+        edit_working_memory_block,
+        record_agent_decision_trace,
+        trigger_memory_dream,
+    ]

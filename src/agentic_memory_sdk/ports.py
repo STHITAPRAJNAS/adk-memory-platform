@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Protocol, Sequence, runtime_checkable
+from typing import Any, Protocol, Sequence, runtime_checkable
 
 from .models import (
     CompiledTBox,
@@ -35,11 +35,15 @@ class RegistryStoreAdapter(Protocol):
 
 
 @runtime_checkable
-class EpisodicAndSeedStoreAdapter(Protocol):
+class EpisodicStoreAdapter(Protocol):
     """
-    Port for Tier 1 Episodic Storage, Tier 2 Hybrid RRF Seeding / Entity Resolution,
-    and the Transactional Outbox.
-    Implementations: PostgresPgVectorAdapter, OpenSearchSeedAdapter, InMemoryUnifiedAdapter.
+    Hexagonal Port for Tier 1 Episodic Memory, Dual-Fidelity Cue Anchors,
+    Cognitive Reconciliation Lifecycle, and the Transactional Outbox.
+    Implementations:
+      - `PostgresPgVectorAdapter` (`PostgresEpisodicAdapter`)
+      - `OpenSearchSeedAdapter` (`OpenSearchEpisodicAdapter`)
+      - `RedisEpisodicAndSeedAdapter` (`RedisEpisodicAdapter`)
+      - `InMemoryUnifiedAdapter` (`InMemoryEpisodicAdapter`)
     """
 
     async def commit_episodes_and_outbox(
@@ -48,6 +52,45 @@ class EpisodicAndSeedStoreAdapter(Protocol):
         episodes: Sequence[EpisodicRecord],
         vertex_upserts: Sequence[GraphVertexUpsert],
         outbox_op: OutboxOperation | None,
+    ) -> None: ...
+
+    async def search_episodes(
+        self,
+        ctx: PlatformTenantContext,
+        query_embedding: list[float],
+        limit: int = 4,
+    ) -> list[EpisodicRecord]: ...
+
+    async def fetch_pending_outbox(self, batch_size: int = 25) -> list[OutboxOperation]: ...
+
+    async def mark_outbox_processed(self, outbox_id: str) -> None: ...
+
+    async def mark_outbox_failed(self, outbox_id: str, error_msg: str) -> None: ...
+
+    async def purge_user_data(self, ctx: PlatformTenantContext) -> list[str]:
+        """Deletes user episodes/cues and returns purged episode_ids for graph lineage cleanup."""
+        ...
+
+
+@runtime_checkable
+class SemanticStoreAdapter(Protocol):
+    """
+    Hexagonal Port for Tier 2 Semantic Concept/Entity Vector+Lexical Index,
+    Entity Resolution Guard (`resolve_existing_vertex_id`), Hybrid RRF Seeding
+    (`hybrid_seed_search`), and Layer-3 Semantic Entity Dossiers.
+    Can be wired independently from `EpisodicStoreAdapter` and `GraphStoreAdapter`
+    (e.g., PostgreSQL Episodic + OpenSearch Semantic + Amazon Neptune / Neo4j Graph).
+    Implementations:
+      - `PostgresPgVectorAdapter` (`PostgresSemanticAdapter`)
+      - `OpenSearchSeedAdapter` (`OpenSearchSemanticAdapter`)
+      - `RedisEpisodicAndSeedAdapter` (`RedisSemanticAdapter`)
+      - `InMemoryUnifiedAdapter` (`InMemorySemanticAdapter`)
+    """
+
+    async def upsert_semantic_seeds(
+        self,
+        ctx: PlatformTenantContext,
+        vertex_upserts: Sequence[GraphVertexUpsert],
     ) -> None: ...
 
     async def resolve_existing_vertex_id(
@@ -67,29 +110,45 @@ class EpisodicAndSeedStoreAdapter(Protocol):
         limit: int = 8,
     ) -> list[GraphVertexUpsert]: ...
 
-    async def search_episodes(
+    async def list_namespace_seeds(
         self,
         ctx: PlatformTenantContext,
-        query_embedding: list[float],
-        limit: int = 4,
-    ) -> list[EpisodicRecord]: ...
+        namespace: str,
+        limit: int = 200,
+    ) -> list[GraphVertexUpsert]: ...
 
-    async def fetch_pending_outbox(self, batch_size: int = 25) -> list[OutboxOperation]: ...
+    async def update_seed_dossier(
+        self,
+        tenant_id: str,
+        vertex_id: str,
+        dossier_summary: str,
+        embedding: list[float] | None = None,
+    ) -> bool: ...
 
-    async def mark_outbox_processed(self, outbox_id: str) -> None: ...
+    async def purge_user_semantic_seeds(self, ctx: PlatformTenantContext) -> int: ...
 
-    async def mark_outbox_failed(self, outbox_id: str, error_msg: str) -> None: ...
 
-    async def purge_user_data(self, ctx: PlatformTenantContext) -> list[str]:
-        """Deletes user episodes and returns purged episode_ids for graph lineage cleanup."""
-        ...
+@runtime_checkable
+class EpisodicAndSeedStoreAdapter(EpisodicStoreAdapter, SemanticStoreAdapter, Protocol):
+    """
+    Backwards-compatible composite port for unified adapters that implement both
+    `EpisodicStoreAdapter` and `SemanticStoreAdapter` on a single storage engine.
+    """
+
+    pass
 
 
 @runtime_checkable
 class GraphStoreAdapter(Protocol):
     """
-    Port for Tier 2 Bi-Temporal Semantic Graph & Tier 3 Procedural Reasoning Traces.
-    Implementations: NeptuneOpenCypherAdapter, Neo4jGraphAdapter, InMemoryUnifiedAdapter.
+    Hexagonal Port for Tier 2 Bi-Temporal Knowledge Graph (`t_valid`, `t_invalid`)
+    & Tier 3 Procedural Reasoning Traces (`AgentRun -> ToolCall -> Entity`).
+    Implementations:
+      - `NeptuneOpenCypherAdapter` (Amazon Neptune)
+      - `Neo4jGraphAdapter` (Neo4j Enterprise / Aura / Community)
+      - `PostgresGraphAdapter` (PostgreSQL Bi-Temporal Relational Graph)
+      - `RedisGraphAdapter` (Redis Low-Latency Bi-Temporal Graph)
+      - `InMemoryUnifiedAdapter` (`InMemoryGraphAdapter`)
     """
 
     async def upsert_vertices_and_bitemporal_edges(
@@ -124,7 +183,7 @@ class GraphStoreAdapter(Protocol):
 @runtime_checkable
 class PlaybookStoreAdapter(Protocol):
     """
-    Port for Tier 3 Procedural Playbook Caching & Semantic Workflow Recall.
+    Hexagonal Port for Tier 3 Procedural Playbook Caching & Semantic Workflow Recall.
     Implementations:
       - `RedisPlaybookAndWorkingAdapter` (Redis / ElastiCache / MemoryDB / Azure Managed Redis)
       - `PostgresPlaybookAdapter` (PostgreSQL + pgvector)
@@ -145,15 +204,28 @@ class PlaybookStoreAdapter(Protocol):
 
 @runtime_checkable
 class EmbeddingAdapter(Protocol):
-    """Port for generating dense vector embeddings."""
+    """Hexagonal Port for generating dense vector embeddings."""
 
     async def embed(self, text: str) -> list[float]: ...
 
 
 @runtime_checkable
 class OntologyExtractorAdapter(Protocol):
-    """Port for TBox-constrained LLM extraction."""
+    """Hexagonal Port for TBox-constrained LLM / hybrid ontology extraction."""
 
     async def extract(
         self, transcript: str, tbox: CompiledTBox
     ) -> ExtractionPayload: ...
+
+
+__all__ = [
+    "RegistryStoreAdapter",
+    "EpisodicStoreAdapter",
+    "SemanticStoreAdapter",
+    "EpisodicAndSeedStoreAdapter",
+    "GraphStoreAdapter",
+    "PlaybookStoreAdapter",
+    "EmbeddingAdapter",
+    "OntologyExtractorAdapter",
+    "Any",
+]

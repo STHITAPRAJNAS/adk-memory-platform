@@ -67,6 +67,7 @@ class IngestEventsRequest(BaseModel):
     defer_extraction: bool | None = None
     segment_topically: bool = False
     extract_atomic_facts: bool = False
+    background: bool = False
 
 
 class IngestDocumentRequest(BaseModel):
@@ -81,6 +82,7 @@ class IngestDocumentRequest(BaseModel):
     extract_ontology: bool = True
     register_playbooks: bool = True
     share_playbooks_in_domain: bool = True
+    background: bool = False
 
 
 class SearchMemoryRequest(BaseModel):
@@ -103,6 +105,22 @@ class RecordTraceRequest(BaseModel):
     run_id: str
     session_id: str
     steps: list[ReasoningTraceStep]
+    background: bool = False
+
+
+class TriggerAutoDreamRequest(BaseModel):
+    app_name: str | None = Field(
+        None,
+        description="Optional `tenant:app_name` or `app_name` filter; consolidates all apps in caller's tenant when omitted.",
+    )
+    tenant_id: str | None = Field(
+        None,
+        description="Optional tenant filter (for global `PLATFORM_ADMIN`); non-global principals are scoped to their own tenant.",
+    )
+    wait: bool = Field(
+        True,
+        description="When `true`, runs the 7-stage Auto-Dreaming cycle inline and returns `AutoDreamReport`; when `false`, enqueues onto `BackgroundTaskManager` and returns `task_id`.",
+    )
 
 
 class PurgeLineageRequest(BaseModel):
@@ -204,8 +222,8 @@ class PlatformHealthResponse(BaseModel):
 
 
 class PlatformTopologyResponse(BaseModel):
-    adapters: dict[str, str]
-    workers: dict[str, bool]
+    adapters: dict[str, Any]
+    workers: dict[str, Any]
     security: dict[str, bool]
     circuit_breaker_state: str
     default_extraction_mode: str
@@ -354,6 +372,24 @@ class PurgeLineageResponse(BaseModel):
     purged_episode_ids: list[str]
 
 
+class BackgroundTasksStatusResponse(BaseModel):
+    queue_workers_running: bool
+    worker_concurrency: int
+    pending_queue_depth: int
+    max_queue_size: int
+    outbox_worker_running: bool
+    auto_dream_scheduler_running: bool
+    writes_since_last_dream: int
+    dream_config: dict[str, Any]
+    task_counts_by_status: dict[str, int]
+    last_dream_report: dict[str, Any] | None = None
+
+
+class BackgroundTasksListResponse(BaseModel):
+    count: int
+    tasks: list[dict[str, Any]]
+
+
 OPENAPI_TAGS: list[dict[str, str]] = [
     {
         "name": "Platform & Health",
@@ -388,6 +424,10 @@ OPENAPI_TAGS: list[dict[str, str]] = [
         "description": "Inspect/flush the ACID graph transactional outbox, trigger Sleep-Time maintenance/compaction, and execute cascading GDPR Right-to-be-Forgotten lineage purges.",
     },
     {
+        "name": "Auto-Dreaming & Managed Background Tasks",
+        "description": "App-managed async ingestion/trace worker pool, multi-replica-safe 7-stage Auto-Dreaming cognitive consolidation (`POST /v1/tasks/dream`), job inspection (`GET /v1/tasks`), and dead-letter task replay (`POST /v1/tasks/{task_id}/retry`).",
+    },
+    {
         "name": "MCP Protocol & Governance UI",
         "description": "Co-hosted MCP `2026-07-28` / `2025-11-25` tool discovery, stateless RPC bridge, and Visual Governance Console (`GET /ui`).",
     },
@@ -404,6 +444,9 @@ def create_memory_platform_app(
     maintenance_min_episodes_to_compact: int = 4,
     maintenance_min_overflow_confidence: float = 0.55,
     maintenance_run_immediately: bool = False,
+    enable_background_queue: bool = True,
+    enable_auto_dream: bool | None = None,
+    auto_dream_write_threshold: int | None = None,
     mount_mcp: bool = True,
     auth_policy: AuthPolicyConfig | None = None,
 ) -> FastAPI:
@@ -449,15 +492,29 @@ def create_memory_platform_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if enable_outbox_worker:
-            await service.start_outbox_worker(interval_sec=outbox_interval_sec)
-        if enable_maintenance_worker:
-            await service.start_maintenance_worker(
-                interval_sec=maintenance_interval_sec,
-                min_episodes_to_compact=maintenance_min_episodes_to_compact,
-                min_overflow_confidence=maintenance_min_overflow_confidence,
-                run_immediately=maintenance_run_immediately,
+        service.background_tasks.outbox_interval_sec = outbox_interval_sec
+        service.background_tasks.dream_config.interval_sec = maintenance_interval_sec
+        service.background_tasks.dream_config.min_episodes_to_compact = (
+            maintenance_min_episodes_to_compact
+        )
+        service.background_tasks.dream_config.min_overflow_confidence = (
+            maintenance_min_overflow_confidence
+        )
+        if auto_dream_write_threshold is not None:
+            service.background_tasks.dream_config.write_trigger_threshold = (
+                auto_dream_write_threshold
             )
+        should_run_dream = (
+            enable_auto_dream
+            if enable_auto_dream is not None
+            else enable_maintenance_worker
+        )
+        await service.start_background_workers(
+            enable_queue_workers=enable_background_queue,
+            enable_outbox_relay=enable_outbox_worker,
+            enable_auto_dream=should_run_dream,
+            run_dream_immediately=maintenance_run_immediately,
+        )
         try:
             if (
                 mcp_server is not None
@@ -470,10 +527,7 @@ def create_memory_platform_app(
             else:
                 yield
         finally:
-            if enable_maintenance_worker:
-                await service.stop_maintenance_worker()
-            if enable_outbox_worker:
-                await service.stop_outbox_worker()
+            await service.stop_background_workers(drain=True)
 
     try:
         _api_version = _pkg_version("agentic-composite-memory")
@@ -926,6 +980,23 @@ def create_memory_platform_app(
             for e in req.events
         ]
         try:
+            if req.background:
+                task_rec = await service.enqueue_events_to_memory(
+                    app_name=req.app_name,
+                    user_id=req.user_id,
+                    events=adk_events,
+                    session_id=req.session_id,
+                    custom_metadata=req.custom_metadata,
+                    defer_extraction=req.defer_extraction,
+                    extraction_mode=req.extraction_mode,
+                    segment_topically=req.segment_topically,
+                    extract_atomic_facts=req.extract_atomic_facts,
+                )
+                return {
+                    "status": "queued",
+                    "task_id": task_rec.task_id,
+                    "events_queued": len(adk_events),
+                }
             await service.add_events_to_memory(
                 app_name=req.app_name,
                 user_id=req.user_id,
@@ -958,6 +1029,25 @@ def create_memory_platform_app(
         Harmonic Memories + Tier-2 Ontology Graph + Tier-3 Procedural Playbooks.
         """
         try:
+            if req.background:
+                task_rec = await service.enqueue_document_ingestion(
+                    app_name=req.app_name,
+                    user_id=req.user_id,
+                    content=req.content,
+                    content_base64=req.content_base64,
+                    document_title=req.document_title,
+                    filename=req.filename,
+                    mime_type=req.mime_type,
+                    session_id=req.session_id,
+                    extract_ontology=req.extract_ontology,
+                    register_playbooks=req.register_playbooks,
+                    share_playbooks_in_domain=req.share_playbooks_in_domain,
+                )
+                return {
+                    "status": "queued",
+                    "task_id": task_rec.task_id,
+                    "document_title": req.document_title,
+                }
             report = await service.ingest_document(
                 app_name=req.app_name,
                 user_id=req.user_id,
@@ -1044,6 +1134,20 @@ def create_memory_platform_app(
     )
     @app.post("/v1/traces/record", include_in_schema=False)
     async def record_trace(req: RecordTraceRequest) -> dict[str, Any]:
+        if req.background:
+            task_rec = await service.enqueue_decision_trace(
+                app_name=req.app_name,
+                user_id=req.user_id,
+                run_id=req.run_id,
+                session_id=req.session_id,
+                steps=req.steps,
+            )
+            return {
+                "status": "queued",
+                "task_id": task_rec.task_id,
+                "run_id": req.run_id,
+                "steps": len(req.steps),
+            }
         await service.record_decision_trace(
             app_name=req.app_name,
             user_id=req.user_id,
@@ -1176,6 +1280,91 @@ def create_memory_platform_app(
             min_overflow_confidence=min_overflow_confidence,
         )
         return {"status": "completed", **stats}
+
+    # ------------------------------------------------------------------------
+    # AUTO-DREAMING & APP-MANAGED BACKGROUND TASKS
+    # ------------------------------------------------------------------------
+    @app.get(
+        "/v1/tasks/status",
+        response_model=BackgroundTasksStatusResponse,
+        tags=["Auto-Dreaming & Managed Background Tasks"],
+        summary="Inspect managed background queue workers, outbox relay, and Auto-Dreaming scheduler status",
+    )
+    async def get_background_tasks_status() -> dict[str, Any]:
+        return service.background_tasks.status_snapshot()
+
+    @app.get(
+        "/v1/tasks",
+        response_model=BackgroundTasksListResponse,
+        tags=["Auto-Dreaming & Managed Background Tasks"],
+        summary="List tenant-scoped managed background tasks (queued, running, succeeded, failed)",
+    )
+    async def list_background_tasks(
+        tenant_id: str | None = None,
+        app_name: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        tasks = await service.background_tasks.list_tasks(
+            tenant_id=tenant_id,
+            app_name=app_name,
+            status=status,
+            limit=limit,
+        )
+        return {"count": len(tasks), "tasks": [t.model_dump() for t in tasks]}
+
+    @app.get(
+        "/v1/tasks/{task_id}",
+        tags=["Auto-Dreaming & Managed Background Tasks"],
+        summary="Inspect a specific managed background task's status, attempts, duration, and result",
+    )
+    async def get_background_task(task_id: str) -> dict[str, Any]:
+        rec = await service.background_tasks.get_task(task_id)
+        if rec is None:
+            raise HTTPException(
+                status_code=404, detail=f"Background task '{task_id}' not found."
+            )
+        return rec.model_dump()
+
+    @app.post(
+        "/v1/tasks/dream",
+        tags=["Auto-Dreaming & Managed Background Tasks"],
+        summary="Trigger or enqueue a 7-Stage Auto-Dreaming cognitive consolidation cycle",
+    )
+    async def trigger_auto_dream_endpoint(
+        req: TriggerAutoDreamRequest,
+    ) -> dict[str, Any]:
+        if not req.wait:
+            rec = await service.enqueue_auto_dream(
+                app_name=req.app_name,
+                tenant_id=req.tenant_id,
+                triggered_by="api_async",
+                registrar=ont_registrar,
+            )
+            return {
+                "status": "queued",
+                "task_id": rec.task_id,
+                "task_type": rec.task_type,
+            }
+        report = await service.background_tasks.run_dream_with_distributed_lock(
+            triggered_by="api_sync",
+            tenant_id=req.tenant_id,
+            app_name=req.app_name,
+            registrar=ont_registrar,
+        )
+        return {"status": "completed", **report.model_dump()}
+
+    @app.post(
+        "/v1/tasks/{task_id}/retry",
+        tags=["Auto-Dreaming & Managed Background Tasks"],
+        summary="Re-queue a failed background task onto the managed worker pool",
+    )
+    async def retry_background_task_endpoint(task_id: str) -> dict[str, Any]:
+        try:
+            rec = await service.background_tasks.retry_task(task_id)
+            return {"status": "requeued", **rec.model_dump()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # ------------------------------------------------------------------------
     # ENTERPRISE AUTHENTICATION, RBAC & TENANT-ISOLATION MIDDLEWARE

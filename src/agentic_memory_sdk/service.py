@@ -90,7 +90,11 @@ from .harmonic import (
     IterativePolicyRetriever,
     TopicalConversationSegmenter,
 )
+from .background_tasks import BackgroundTaskManager
 from .models import (
+    AutoDreamConfig,
+    AutoDreamReport,
+    BackgroundTaskRecord,
     CompiledTBox,
     DecomposedQueryPlan,
     DocumentIngestionReport,
@@ -118,10 +122,12 @@ from .security import MemoryObservability, MemoryRole, get_current_principal
 from .ports import (
     EmbeddingAdapter,
     EpisodicAndSeedStoreAdapter,
+    EpisodicStoreAdapter,
     GraphStoreAdapter,
     OntologyExtractorAdapter,
     PlaybookStoreAdapter,
     RegistryStoreAdapter,
+    SemanticStoreAdapter,
 )
 
 logger = logging.getLogger(__name__)
@@ -131,19 +137,21 @@ class CompositeMemoryService(BaseMemoryService):
     """
     Domain-Agnostic, Multi-Tenant Google ADK `BaseMemoryService` Implementation.
     Unifies:
-      - Tier 1: Immutable Episodic Memory
-      - Tier 2: Stratified Ontology-Grounded Bi-Temporal Semantic Graph (`t_valid`, `t_invalid`)
-      - Tier 3: Procedural Reasoning Traces (`AgentRun -> ToolCall -> Entity`)
-    Decouples ADK agents from underlying databases via Hexagonal Ports & Adapters.
+      - Tier 1 (`EpisodicStoreAdapter`): Immutable Dual-Fidelity Episodic Memory & Cue Anchors
+      - Tier 2 (`SemanticStoreAdapter` + `GraphStoreAdapter`): Semantic Entity/Concept Seed Index
+        + Stratified Ontology-Grounded Bi-Temporal Knowledge Graph (`t_valid`, `t_invalid`)
+      - Tier 3 (`PlaybookStoreAdapter` + `GraphStoreAdapter`): Procedural Playbooks & Reasoning Traces
+      - Managed Background Task Supervisor & 7-Stage Auto-Dreaming Consolidation Engine
+    Decouples agents from underlying storage engines via independent Hexagonal Ports & Adapters.
     """
 
     def __init__(
         self,
         registry_adapter: RegistryStoreAdapter,
-        seed_store_adapter: EpisodicAndSeedStoreAdapter,
-        graph_adapter: GraphStoreAdapter,
-        embedding_adapter: EmbeddingAdapter,
-        extractor_adapter: OntologyExtractorAdapter,
+        seed_store_adapter: EpisodicAndSeedStoreAdapter | EpisodicStoreAdapter | None = None,
+        graph_adapter: GraphStoreAdapter | None = None,
+        embedding_adapter: EmbeddingAdapter | None = None,
+        extractor_adapter: OntologyExtractorAdapter | None = None,
         default_tenant_id: str = "t1",
         max_context_tokens: int = 1500,
         graph_timeout_sec: float = 1.5,
@@ -155,9 +163,30 @@ class CompositeMemoryService(BaseMemoryService):
         query_decomposer_llm_fn: Any = None,
         relevance_filter_llm_fn: Any = None,
         fact_distiller_llm_fn: Any = None,
+        *,
+        episodic_adapter: EpisodicStoreAdapter | None = None,
+        semantic_adapter: SemanticStoreAdapter | None = None,
+        auto_dream_config: AutoDreamConfig | None = None,
+        background_worker_concurrency: int = 2,
+        background_queue_max_size: int = 1024,
     ):
+        resolved_episodic = episodic_adapter or seed_store_adapter
+        resolved_semantic: Any = semantic_adapter or seed_store_adapter
+        if resolved_episodic is None or resolved_semantic is None:
+            raise ValueError(
+                "CompositeMemoryService requires either `seed_store_adapter` (unified) or explicit "
+                "`episodic_adapter` and `semantic_adapter` instances."
+            )
+        if graph_adapter is None or embedding_adapter is None or extractor_adapter is None:
+            raise ValueError(
+                "CompositeMemoryService requires `graph_adapter`, `embedding_adapter`, and `extractor_adapter`."
+            )
+
         self.registry = registry_adapter
-        self.seed_store = seed_store_adapter
+        self.episodic_store: EpisodicStoreAdapter = resolved_episodic
+        self.semantic_store: SemanticStoreAdapter = resolved_semantic
+        # Backwards-compatible alias pointing to the episodic store adapter
+        self.seed_store: Any = resolved_episodic
         self.graph = graph_adapter
         self.embedder = embedding_adapter
         self.extractor = extractor_adapter
@@ -173,8 +202,8 @@ class CompositeMemoryService(BaseMemoryService):
         self.fact_distiller_llm_fn = fact_distiller_llm_fn
         if playbook_adapter is not None:
             self.playbook_adapter: PlaybookStoreAdapter = playbook_adapter
-        elif isinstance(seed_store_adapter, PlaybookStoreAdapter):
-            self.playbook_adapter = seed_store_adapter
+        elif isinstance(resolved_episodic, PlaybookStoreAdapter):
+            self.playbook_adapter = resolved_episodic
         else:
             self.playbook_adapter = RedisPlaybookAndWorkingAdapter()
         self.circuit_breaker = AsyncCircuitBreaker(
@@ -184,6 +213,7 @@ class CompositeMemoryService(BaseMemoryService):
         self.observability = MemoryObservability()
         self.memory_revisions: list[MemoryRevisionRecord] = []
         self.working_memory_blocks: dict[tuple[str, str, str, str], WorkingMemoryBlock] = {}
+        self._recorded_trace_history: list[dict[str, Any]] = []
         self._outbox_task: asyncio.Task[None] | None = None
         self._outbox_stop_event: asyncio.Event | None = None
         self._maintenance_task: asyncio.Task[None] | None = None
@@ -192,6 +222,12 @@ class CompositeMemoryService(BaseMemoryService):
         self._maintenance_last_stats: dict[str, Any] | None = None
         self._pg_lifecycle_tables_ready: bool = False
         self.last_retrieval_trace: list[PolicyRetrievalStep] = []
+        self.background_tasks = BackgroundTaskManager(
+            self,
+            dream_config=auto_dream_config,
+            worker_concurrency=background_worker_concurrency,
+            max_queue_size=background_queue_max_size,
+        )
 
     @classmethod
     def from_postgres_stack(
@@ -415,12 +451,43 @@ class CompositeMemoryService(BaseMemoryService):
 
     from_aws_opensearch_neptune_stack = from_opensearch_neptune_stack
 
+    @classmethod
+    def from_modular_adapters(
+        cls,
+        *,
+        registry_adapter: RegistryStoreAdapter,
+        episodic_adapter: EpisodicStoreAdapter,
+        semantic_adapter: SemanticStoreAdapter,
+        graph_adapter: GraphStoreAdapter,
+        playbook_adapter: PlaybookStoreAdapter,
+        embedding_adapter: EmbeddingAdapter,
+        extractor_adapter: OntologyExtractorAdapter,
+        default_tenant_id: str = "t1",
+        default_extraction_mode: ExtractionMode | str = ExtractionMode.HOT,
+        auto_dream_config: AutoDreamConfig | None = None,
+    ) -> "CompositeMemoryService":
+        """
+        Constructs `CompositeMemoryService` by plugging independent Hexagonal Adapters into
+        each distinct memory layer (Registry, Episodic, Semantic, Graph, Playbooks, Embedding, Extractor).
+        """
+        return cls(
+            registry_adapter=registry_adapter,
+            episodic_adapter=episodic_adapter,
+            semantic_adapter=semantic_adapter,
+            graph_adapter=graph_adapter,
+            playbook_adapter=playbook_adapter,
+            embedding_adapter=embedding_adapter,
+            extractor_adapter=extractor_adapter,
+            default_tenant_id=default_tenant_id,
+            default_extraction_mode=default_extraction_mode,
+            auto_dream_config=auto_dream_config,
+        )
+
     def _pg_lifecycle_store(self) -> Any:
-        """Returns the PostgreSQL pool-backed store (`seed_store` or `registry`), if configured."""
-        if hasattr(self.seed_store, "_get_pool"):
-            return self.seed_store
-        if hasattr(self.registry, "_get_pool"):
-            return self.registry
+        """Returns the PostgreSQL pool-backed store (`episodic_store`, `semantic_store`, or `registry`), if configured."""
+        for cand in (self.episodic_store, self.semantic_store, self.registry):
+            if hasattr(cand, "_get_pool"):
+                return cand
         return None
 
     async def _extract_entities_and_edges(
@@ -495,7 +562,7 @@ class CompositeMemoryService(BaseMemoryService):
             for (ent, target_ns, clean_summary), ent_vec in zip(
                 cleaned_entities, ent_vectors
             ):
-                existing_vid = await self.seed_store.resolve_existing_vertex_id(
+                existing_vid = await self.semantic_store.resolve_existing_vertex_id(
                     ctx, ent.entity_class, ent.canonical_name, ent_vec
                 )
                 vid = existing_vid or GraphVertexUpsert.deterministic_id(
@@ -1053,13 +1120,16 @@ class CompositeMemoryService(BaseMemoryService):
 
         if self.sync_outbox_immediately and outbox_op is not None:
             await self.process_outbox_batch(batch_size=10)
+        elif outbox_op is not None:
+            self.background_tasks.notify_outbox()
+        self.background_tasks.notify_write_activity(ingested_turn_count)
 
     async def _build_episode_cue_anchor_records(
         self, ctx: PlatformTenantContext, episodes: Sequence[EpisodicRecord]
     ) -> list[HarmonicCueAnchorRecord]:
         """Embeds novel cue anchor phrases before opening the storage write transaction."""
-        if not hasattr(self.seed_store, "upsert_cue_anchors") and not hasattr(
-            self.seed_store, "commit_ingestion_batch"
+        if not hasattr(self.episodic_store, "upsert_cue_anchors") and not hasattr(
+            self.episodic_store, "commit_ingestion_batch"
         ):
             return []
         cue_to_ep_ids: dict[str, list[str]] = {}
@@ -1109,11 +1179,18 @@ class CompositeMemoryService(BaseMemoryService):
         """
         cue_records = await self._build_episode_cue_anchor_records(ctx, episodic_records)
         t_commit0 = time.perf_counter()
-        if hasattr(self.seed_store, "commit_ingestion_batch"):
-            await getattr(self.seed_store, "commit_ingestion_batch")(
+        split_semantic = self.semantic_store is not self.episodic_store
+        episodic_vertices: Sequence[GraphVertexUpsert] = (
+            () if split_semantic else vertex_upserts
+        )
+        if split_semantic and vertex_upserts:
+            await self.semantic_store.upsert_semantic_seeds(ctx, vertex_upserts)
+
+        if hasattr(self.episodic_store, "commit_ingestion_batch"):
+            await getattr(self.episodic_store, "commit_ingestion_batch")(
                 ctx,
                 episodes=episodic_records,
-                vertex_upserts=vertex_upserts,
+                vertex_upserts=episodic_vertices,
                 outbox_op=outbox_op,
                 cue_anchors=cue_records,
                 reconciliation_patches=reconciliation_patches,
@@ -1122,7 +1199,7 @@ class CompositeMemoryService(BaseMemoryService):
             self.memory_revisions.extend(revisions)
             if (
                 revisions
-                and not hasattr(self.seed_store, "_get_pool")
+                and not hasattr(self.episodic_store, "_get_pool")
                 and self._pg_lifecycle_store() is not None
             ):
                 for rev in revisions:
@@ -1130,26 +1207,26 @@ class CompositeMemoryService(BaseMemoryService):
         else:
             # Fallback for custom third-party adapters implementing only `commit_episodes_and_outbox`
             for patch in reconciliation_patches:
-                if hasattr(self.seed_store, "patch_episode_metadata"):
+                if hasattr(self.episodic_store, "patch_episode_metadata"):
                     fb_patch = dict(patch.get("metadata_patch") or {})
                     if patch.get("status"):
                         fb_patch.setdefault("reconciled_status", str(patch["status"]))
                     if patch.get("expires_at"):
                         fb_patch.setdefault("expires_at", str(patch["expires_at"]))
-                    await getattr(self.seed_store, "patch_episode_metadata")(
+                    await getattr(self.episodic_store, "patch_episode_metadata")(
                         ctx,
                         str(patch["episode_id"]),
                         fb_patch,
                     )
-                if patch.get("unlink_cues") and hasattr(self.seed_store, "unlink_episodes_from_cues"):
-                    await getattr(self.seed_store, "unlink_episodes_from_cues")(
+                if patch.get("unlink_cues") and hasattr(self.episodic_store, "unlink_episodes_from_cues"):
+                    await getattr(self.episodic_store, "unlink_episodes_from_cues")(
                         ctx, [str(patch["episode_id"])]
                     )
-            await self.seed_store.commit_episodes_and_outbox(
-                ctx, episodic_records, vertex_upserts, outbox_op
+            await self.episodic_store.commit_episodes_and_outbox(
+                ctx, episodic_records, episodic_vertices, outbox_op
             )
-            if cue_records and hasattr(self.seed_store, "upsert_cue_anchors"):
-                await getattr(self.seed_store, "upsert_cue_anchors")(ctx, cue_records)
+            if cue_records and hasattr(self.episodic_store, "upsert_cue_anchors"):
+                await getattr(self.episodic_store, "upsert_cue_anchors")(ctx, cue_records)
             for rev in revisions:
                 await self._persist_revision(rev)
         self.observability.observe_latency(
@@ -1163,9 +1240,9 @@ class CompositeMemoryService(BaseMemoryService):
     ) -> None:
         """Embeds and persists many-to-many Harmonic Cue Anchors linking cues -> episode_ids."""
         records = await self._build_episode_cue_anchor_records(ctx, episodes)
-        if not records or not hasattr(self.seed_store, "upsert_cue_anchors"):
+        if not records or not hasattr(self.episodic_store, "upsert_cue_anchors"):
             return
-        await getattr(self.seed_store, "upsert_cue_anchors")(ctx, records)
+        await getattr(self.episodic_store, "upsert_cue_anchors")(ctx, records)
         self.observability.inc("cue_anchors_indexed", len(records))
 
     # ========================================================================
@@ -1354,6 +1431,9 @@ class CompositeMemoryService(BaseMemoryService):
 
         if self.sync_outbox_immediately and outbox_op is not None:
             await self.process_outbox_batch(batch_size=10)
+        elif outbox_op is not None:
+            self.background_tasks.notify_outbox()
+        self.background_tasks.notify_write_activity(max(1, len(episodic_records)))
 
         self.observability.inc("documents_ingested")
         return DocumentIngestionReport(
@@ -1457,14 +1537,14 @@ class CompositeMemoryService(BaseMemoryService):
         # 1. Dual-Fidelity Episodic Retrieval (Single-Pass Weighted RRF OR Iterative Policy)
         if strategy == RetrievalStrategy.ITERATIVE_POLICY:
             policy_retriever = IterativePolicyRetriever(
-                seed_store=self.seed_store,
+                seed_store=self.episodic_store,  # type: ignore[arg-type]
                 embedder=self.embedder,
                 max_steps=max_policy_steps,
                 policy_llm_fn=eff_policy_llm_fn,
             )
             (seeds, matched_playbooks), (episodes, retrieval_trace) = await asyncio.gather(
                 asyncio.gather(
-                    self.seed_store.hybrid_seed_search(ctx, query, q_vec, limit=8),
+                    self.semantic_store.hybrid_seed_search(ctx, query, q_vec, limit=8),
                     self._match_playbooks_hybrid(ctx, query, q_vec),
                 ),
                 policy_retriever.retrieve(
@@ -1486,7 +1566,7 @@ class CompositeMemoryService(BaseMemoryService):
             for step in retrieval_trace:
                 if step.action == "RE_QUERY" and step.query and step.query != query:
                     rq_vec = await self.embedder.embed(step.query)
-                    extra_seeds = await self.seed_store.hybrid_seed_search(
+                    extra_seeds = await self.semantic_store.hybrid_seed_search(
                         ctx, step.query, rq_vec, limit=4
                     )
                     for es in extra_seeds:
@@ -1497,7 +1577,7 @@ class CompositeMemoryService(BaseMemoryService):
                     for sub_q in [s.strip() for s in step.query.split("|") if s.strip()]:
                         if sub_q != query:
                             sq_vec = await self.embedder.embed(sub_q)
-                            extra_seeds = await self.seed_store.hybrid_seed_search(
+                            extra_seeds = await self.semantic_store.hybrid_seed_search(
                                 ctx, sub_q, sq_vec, limit=4
                             )
                             for es in extra_seeds:
@@ -1527,7 +1607,7 @@ class CompositeMemoryService(BaseMemoryService):
             if plan is not None and (plan.is_compound or len(plan.sub_queries) > 1 or plan.exact_phrases):
                 ep_coro = HarmonicWeightedRRF.retrieve_multi_query(
                     ctx=ctx,
-                    seed_store=self.seed_store,
+                    seed_store=self.episodic_store,
                     embedder=self.embedder,
                     plan=plan,
                     query_mode=q_mode,
@@ -1536,7 +1616,7 @@ class CompositeMemoryService(BaseMemoryService):
             else:
                 ep_coro = HarmonicWeightedRRF.retrieve_episodes(
                     ctx=ctx,
-                    seed_store=self.seed_store,
+                    seed_store=self.episodic_store,
                     embedder=self.embedder,
                     query_text=query,
                     query_embedding=q_vec,
@@ -1545,7 +1625,7 @@ class CompositeMemoryService(BaseMemoryService):
                 )
 
             seeds, episodes, matched_playbooks = await asyncio.gather(
-                self.seed_store.hybrid_seed_search(ctx, query, q_vec, limit=8),
+                self.semantic_store.hybrid_seed_search(ctx, query, q_vec, limit=8),
                 ep_coro,
                 self._match_playbooks_hybrid(ctx, query, q_vec),
             )
@@ -1554,7 +1634,7 @@ class CompositeMemoryService(BaseMemoryService):
                 for sub_q in plan.sub_queries[:4]:
                     if sub_q != query:
                         sq_vec = await self.embedder.embed(sub_q)
-                        extra_seeds = await self.seed_store.hybrid_seed_search(
+                        extra_seeds = await self.semantic_store.hybrid_seed_search(
                             ctx, sub_q, sq_vec, limit=4
                         )
                         for es in extra_seeds:
@@ -1565,7 +1645,7 @@ class CompositeMemoryService(BaseMemoryService):
             if hydrate_parent_segments and episodes:
                 th = _time.perf_counter()
                 expander = HarmonicFrontierExpander(
-                    seed_store=self.seed_store, embedder=self.embedder
+                    seed_store=self.episodic_store, embedder=self.embedder
                 )
                 episodes, parent_ids = await expander.hydrate_parent_segments(ctx, episodes)
                 if parent_ids:
@@ -1742,6 +1822,20 @@ class CompositeMemoryService(BaseMemoryService):
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
         ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
         await self.graph.record_reasoning_trace(ctx, run_id, session_id, steps)
+        if steps:
+            self._recorded_trace_history.append(
+                {
+                    "tenant_id": ctx.tenant_id,
+                    "app_name": ctx.app_name,
+                    "user_id": user_id,
+                    "run_id": run_id,
+                    "session_id": session_id,
+                    "steps": [s.model_dump() for s in steps],
+                }
+            )
+            if len(self._recorded_trace_history) > 500:
+                self._recorded_trace_history = self._recorded_trace_history[-500:]
+            self.background_tasks.notify_write_activity(1)
 
     async def register_playbook(
         self,
@@ -1776,7 +1870,7 @@ class CompositeMemoryService(BaseMemoryService):
 
     async def process_outbox_batch(self, batch_size: int = 25) -> int:
         """Idempotent background relay syncing pending graph mutations to the Graph Adapter."""
-        ops = await self.seed_store.fetch_pending_outbox(batch_size=batch_size)
+        ops = await self.episodic_store.fetch_pending_outbox(batch_size=batch_size)
         processed = 0
         for op in ops:
             try:
@@ -1792,11 +1886,11 @@ class CompositeMemoryService(BaseMemoryService):
                     await self.graph.upsert_vertices_and_bitemporal_edges(
                         op.tenant_id, vertices, edges
                     )
-                await self.seed_store.mark_outbox_processed(op.outbox_id)
+                await self.episodic_store.mark_outbox_processed(op.outbox_id)
                 processed += 1
             except Exception as exc:
                 logger.error("Outbox op %s failed: %s", op.outbox_id, exc)
-                await self.seed_store.mark_outbox_failed(op.outbox_id, str(exc))
+                await self.episodic_store.mark_outbox_failed(op.outbox_id, str(exc))
         return processed
 
     async def start_outbox_worker(
@@ -1835,8 +1929,11 @@ class CompositeMemoryService(BaseMemoryService):
 
     @property
     def maintenance_worker_running(self) -> bool:
-        """Returns True if the built-in background Sleep-Time Maintenance Worker is active."""
-        return self._maintenance_task is not None and not self._maintenance_task.done()
+        """Returns True if the built-in background Sleep-Time / Auto-Dreaming Worker is active."""
+        return (
+            (self._maintenance_task is not None and not self._maintenance_task.done())
+            or self.background_tasks.dream_scheduler_running
+        )
 
     async def _run_maintenance_cycle_with_lock(
         self,
@@ -1952,7 +2049,9 @@ class CompositeMemoryService(BaseMemoryService):
         """
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
         ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
-        purged_episode_ids = await self.seed_store.purge_user_data(ctx)
+        purged_episode_ids = await self.episodic_store.purge_user_data(ctx)
+        if hasattr(self.semantic_store, "purge_user_semantic_seeds"):
+            await self.semantic_store.purge_user_semantic_seeds(ctx)
         await self.graph.purge_episode_lineage(
             ctx.tenant_id, purged_episode_ids, user_id
         )
@@ -1996,6 +2095,7 @@ class CompositeMemoryService(BaseMemoryService):
         *,
         min_episodes_to_compact: int = 4,
         min_overflow_confidence: float = 0.55,
+        tenant_filter: str | None = None,
     ) -> dict[str, int]:
         """
         Behind-the-scenes Auto-Summarization & Auto-Cleanup janitor cycle:
@@ -2052,9 +2152,15 @@ class CompositeMemoryService(BaseMemoryService):
                             "edges": [e.model_dump() for e in e_mutations],
                         },
                     )
-                await self.seed_store.commit_episodes_and_outbox(
-                    ctx, [], v_upserts, outbox_op
-                )
+                if self.semantic_store is not self.episodic_store and v_upserts:
+                    await self.semantic_store.upsert_semantic_seeds(ctx, v_upserts)
+                    await self.episodic_store.commit_episodes_and_outbox(
+                        ctx, [], [], outbox_op
+                    )
+                else:
+                    await self.episodic_store.commit_episodes_and_outbox(
+                        ctx, [], v_upserts, outbox_op
+                    )
                 if self.sync_outbox_immediately and outbox_op is not None:
                     await self.process_outbox_batch(batch_size=10)
                 for ep in pending_eps:
@@ -2113,32 +2219,47 @@ class CompositeMemoryService(BaseMemoryService):
                 else:
                     final_episodes.extend(group)
 
-            setattr(self.seed_store, "episodes", final_episodes)
-        elif hasattr(self.seed_store, "_get_pool"):
+            setattr(self.episodic_store, "episodes", final_episodes)
+        elif hasattr(self.episodic_store, "_get_pool"):
             from collections import defaultdict
 
-            pool = await getattr(self.seed_store, "_get_pool")()
-            async with pool.acquire() as conn:
-                # 1. Prune ephemeral chitchat in PostgreSQL
-                del_rows = await conn.fetch(
-                    """
-                    DELETE FROM episodic_memories
-                    WHERE custom_metadata->>'ephemeral' = 'true'
-                    RETURNING episode_id::text
-                    """
-                )
-                pruned_ephemeral += len(del_rows)
+            principal = get_current_principal()
+            if principal is not None and not (
+                principal.has_role(MemoryRole.PLATFORM_ADMIN) and principal.tenant_id == "*"
+            ):
+                rls_sweep_tenant = principal.tenant_id
+            else:
+                rls_sweep_tenant = tenant_filter or "*"
 
-                # 2. Fetch pending Sleep-Time episodes in PostgreSQL
-                pending_rows = await conn.fetch(
-                    """
-                    SELECT episode_id::text, tenant_id, app_name, user_id, session_id,
-                           namespace, author, content_text, custom_metadata
-                    FROM episodic_memories
-                    WHERE custom_metadata->>'extraction_pending' = 'true'
-                    ORDER BY created_at ASC
-                    """
-                )
+            pool = await getattr(self.episodic_store, "_get_pool")()
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", rls_sweep_tenant
+                    )
+                    await conn.execute(
+                        "SELECT set_config('app.maintenance_sweep', 'true', true)"
+                    )
+                    # 1. Prune ephemeral chitchat in PostgreSQL
+                    del_rows = await conn.fetch(
+                        """
+                        DELETE FROM episodic_memories
+                        WHERE custom_metadata->>'ephemeral' = 'true'
+                        RETURNING episode_id::text
+                        """
+                    )
+                    pruned_ephemeral += len(del_rows)
+
+                    # 2. Fetch pending Sleep-Time episodes in PostgreSQL
+                    pending_rows = await conn.fetch(
+                        """
+                        SELECT episode_id::text, tenant_id, app_name, user_id, session_id,
+                               namespace, author, content_text, custom_metadata
+                        FROM episodic_memories
+                        WHERE custom_metadata->>'extraction_pending' = 'true'
+                        ORDER BY created_at ASC
+                        """
+                    )
                 pg_pending: dict[tuple[str, str, str, str], list[Any]] = defaultdict(list)
                 for r in pending_rows:
                     pg_pending[
@@ -2167,37 +2288,57 @@ class CompositeMemoryService(BaseMemoryService):
                             "edges": [e.model_dump() for e in e_mutations],
                         },
                     )
-                await self.seed_store.commit_episodes_and_outbox(
-                    ctx, [], v_upserts, outbox_op
-                )
+                if self.semantic_store is not self.episodic_store and v_upserts:
+                    await self.semantic_store.upsert_semantic_seeds(ctx, v_upserts)
+                    await self.episodic_store.commit_episodes_and_outbox(
+                        ctx, [], [], outbox_op
+                    )
+                else:
+                    await self.episodic_store.commit_episodes_and_outbox(
+                        ctx, [], v_upserts, outbox_op
+                    )
                 if self.sync_outbox_immediately and outbox_op is not None:
                     await self.process_outbox_batch(batch_size=10)
                 async with pool.acquire() as conn:
-                    await conn.execute(
-                        """
-                        UPDATE episodic_memories
-                        SET custom_metadata = custom_metadata - 'extraction_pending'
-                        WHERE tenant_id = $1 AND episode_id = ANY($2::uuid[])
-                        """,
-                        t_id,
-                        [r["episode_id"] for r in rows_group],
-                    )
+                    async with conn.transaction():
+                        await conn.execute(
+                            "SELECT set_config('app.tenant_id', $1, true)", t_id
+                        )
+                        await conn.execute(
+                            "SELECT set_config('app.maintenance_sweep', 'true', true)"
+                        )
+                        await conn.execute(
+                            """
+                            UPDATE episodic_memories
+                            SET custom_metadata = custom_metadata - 'extraction_pending'
+                            WHERE tenant_id = $1 AND episode_id = ANY($2::uuid[])
+                            """,
+                            t_id,
+                            [r["episode_id"] for r in rows_group],
+                        )
                 sleep_time_extracted_batches += 1
                 sleep_time_extracted_episodes += len(rows_group)
 
             # 3. Compact verbose multi-turn sessions in PostgreSQL
             async with pool.acquire() as conn:
-                non_sum_rows = await conn.fetch(
-                    """
-                    SELECT episode_id::text, tenant_id, app_name, user_id, session_id,
-                           namespace, author, content_text, custom_metadata
-                    FROM episodic_memories
-                    WHERE COALESCE(custom_metadata->>'is_summary', 'false') != 'true'
-                      AND COALESCE(custom_metadata->>'pinned_cognitive', 'false') != 'true'
-                      AND namespace NOT LIKE 'user:%'
-                    ORDER BY created_at ASC
-                    """
-                )
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", rls_sweep_tenant
+                    )
+                    await conn.execute(
+                        "SELECT set_config('app.maintenance_sweep', 'true', true)"
+                    )
+                    non_sum_rows = await conn.fetch(
+                        """
+                        SELECT episode_id::text, tenant_id, app_name, user_id, session_id,
+                               namespace, author, content_text, custom_metadata
+                        FROM episodic_memories
+                        WHERE COALESCE(custom_metadata->>'is_summary', 'false') != 'true'
+                          AND COALESCE(custom_metadata->>'pinned_cognitive', 'false') != 'true'
+                          AND namespace NOT LIKE 'user:%'
+                        ORDER BY created_at ASC
+                        """
+                    )
             pg_groups: dict[tuple[str, str, str, str], list[Any]] = defaultdict(list)
             for r in non_sum_rows:
                 pg_groups[
@@ -2228,18 +2369,25 @@ class CompositeMemoryService(BaseMemoryService):
                         },
                     )
                     ctx = await self.registry.resolve_context(t_id, a_name, u_id)
-                    await self.seed_store.commit_episodes_and_outbox(
+                    await self.episodic_store.commit_episodes_and_outbox(
                         ctx, [summary_ep], [], None
                     )
                     async with pool.acquire() as conn:
-                        await conn.execute(
-                            """
-                            DELETE FROM episodic_memories
-                            WHERE tenant_id = $1 AND episode_id = ANY($2::uuid[])
-                            """,
-                            t_id,
-                            [r["episode_id"] for r in group],
-                        )
+                        async with conn.transaction():
+                            await conn.execute(
+                                "SELECT set_config('app.tenant_id', $1, true)", t_id
+                            )
+                            await conn.execute(
+                                "SELECT set_config('app.maintenance_sweep', 'true', true)"
+                            )
+                            await conn.execute(
+                                """
+                                DELETE FROM episodic_memories
+                                WHERE tenant_id = $1 AND episode_id = ANY($2::uuid[])
+                                """,
+                                t_id,
+                                [r["episode_id"] for r in group],
+                            )
                     compacted_episodes += len(group)
                     summaries_created += 1
 
@@ -2271,11 +2419,11 @@ class CompositeMemoryService(BaseMemoryService):
                 pruned_overflow_edges += int(pruned_rows[0].get("pruned", 0))
 
         # Step 4 (Graphiti Gc / Letta Sleep-Time Compute): Synthesize Layer 3 Entity Dossiers
-        # Enriches each seed vertex's summary with its active 1-hop relational neighborhood
+        # Enriches each semantic seed vertex's summary with its active 1-hop relational neighborhood
         synthesized_dossiers = 0
-        if hasattr(self.seed_store, "seeds") and hasattr(self.graph, "edges"):
+        if hasattr(self.semantic_store, "seeds") and hasattr(self.graph, "edges"):
             seeds_dict: dict[tuple[str, str], GraphVertexUpsert] = getattr(
-                self.seed_store, "seeds"
+                self.semantic_store, "seeds"
             )
             edges_list = getattr(self.graph, "edges")
             from collections import defaultdict
@@ -2298,55 +2446,55 @@ class CompositeMemoryService(BaseMemoryService):
                 if seed and rel_strs:
                     base_summary = seed.summary.split(" [Dossier:")[0].strip()
                     dossier_str = ", ".join(dict.fromkeys(rel_strs[:5]))
-                    seed.summary = f"{base_summary} [Dossier: {dossier_str}]"
+                    new_sum = f"{base_summary} [Dossier: {dossier_str}]"
+                    d_vec = await self.embedder.embed(f"{seed.canonical_name}: {new_sum}")
+                    await self.semantic_store.update_seed_dossier(
+                        t_id, vid, new_sum, embedding=d_vec
+                    )
                     synthesized_dossiers += 1
-        elif hasattr(self.seed_store, "_get_pool") and hasattr(self.graph, "_run_cypher"):
+        elif hasattr(self.graph, "_run_cypher") and hasattr(
+            self.semantic_store, "update_seed_dossier"
+        ):
             from collections import defaultdict
 
-            pool = await getattr(self.seed_store, "_get_pool")()
             cypher_rels = await getattr(self.graph, "_run_cypher")(
                 self.default_tenant_id,
                 """
                 MATCH (s:Entity)-[r:RELATES {t_invalid: 'ACTIVE'}]->(t:Entity)
                 RETURN s.tenant_id AS tenant_id,
                        s.`~id` AS src_vid,
+                       coalesce(s.canonical_name, '') AS src_name,
+                       coalesce(s.summary, '') AS src_summary,
                        r.predicate AS pred,
                        t.canonical_name AS tgt_name
                 """,
                 {},
             )
-            pg_rels_by_vid: dict[tuple[str, str], list[str]] = defaultdict(list)
+            rels_by_vid: dict[tuple[str, str], list[str]] = defaultdict(list)
+            base_by_vid: dict[tuple[str, str], tuple[str, str]] = {}
             for row in cypher_rels:
                 if row.get("tenant_id") and row.get("src_vid") and row.get("tgt_name"):
-                    pg_rels_by_vid[(str(row["tenant_id"]), str(row["src_vid"]))].append(
-                        f"{row['pred']}->{row['tgt_name']}"
+                    key_vid = (str(row["tenant_id"]), str(row["src_vid"]))
+                    rels_by_vid[key_vid].append(f"{row['pred']}->{row['tgt_name']}")
+                    base_by_vid.setdefault(
+                        key_vid,
+                        (str(row.get("src_name") or ""), str(row.get("src_summary") or "")),
                     )
-            if pg_rels_by_vid:
-                async with pool.acquire() as conn:
-                    for (t_id, vid), rel_strs in pg_rels_by_vid.items():
-                        row = await conn.fetchrow(
-                            """
-                            SELECT summary_text FROM graph_seed_index
-                            WHERE tenant_id = $1 AND neptune_vertex_id = $2
-                            """,
-                            t_id,
-                            vid,
-                        )
-                        if row:
-                            base_summary = str(row["summary_text"]).split(" [Dossier:")[0].strip()
-                            dossier_str = ", ".join(dict.fromkeys(rel_strs[:5]))
-                            new_summary = f"{base_summary} [Dossier: {dossier_str}]"
-                            await conn.execute(
-                                """
-                                UPDATE graph_seed_index
-                                SET summary_text = $3
-                                WHERE tenant_id = $1 AND neptune_vertex_id = $2
-                                """,
-                                t_id,
-                                vid,
-                                new_summary,
-                            )
-                            synthesized_dossiers += 1
+            for (t_id, vid), rel_strs in rels_by_vid.items():
+                src_name, src_sum = base_by_vid.get((t_id, vid), ("", ""))
+                base_summary = src_sum.split(" [Dossier:")[0].strip()
+                dossier_str = ", ".join(dict.fromkeys(rel_strs[:5]))
+                new_summary = (
+                    f"{base_summary} [Dossier: {dossier_str}]"
+                    if base_summary
+                    else f"[Dossier: {dossier_str}]"
+                )
+                d_vec = await self.embedder.embed(f"{src_name}: {new_summary}")
+                updated = await self.semantic_store.update_seed_dossier(
+                    t_id, vid, new_summary, embedding=d_vec
+                )
+                if updated:
+                    synthesized_dossiers += 1
 
         # Step 5: TTL Expiration Sweep (InMemory & PostgreSQL)
         expired_memories = 0
@@ -2373,18 +2521,33 @@ class CompositeMemoryService(BaseMemoryService):
                 else:
                     unexpired_eps.append(ep)
             setattr(self.seed_store, "episodes", unexpired_eps)
-        elif hasattr(self.seed_store, "_get_pool"):
-            pool = await getattr(self.seed_store, "_get_pool")()
+        elif hasattr(self.episodic_store, "_get_pool"):
+            principal_exp = get_current_principal()
+            if principal_exp is not None and not (
+                principal_exp.has_role(MemoryRole.PLATFORM_ADMIN)
+                and principal_exp.tenant_id == "*"
+            ):
+                rls_exp_tenant = principal_exp.tenant_id
+            else:
+                rls_exp_tenant = tenant_filter or "*"
+            pool = await getattr(self.episodic_store, "_get_pool")()
             async with pool.acquire() as conn:
-                exp_rows = await conn.fetch(
-                    """
-                    DELETE FROM episodic_memories
-                    WHERE custom_metadata ? 'expires_at'
-                      AND (custom_metadata->>'expires_at') <= $1
-                    RETURNING episode_id::text, tenant_id, app_name, user_id, content_text
-                    """,
-                    now_iso_maint,
-                )
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", rls_exp_tenant
+                    )
+                    await conn.execute(
+                        "SELECT set_config('app.maintenance_sweep', 'true', true)"
+                    )
+                    exp_rows = await conn.fetch(
+                        """
+                        DELETE FROM episodic_memories
+                        WHERE custom_metadata ? 'expires_at'
+                          AND (custom_metadata->>'expires_at') <= $1
+                        RETURNING episode_id::text, tenant_id, app_name, user_id, content_text
+                        """,
+                        now_iso_maint,
+                    )
                 expired_memories += len(exp_rows)
                 for er in exp_rows:
                     await self._persist_revision(
@@ -2452,10 +2615,10 @@ class CompositeMemoryService(BaseMemoryService):
         pred_support: dict[str, int] = defaultdict(int)
         pred_pairs: dict[str, list[tuple[str, str]]] = defaultdict(list)
 
-        # 1. Inspect quarantined candidate vertices (InMemory OR PostgreSQL + Neo4j)
-        if hasattr(self.seed_store, "seeds"):
+        # 1. Inspect quarantined candidate vertices across any `SemanticStoreAdapter`
+        if hasattr(self.semantic_store, "seeds"):
             seeds_dict: dict[tuple[str, str], GraphVertexUpsert] = getattr(
-                self.seed_store, "seeds"
+                self.semantic_store, "seeds"
             )
             matching_seeds: list[tuple[GraphVertexUpsert, str, str]] = []
             for (t_id, _vid), seed in seeds_dict.items():
@@ -2519,8 +2682,8 @@ class CompositeMemoryService(BaseMemoryService):
                 seed.upper_class = tbox.resolve_upper_class(cand_cls)
                 seed.summary = clean_sum
                 seed.namespace = ctx.write_namespace
-        elif hasattr(self.seed_store, "_get_pool"):
-            pool = await getattr(self.seed_store, "_get_pool")()
+        elif hasattr(self.semantic_store, "_get_pool"):
+            pool = await getattr(self.semantic_store, "_get_pool")()
             async with pool.acquire() as conn:
                 async with conn.transaction():
                     await conn.execute(
@@ -2604,6 +2767,50 @@ class CompositeMemoryService(BaseMemoryService):
                                     "ns": ctx.write_namespace,
                                 },
                             )
+        elif hasattr(self.semantic_store, "list_namespace_seeds") and hasattr(
+            self.semantic_store, "upsert_semantic_seeds"
+        ):
+            ext_seeds = await self.semantic_store.list_namespace_seeds(
+                ctx, ctx.app_private_namespace, limit=200
+            )
+            ext_matches: list[tuple[GraphVertexUpsert, str, str]] = []
+            for s in ext_seeds:
+                m = re.search(r"\[ProposedClass=([^\]]+)\]\s*(.*)", s.summary)
+                if m:
+                    cand_cls = PlatformOntologyRegistrar.canonicalize_class_name(
+                        m.group(1).strip()
+                    )
+                    clean_sum = m.group(2).strip()
+                    class_support[cand_cls] += 1
+                    ext_matches.append((s, cand_cls, clean_sum))
+            promoted_seed_upserts: list[GraphVertexUpsert] = []
+            for s, cand_cls, clean_sum in ext_matches:
+                if class_support[cand_cls] < min_support_count:
+                    continue
+                if cand_cls not in tbox.classes:
+                    parent_upper = PlatformOntologyRegistrar.infer_upper_concept_parent(
+                        cand_cls
+                    )
+                    tbox.classes[cand_cls] = parent_upper
+                    promoted_classes[cand_cls] = parent_upper
+                    modifications.append(
+                        f"Promoted emergent class '{cand_cls}' -> '{parent_upper}' from SemanticStoreAdapter overflow"
+                    )
+                upper_c = tbox.resolve_upper_class(cand_cls)
+                s_vec = await self.embedder.embed(f"{s.canonical_name}: {clean_sum}")
+                promoted_seed_upserts.append(
+                    s.model_copy(
+                        update={
+                            "entity_class": cand_cls,
+                            "upper_class": upper_c,
+                            "summary": clean_sum,
+                            "namespace": ctx.write_namespace,
+                            "embedding": s_vec,
+                        }
+                    )
+                )
+            if promoted_seed_upserts:
+                await self.semantic_store.upsert_semantic_seeds(ctx, promoted_seed_upserts)
 
         # 2. Inspect quarantined candidate edges (InMemory OR Neo4j Cypher)
         if hasattr(self.graph, "edges"):
@@ -2878,8 +3085,8 @@ class CompositeMemoryService(BaseMemoryService):
         q_vec = await self.embedder.embed(query)
 
         seeds, episodes, matched_playbooks = await asyncio.gather(
-            self.seed_store.hybrid_seed_search(ctx, query, q_vec, limit=8),
-            self.seed_store.search_episodes(ctx, q_vec, limit=4),
+            self.semantic_store.hybrid_seed_search(ctx, query, q_vec, limit=8),
+            self.episodic_store.search_episodes(ctx, q_vec, limit=4),
             self.playbook_adapter.match_playbooks(
                 ctx.tenant_id, ctx.read_namespaces, q_vec
             ),
@@ -3888,17 +4095,24 @@ class CompositeMemoryService(BaseMemoryService):
         return {
             "adapters": {
                 "registry_adapter": type(self.registry).__name__,
-                "seed_store_adapter": type(self.seed_store).__name__,
+                "episodic_adapter": type(self.episodic_store).__name__,
+                "semantic_adapter": type(self.semantic_store).__name__,
+                "seed_store_adapter": type(self.episodic_store).__name__,
                 "graph_adapter": type(self.graph).__name__,
                 "playbook_adapter": type(self.playbook_adapter).__name__,
                 "embedding_adapter": type(self.embedder).__name__,
                 "extractor_adapter": type(self.extractor).__name__,
+                "split_episodic_and_semantic": self.episodic_store is not self.semantic_store,
             },
             "workers": {
                 "outbox_worker_running": bool(
-                    self._outbox_task is not None and not self._outbox_task.done()
+                    (self._outbox_task is not None and not self._outbox_task.done())
+                    or self.background_tasks.outbox_worker_running
                 ),
                 "maintenance_worker_running": self.maintenance_worker_running,
+                "auto_dream_scheduler_running": self.background_tasks.dream_scheduler_running,
+                "background_queue_workers_running": self.background_tasks.queue_workers_running,
+                "pending_queue_depth": self.background_tasks.pending_queue_depth,
                 "sync_outbox_immediately": self.sync_outbox_immediately,
             },
             "security": {
@@ -4061,55 +4275,20 @@ class CompositeMemoryService(BaseMemoryService):
         pred_counts: dict[str, int] = defaultdict(int)
         pred_meta: dict[str, dict[str, Any]] = {}
 
-        # 1. Inspect quarantined seed vertices across InMemory, PostgreSQL, or OpenSearch
+        # 1. Inspect quarantined seed vertices via `SemanticStoreAdapter`
         seed_rows: list[tuple[str, str]] = []
-        if hasattr(self.seed_store, "seeds"):
+        if hasattr(self.semantic_store, "list_namespace_seeds"):
+            ns_seeds = await self.semantic_store.list_namespace_seeds(
+                ctx, ctx.app_private_namespace, limit=200
+            )
+            seed_rows = [(s.canonical_name, s.summary) for s in ns_seeds]
+        elif hasattr(self.semantic_store, "seeds"):
             seeds_dict: dict[tuple[str, str], GraphVertexUpsert] = getattr(
-                self.seed_store, "seeds"
+                self.semantic_store, "seeds"
             )
             for (t_id, _vid), seed in seeds_dict.items():
                 if t_id == tenant_id and seed.namespace == ctx.app_private_namespace:
                     seed_rows.append((seed.canonical_name, seed.summary))
-        elif hasattr(self.seed_store, "_get_pool"):
-            pool = await getattr(self.seed_store, "_get_pool")()
-            async with pool.acquire() as conn:
-                async with conn.transaction():
-                    await conn.execute(
-                        "SELECT set_config('app.tenant_id', $1, true)", tenant_id
-                    )
-                    await conn.execute(
-                        "SELECT set_config('app.read_namespaces', $1, true)",
-                        ",".join(ctx.read_namespaces),
-                    )
-                    rows = await conn.fetch(
-                        """
-                        SELECT canonical_name, summary_text
-                        FROM graph_seed_index
-                        WHERE tenant_id = $1 AND namespace = $2 AND summary_text LIKE '[ProposedClass=%'
-                        """,
-                        tenant_id,
-                        ctx.app_private_namespace,
-                    )
-                seed_rows = [(str(r["canonical_name"]), str(r["summary_text"])) for r in rows]
-        elif hasattr(self.seed_store, "_get_client") and hasattr(self.seed_store, "seed_index"):
-            client = getattr(self.seed_store, "_get_client")()
-            resp = await client.search(
-                index=getattr(self.seed_store, "seed_index"),
-                body={
-                    "size": 200,
-                    "query": {
-                        "bool": {
-                            "filter": [
-                                {"term": {"tenant_id": tenant_id}},
-                                {"term": {"namespace": ctx.app_private_namespace}},
-                            ]
-                        }
-                    },
-                },
-            )
-            for h in resp.get("hits", {}).get("hits", []):
-                src = h.get("_source", {})
-                seed_rows.append((str(src.get("canonical_name", "")), str(src.get("summary", ""))))
 
         for cname, summary in seed_rows:
             m = re.search(r"\[ProposedClass=([^\]]+)\]\s*(.*)", summary)
@@ -4249,7 +4428,7 @@ class CompositeMemoryService(BaseMemoryService):
 
         if query.strip() and not include_historical:
             q_vec = await self.embedder.embed(query)
-            seeds = await self.seed_store.hybrid_seed_search(ctx, query, q_vec, limit=8)
+            seeds = await self.semantic_store.hybrid_seed_search(ctx, query, q_vec, limit=8)
             seed_ids = [s.vertex_id for s in seeds]
             if seed_ids:
                 return await self.graph.expand_active_subgraph(
@@ -4263,9 +4442,9 @@ class CompositeMemoryService(BaseMemoryService):
         # Direct namespace-scoped graph inspection (active, point-in-time `as_of_iso`, or full bi-temporal history)
         out: list[GraphFactReadResult] = []
         q_low = query.strip().lower()
-        if hasattr(self.graph, "edges") and hasattr(self.seed_store, "seeds"):
+        if hasattr(self.graph, "edges") and hasattr(self.semantic_store, "seeds"):
             seeds_dict: dict[tuple[str, str], GraphVertexUpsert] = getattr(
-                self.seed_store, "seeds"
+                self.semantic_store, "seeds"
             )
             for r in getattr(self.graph, "edges"):
                 if r.get("tenant_id") != tenant_id or r.get("namespace") not in ctx.read_namespaces:
@@ -4458,9 +4637,9 @@ class CompositeMemoryService(BaseMemoryService):
         t_norm = target_name.strip().lower()
         invalidated_count = 0
 
-        if hasattr(self.graph, "edges") and hasattr(self.seed_store, "seeds"):
+        if hasattr(self.graph, "edges") and hasattr(self.semantic_store, "seeds"):
             seeds_dict: dict[tuple[str, str], GraphVertexUpsert] = getattr(
-                self.seed_store, "seeds"
+                self.semantic_store, "seeds"
             )
             for edge in getattr(self.graph, "edges"):
                 if (
@@ -4721,10 +4900,10 @@ class CompositeMemoryService(BaseMemoryService):
                 "Forbidden: global transactional outbox status requires PLATFORM_ADMIN with tenant_id='*'"
             )
 
-        pending_ops = await self.seed_store.fetch_pending_outbox(batch_size=batch_size)
+        pending_ops = await self.episodic_store.fetch_pending_outbox(batch_size=batch_size)
         counts_by_status: dict[str, int] = {"PENDING_OR_RETRY": len(pending_ops)}
-        if hasattr(self.seed_store, "_get_pool"):
-            pool = await getattr(self.seed_store, "_get_pool")()
+        if hasattr(self.episodic_store, "_get_pool"):
+            pool = await getattr(self.episodic_store, "_get_pool")()
             async with pool.acquire() as conn:
                 rows = await conn.fetch(
                     """
@@ -4748,3 +4927,454 @@ class CompositeMemoryService(BaseMemoryService):
                 for op in pending_ops
             ],
         }
+
+    # ========================================================================
+    # APP-MANAGED BACKGROUND TASK SUPERVISOR & 7-STAGE AUTO-DREAMING ENGINE
+    # ========================================================================
+    async def start_background_workers(
+        self,
+        *,
+        enable_queue_workers: bool = True,
+        enable_outbox_relay: bool = True,
+        enable_auto_dream: bool | None = None,
+        run_dream_immediately: bool = False,
+    ) -> dict[str, Any]:
+        """Starts the app-managed background queue workers, outbox relay, and Auto-Dreaming scheduler."""
+        return await self.background_tasks.start(
+            enable_queue_workers=enable_queue_workers,
+            enable_outbox_relay=enable_outbox_relay,
+            enable_auto_dream=enable_auto_dream,
+            run_dream_immediately=run_dream_immediately,
+        )
+
+    async def stop_background_workers(
+        self, *, drain: bool = True, timeout_sec: float = 10.0
+    ) -> None:
+        """Gracefully drains in-flight background jobs and stops all managed daemons."""
+        await self.background_tasks.stop(drain=drain, timeout_sec=timeout_sec)
+        await self.stop_outbox_worker()
+        await self.stop_maintenance_worker()
+
+    async def drain_background_tasks(self, timeout_sec: float = 15.0) -> bool:
+        """Blocks until all queued background ingestion, trace, and dreaming tasks complete."""
+        return await self.background_tasks.drain(timeout_sec=timeout_sec)
+
+    async def enqueue_events_to_memory(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        events: Sequence[Event],
+        session_id: str | None = None,
+        custom_metadata: dict[str, Any] | None = None,
+        defer_extraction: bool | None = None,
+        extraction_mode: ExtractionMode | str | None = None,
+        segment_topically: bool = False,
+        extract_atomic_facts: bool = False,
+    ) -> BackgroundTaskRecord:
+        """
+        Enqueues turn ingestion onto the app-managed `BackgroundTaskManager` queue with
+        captured `AuthPrincipal` security context, exponential-backoff retries, and tracking.
+        """
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        events_snapshot = list(events)
+        meta_snapshot = dict(custom_metadata or {})
+
+        async def _run() -> dict[str, Any]:
+            await self.add_events_to_memory(
+                app_name=f"{tenant_id}:{clean_app}",
+                user_id=user_id,
+                events=events_snapshot,
+                session_id=session_id,
+                custom_metadata=meta_snapshot,
+                defer_extraction=defer_extraction,
+                extraction_mode=extraction_mode,
+                segment_topically=segment_topically,
+                extract_atomic_facts=extract_atomic_facts,
+            )
+            return {
+                "events_ingested": len(events_snapshot),
+                "session_id": session_id or "default_session",
+                "segment_topically": segment_topically,
+                "extract_atomic_facts": extract_atomic_facts,
+            }
+
+        return await self.background_tasks.submit_job(
+            task_type="INGEST_EVENTS",
+            tenant_id=tenant_id,
+            app_name=clean_app,
+            user_id=user_id,
+            payload_summary={
+                "events_count": len(events_snapshot),
+                "session_id": session_id or "default_session",
+                "extraction_mode": str(
+                    extraction_mode.value
+                    if isinstance(extraction_mode, ExtractionMode)
+                    else (extraction_mode or self.default_extraction_mode.value)
+                ),
+            },
+            runner_factory=_run,
+        )
+
+    async def enqueue_document_ingestion(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        content: str | bytes = "",
+        content_base64: str | None = None,
+        document_title: str = "Document",
+        filename: str = "",
+        mime_type: str = "",
+        session_id: str | None = None,
+        extract_ontology: bool = True,
+        register_playbooks: bool = True,
+        share_playbooks_in_domain: bool = True,
+    ) -> BackgroundTaskRecord:
+        """Enqueues multi-format document/SOP ingestion onto the managed background queue."""
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+
+        async def _run() -> dict[str, Any]:
+            rep = await self.ingest_document(
+                app_name=f"{tenant_id}:{clean_app}",
+                user_id=user_id,
+                content=content,
+                content_base64=content_base64,
+                document_title=document_title,
+                filename=filename,
+                mime_type=mime_type,
+                session_id=session_id,
+                extract_ontology=extract_ontology,
+                register_playbooks=register_playbooks,
+                share_playbooks_in_domain=share_playbooks_in_domain,
+            )
+            return rep.model_dump()
+
+        return await self.background_tasks.submit_job(
+            task_type="INGEST_DOCUMENT",
+            tenant_id=tenant_id,
+            app_name=clean_app,
+            user_id=user_id,
+            payload_summary={"document_title": document_title, "filename": filename},
+            runner_factory=_run,
+        )
+
+    async def enqueue_decision_trace(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        run_id: str,
+        session_id: str,
+        steps: Sequence[ReasoningTraceStep],
+    ) -> BackgroundTaskRecord:
+        """Enqueues Tier-3 procedural tool-trace persistence onto the managed background queue."""
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        steps_snapshot = list(steps)
+
+        async def _run() -> dict[str, Any]:
+            await self.record_decision_trace(
+                app_name=f"{tenant_id}:{clean_app}",
+                user_id=user_id,
+                run_id=run_id,
+                session_id=session_id,
+                steps=steps_snapshot,
+            )
+            return {"run_id": run_id, "steps_recorded": len(steps_snapshot)}
+
+        return await self.background_tasks.submit_job(
+            task_type="RECORD_TRACE",
+            tenant_id=tenant_id,
+            app_name=clean_app,
+            user_id=user_id,
+            payload_summary={"run_id": run_id, "steps_count": len(steps_snapshot)},
+            runner_factory=_run,
+        )
+
+    async def enqueue_auto_dream(
+        self,
+        *,
+        app_name: str | None = None,
+        tenant_id: str | None = None,
+        triggered_by: str = "api_async",
+        registrar: PlatformOntologyRegistrar | None = None,
+    ) -> BackgroundTaskRecord:
+        """Enqueues an asynchronous 7-Stage Auto-Dreaming consolidation cycle."""
+        principal = get_current_principal()
+        resolved_tenant = tenant_id
+        resolved_app = "*"
+        if app_name:
+            resolved_tenant, resolved_app = self._split_tenant_app(app_name)
+        elif principal is not None and principal.tenant_id != "*":
+            resolved_tenant = principal.tenant_id
+        eff_tenant = resolved_tenant or self.default_tenant_id
+
+        async def _run() -> dict[str, Any]:
+            rep = await self.background_tasks.run_dream_with_distributed_lock(
+                triggered_by=triggered_by,
+                tenant_id=resolved_tenant,
+                app_name=None if resolved_app == "*" else resolved_app,
+                registrar=registrar,
+            )
+            return rep.model_dump()
+
+        return await self.background_tasks.submit_job(
+            task_type="AUTO_DREAM_CYCLE",
+            tenant_id=eff_tenant,
+            app_name=resolved_app,
+            user_id=principal.subject if principal is not None else "dream_scheduler",
+            payload_summary={"triggered_by": triggered_by, "app_filter": resolved_app},
+            runner_factory=_run,
+        )
+
+    async def _synthesize_playbooks_from_recurring_traces(
+        self,
+        *,
+        min_support: int = 2,
+        tenant_filter: str | None = None,
+        app_filter: str | None = None,
+    ) -> int:
+        """
+        Stage 5 (Procedural Dreaming):
+        Discovers recurring multi-step tool trajectories (`>= min_support` runs with `>= 2` steps)
+        across recorded decision traces (both in-process & Neo4j/Neptune `:AgentRun -> :ToolCall`)
+        and synthesizes reusable Tier-3 `PlaybookRecord` SOPs into `self.playbook_adapter`.
+        """
+        from collections import defaultdict
+
+        trajectories: list[tuple[str, str, tuple[str, ...], str]] = []
+        seen_runs: set[tuple[str, str]] = set()
+
+        for tr in self._recorded_trace_history:
+            t_id = str(tr["tenant_id"])
+            a_name = str(tr["app_name"])
+            r_id = str(tr["run_id"])
+            if tenant_filter and t_id != tenant_filter:
+                continue
+            if app_filter and a_name != app_filter:
+                continue
+            seen_runs.add((t_id, r_id))
+            ordered_steps = sorted(
+                tr.get("steps") or [], key=lambda s: int(s.get("step_index", 0))
+            )
+            tool_seq = tuple(
+                str(s["tool_name"]).strip()
+                for s in ordered_steps
+                if str(s.get("tool_name", "")).strip()
+            )
+            if len(tool_seq) >= 2:
+                first_in = str(ordered_steps[0].get("tool_input_summary") or "")[:100]
+                trajectories.append((t_id, a_name, tool_seq, first_in))
+
+        if hasattr(self.graph, "_run_cypher"):
+            c_tid = tenant_filter or self.default_tenant_id
+            cypher_runs = await getattr(self.graph, "_run_cypher")(
+                c_tid,
+                """
+                MATCH (run:AgentRun)-[es:EXECUTED_STEP]->(tc:ToolCall)
+                RETURN run.tenant_id AS tenant_id,
+                       coalesce(run.app_name, 'agent') AS app_name,
+                       run.`~id` AS run_id,
+                       es.step_index AS step_index,
+                       tc.tool_name AS tool_name,
+                       coalesce(tc.input_summary, '') AS input_summary
+                ORDER BY run.`~id` ASC, es.step_index ASC
+                LIMIT 400
+                """,
+                {},
+            )
+            by_run: dict[tuple[str, str, str], list[tuple[int, str, str]]] = defaultdict(list)
+            for r in cypher_runs:
+                t_id = str(r.get("tenant_id") or "")
+                a_name = str(r.get("app_name") or "agent")
+                r_id = str(r.get("run_id") or "")
+                if not t_id or not r_id or (t_id, r_id) in seen_runs:
+                    continue
+                if tenant_filter and t_id != tenant_filter:
+                    continue
+                if app_filter and a_name != app_filter:
+                    continue
+                by_run[(t_id, a_name, r_id)].append(
+                    (
+                        int(r.get("step_index") or 0),
+                        str(r.get("tool_name") or ""),
+                        str(r.get("input_summary") or ""),
+                    )
+                )
+            for (t_id, a_name, _r_id), st_list in by_run.items():
+                st_list.sort(key=lambda x: x[0])
+                tool_seq = tuple(t for (_idx, t, _inp) in st_list if t)
+                if len(tool_seq) >= 2:
+                    trajectories.append((t_id, a_name, tool_seq, st_list[0][2][:100]))
+
+        grouped: dict[tuple[str, str, tuple[str, ...]], list[str]] = defaultdict(list)
+        for t_id, a_name, seq, sample_in in trajectories:
+            grouped[(t_id, a_name, seq)].append(sample_in)
+
+        synthesized = 0
+        for (t_id, a_name, seq), inputs in grouped.items():
+            if len(inputs) < min_support:
+                continue
+            existing_pbs = await self.list_playbooks(f"{t_id}:{a_name}", user_id="auto_dreamer")
+            if any(tuple(pb.workflow_steps) == seq for pb in existing_pbs):
+                continue
+            readable_chain = " -> ".join(seq)
+            intent_str = f"[AUTO_DREAM_SOP] {a_name} workflow: {readable_chain}"
+            sample_hint = next((s for s in inputs if s.strip()), "")
+            summary_str = (
+                f"Auto-synthesized during Dream Consolidation from {len(inputs)} recurring "
+                f"executions ({readable_chain}). Sample trigger context: {sample_hint or 'standard run'}."
+            )
+            pb = await self.register_playbook(
+                app_name=f"{t_id}:{a_name}",
+                user_id="auto_dreamer",
+                trigger_intent=intent_str,
+                workflow_steps=list(seq),
+                resolution_summary=summary_str,
+                share_in_domain=True,
+            )
+            await self._persist_revision(
+                MemoryRevisionRecord(
+                    tenant_id=t_id,
+                    app_name=a_name,
+                    user_id="auto_dreamer",
+                    memory_id=f"playbook:{pb.playbook_id}",
+                    action="AUTO_DREAM_PLAYBOOK",
+                    new_content=intent_str,
+                    reason=f"Synthesized from {len(inputs)} recurring tool traces during Auto-Dreaming",
+                    actor="auto_dream_engine",
+                )
+            )
+            synthesized += 1
+        return synthesized
+
+    async def run_auto_dream_cycle(
+        self,
+        *,
+        triggered_by: str = "manual",
+        tenant_id: str | None = None,
+        app_name: str | None = None,
+        config: AutoDreamConfig | None = None,
+        registrar: PlatformOntologyRegistrar | None = None,
+    ) -> AutoDreamReport:
+        """
+        Executes the full 7-Stage Auto-Dreaming Cognitive Consolidation Pipeline:
+          1. Sleep-Time Deferred Ontology Extraction (& optional Atomic-Fact Distillation)
+          2. Transactional Graph Outbox Relay Drain
+          3. Ephemeral Chitchat & Expired TTL Memory Sweep
+          4. Verbose Multi-Turn Session Compaction (`[AUTO_SESSION_SUMMARY]`)
+          5. Procedural Dreaming: Implicit Playbook Synthesis from Recurring Tool Traces
+          6. Ontology Dreaming: Bucket-2 Overflow Consensus Scan (Recommend or Auto-Promote)
+          7. Semantic Dreaming: Layer-3 Relational Entity Dossier Synthesis & Re-Embedding
+        """
+        principal = get_current_principal()
+        if principal is not None:
+            is_global = (
+                principal.has_role(MemoryRole.PLATFORM_ADMIN)
+                and principal.tenant_id == "*"
+            )
+            if not is_global:
+                if not (
+                    principal.has_role(MemoryRole.ONTOLOGY_STEWARD)
+                    or principal.has_role(MemoryRole.PLATFORM_ADMIN)
+                    or principal.has_role(MemoryRole.AGENT)
+                ):
+                    raise PermissionError(
+                        f"Forbidden: Auto-Dreaming requires AGENT, ONTOLOGY_STEWARD, or PLATFORM_ADMIN (caller '{principal.subject}')"
+                    )
+                if tenant_id and tenant_id != principal.tenant_id:
+                    raise PermissionError(
+                        f"Tenant isolation violation: principal '{principal.subject}' cannot trigger Auto-Dreaming for tenant '{tenant_id}'"
+                    )
+                tenant_id = principal.tenant_id
+
+        clean_app = app_name.split(":", 1)[-1] if app_name else None
+        if app_name and ":" in app_name and not tenant_id:
+            tenant_id = app_name.split(":", 1)[0]
+
+        cfg = config or self.background_tasks.dream_config
+        t0 = time.perf_counter()
+
+        # Stage 2 pre-drain + Stages 1, 3, 4, 7 via core maintenance & semantic dossier pass
+        outbox_flushed = await self.process_outbox_batch(batch_size=50)
+        maint = await self.run_memory_maintenance(
+            min_episodes_to_compact=cfg.min_episodes_to_compact,
+            min_overflow_confidence=cfg.min_overflow_confidence,
+            tenant_filter=tenant_id,
+        )
+        outbox_flushed += await self.process_outbox_batch(batch_size=50)
+
+        # Stage 5: Procedural Dreaming — Synthesize Playbooks from Recurring Multi-Step Tool Traces
+        synthesized_pbs = 0
+        if cfg.synthesize_playbooks_from_traces:
+            synthesized_pbs = await self._synthesize_playbooks_from_recurring_traces(
+                min_support=cfg.min_trace_support_for_playbook,
+                tenant_filter=tenant_id,
+                app_filter=clean_app,
+            )
+
+        # Stage 6: Ontology Dreaming — Scan Bucket-2 Overflow across registered apps
+        auto_evolved_apps: list[str] = []
+        overflow_recommendations: list[dict[str, Any]] = []
+        registered_apps = await self.list_registered_apps(tenant_id=tenant_id)
+        for app_row in registered_apps:
+            t_id = str(app_row["tenant_id"])
+            a_name = str(app_row["app_name"])
+            if clean_app and a_name != clean_app:
+                continue
+            ov = await self.inspect_app_ontology_overflow(f"{t_id}:{a_name}")
+            qualifying_classes = [
+                c
+                for c in ov.get("candidate_classes", [])
+                if int(c.get("support_count", 0)) >= cfg.auto_evolve_min_support
+                and not c.get("already_in_tbox")
+            ]
+            qualifying_rels = [
+                r
+                for r in ov.get("candidate_relations", [])
+                if int(r.get("support_count", 0)) >= cfg.auto_evolve_min_support
+                and float(r.get("max_confidence", 0.0)) >= cfg.auto_evolve_min_confidence
+                and not r.get("already_in_tbox")
+            ]
+            if qualifying_classes or qualifying_rels:
+                if cfg.auto_evolve_overflow:
+                    await self.evolve_app_ontology_from_overflow(
+                        f"{t_id}:{a_name}",
+                        min_confidence_to_promote=cfg.auto_evolve_min_confidence,
+                        min_support_count=cfg.auto_evolve_min_support,
+                        registrar=registrar,
+                    )
+                    auto_evolved_apps.append(f"{t_id}:{a_name}")
+                else:
+                    overflow_recommendations.append(
+                        {
+                            "app_name": f"{t_id}:{a_name}",
+                            "recommended_classes": [
+                                c["proposed_class"] for c in qualifying_classes
+                            ],
+                            "recommended_relations": [
+                                r["proposed_predicate"] for r in qualifying_rels
+                            ],
+                        }
+                    )
+
+        return AutoDreamReport(
+            triggered_by=triggered_by,
+            tenant_filter=tenant_id,
+            app_filter=clean_app,
+            sleep_time_extracted_batches=int(maint.get("sleep_time_extracted_batches", 0)),
+            sleep_time_extracted_episodes=int(maint.get("sleep_time_extracted_episodes", 0)),
+            outbox_flushed=outbox_flushed,
+            pruned_ephemeral_episodes=int(maint.get("pruned_ephemeral_episodes", 0)),
+            expired_ttl_episodes=int(maint.get("expired_memories", 0)),
+            compacted_raw_episodes=int(maint.get("compacted_raw_episodes", 0)),
+            summaries_created=int(maint.get("summaries_created", 0)),
+            pruned_low_confidence_overflow_edges=int(
+                maint.get("pruned_low_confidence_overflow_edges", 0)
+            ),
+            synthesized_playbooks=synthesized_pbs,
+            auto_evolved_apps=auto_evolved_apps,
+            overflow_recommendations=overflow_recommendations,
+            synthesized_entity_dossiers=int(maint.get("synthesized_entity_dossiers", 0)),
+            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        )

@@ -329,6 +329,7 @@ class AuthPolicyConfig:
             "certify_domain_pack",
             "register_app_manifest",
             "evolve_app_ontology",
+            "invalidate_graph_fact",
         ):
             return MemoryRole.ONTOLOGY_STEWARD
         if name in (
@@ -338,6 +339,7 @@ class AuthPolicyConfig:
             "record_decision_trace",
             "register_playbook",
             "edit_working_memory_block",
+            "trigger_auto_dream",
         ):
             return MemoryRole.AGENT
         if name in (
@@ -346,6 +348,9 @@ class AuthPolicyConfig:
             "inspect_platform_governance",
             "list_user_memories",
             "get_memory_revisions",
+            "inspect_background_tasks",
+            "inspect_graph_facts",
+            "inspect_ontology_overflow",
         ):
             return MemoryRole.READER
         # Default-deny safe fallback for any unknown tool
@@ -391,7 +396,7 @@ class AuthPolicyConfig:
         # Explicitly read-only POST query routes
         if p.endswith("/v1/memory/search") or p.endswith("/v1/memory/check-answerable"):
             return MemoryRole.READER
-        # Agent Data-Plane write routes
+        # Agent Data-Plane & Managed Background Task routes
         if any(
             seg in p
             for seg in (
@@ -400,6 +405,7 @@ class AuthPolicyConfig:
                 "/v1/memory/blocks",
                 "/v1/traces",
                 "/v1/playbooks",
+                "/v1/tasks",
             )
         ):
             return MemoryRole.READER if m == "GET" else MemoryRole.AGENT

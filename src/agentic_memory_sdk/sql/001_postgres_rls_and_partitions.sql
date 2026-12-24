@@ -210,6 +210,28 @@ CREATE TABLE IF NOT EXISTS harmonic_cue_anchors (
 CREATE INDEX IF NOT EXISTS idx_harmonic_cues_scope
     ON harmonic_cue_anchors (tenant_id, app_name, user_id);
 
+-- 7d. Durable App-Managed Background Tasks & Auto-Dreaming Job Registry
+CREATE TABLE IF NOT EXISTS platform_background_tasks (
+    task_id         TEXT PRIMARY KEY,
+    task_type       TEXT NOT NULL,
+    tenant_id       TEXT NOT NULL,
+    app_name        TEXT NOT NULL,
+    user_id         TEXT NOT NULL DEFAULT 'system',
+    status          TEXT NOT NULL,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    max_attempts    INTEGER NOT NULL DEFAULT 3,
+    created_at      TEXT NOT NULL,
+    started_at      TEXT,
+    finished_at     TEXT,
+    duration_ms     DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    payload_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+    result          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    last_error      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_bg_tasks_tenant_status
+    ON platform_background_tasks (tenant_id, status, created_at DESC);
+
 ALTER FUNCTION provision_tenant_memory_partitions(TEXT) SECURITY DEFINER;
 
 GRANT USAGE ON SCHEMA public TO platform_app_user;
@@ -232,6 +254,20 @@ ALTER TABLE working_memory_blocks FORCE ROW LEVEL SECURITY;
 
 ALTER TABLE harmonic_cue_anchors ENABLE ROW LEVEL SECURITY;
 ALTER TABLE harmonic_cue_anchors FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE platform_background_tasks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE platform_background_tasks FORCE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS bg_tasks_tenant_policy ON platform_background_tasks;
+CREATE POLICY bg_tasks_tenant_policy ON platform_background_tasks
+    USING (
+        tenant_id = current_setting('app.tenant_id', true)
+        OR current_setting('app.tenant_id', true) = '*'
+    )
+    WITH CHECK (
+        tenant_id = current_setting('app.tenant_id', true)
+        OR current_setting('app.tenant_id', true) = '*'
+    );
 
 DROP POLICY IF EXISTS harmonic_cues_isolation_policy ON harmonic_cue_anchors;
 CREATE POLICY harmonic_cues_isolation_policy ON harmonic_cue_anchors
@@ -268,17 +304,30 @@ CREATE POLICY working_blocks_tenant_policy ON working_memory_blocks
         OR current_setting('app.tenant_id', true) = '*'
     );
 
--- Episodic Policy: Strictly isolated to (tenant_id, app_name, user_id)
+-- Episodic Policy: Strictly isolated to (tenant_id, app_name, user_id), with fail-closed
+-- tenant-scoped maintenance/Auto-Dreaming sweep when `app.maintenance_sweep = 'true'`
 DROP POLICY IF EXISTS episodic_isolation_policy ON episodic_memories;
 CREATE POLICY episodic_isolation_policy ON episodic_memories
     USING (
-        tenant_id = current_setting('app.tenant_id', true)
-        AND app_name = current_setting('app.app_name', true)
-        AND user_id = current_setting('app.user_id', true)
+        (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND app_name = current_setting('app.app_name', true)
+            AND user_id = current_setting('app.user_id', true)
+        )
+        OR (
+            current_setting('app.maintenance_sweep', true) = 'true'
+            AND (
+                tenant_id = current_setting('app.tenant_id', true)
+                OR current_setting('app.tenant_id', true) = '*'
+            )
+        )
     )
     WITH CHECK (
         tenant_id = current_setting('app.tenant_id', true)
-        AND app_name = current_setting('app.app_name', true)
+        AND (
+            app_name = current_setting('app.app_name', true)
+            OR current_setting('app.maintenance_sweep', true) = 'true'
+        )
     );
 
 -- Graph Seed Read Policy: Read across authorized namespaces ('app:*', 'domain:*', 'global:*')
@@ -308,6 +357,17 @@ CREATE POLICY graph_seed_update_policy ON graph_seed_index
         AND namespace = ANY (string_to_array(current_setting('app.read_namespaces', true), ','))
     )
     WITH CHECK (
+        tenant_id = current_setting('app.tenant_id', true)
+        AND namespace IN (
+            current_setting('app.write_namespace', true),
+            'app:' || current_setting('app.tenant_id', true) || ':' || current_setting('app.app_name', true),
+            'user:' || current_setting('app.tenant_id', true) || ':' || current_setting('app.user_id', true)
+        )
+    );
+
+DROP POLICY IF EXISTS graph_seed_delete_policy ON graph_seed_index;
+CREATE POLICY graph_seed_delete_policy ON graph_seed_index
+    FOR DELETE USING (
         tenant_id = current_setting('app.tenant_id', true)
         AND namespace IN (
             current_setting('app.write_namespace', true),

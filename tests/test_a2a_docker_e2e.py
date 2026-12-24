@@ -2046,6 +2046,486 @@ async def test_live_docker_enterprise_multi_domain_connected_agents_human_govern
         await pg_app.close()
 
 
+@pytest.mark.asyncio
+async def test_live_docker_split_adapters_adk_plugin_langgraph_hooks_mcp_and_auto_dreaming():
+    """
+    Live Docker Multi-Database Split Hexagonal Adapter + Native ADK/LangGraph/MCP + Auto-Dreaming E2E:
+      - Episodic Layer:  Live Docker PostgreSQL 16 (`PostgresEpisodicAdapter`, `platform_app_user` `NOBYPASSRLS`)
+      - Semantic Layer:  Live Docker Redis 7 (`RedisSemanticAdapter` — physically separate from Episodic Postgres!)
+      - Graph Layer:     Live Docker Neo4j 5 (`Neo4jGraphAdapter` — physically separate bi-temporal openCypher graph!)
+      - Playbook Layer:  Live Docker Redis 7 (`RedisPlaybookAndWorkingAdapter`)
+    Verifies:
+      1. Native Google ADK `Runner` + `CompositeMemoryAdkPlugin(background_commit=True)` zero-boilerplate
+         turn & tool-trace extraction into managed PostgreSQL RLS `platform_background_tasks`.
+      2. Native LangGraph `create_react_agent` + `create_langgraph_model_hooks(background_commit=True)`
+         automatic cross-framework recall (`pre_model_hook`) and non-blocking turn/trace commit (`post_model_hook`).
+      3. MCP `2026-07-28` background `commit_episode(extraction_mode='sleep_time', background=True)`,
+         `inspect_background_tasks`, and `trigger_auto_dream(wait=True)` synthesizing a live Redis
+         `[AUTO_DREAM_SOP]` playbook from Neo4j `:AgentRun->:ToolCall` traces + live Redis `[Dossier: ...]`
+         semantic vertices!
+    """
+    import uuid
+    import httpx
+    from google.adk.agents import LlmAgent
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_response import LlmResponse
+    from google.adk.runners import Runner
+    from google.adk.sessions.in_memory_session_service import InMemorySessionService
+    from google.genai import types as genai_types
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from langgraph.prebuilt import create_react_agent
+
+    from agentic_memory_sdk import (
+        AppMemoryManifest,
+        AuthPolicyConfig,
+        AutoDreamConfig,
+        CompositeMemoryAdkPlugin,
+        CompositeMemoryService,
+        DeterministicHashEmbeddingAdapter,
+        DomainPackSpec,
+        ExtractedEntity,
+        ExtractedFact,
+        ExtractionPayload,
+        GovernanceTier,
+        LangGraphCompositeMemoryStore,
+        MemoryRole,
+        Neo4jGraphAdapter,
+        OllamaEmbeddingAdapter,
+        PlatformOntologyRegistrar,
+        PostgresEpisodicAdapter,
+        RedisPlaybookAndWorkingAdapter,
+        RedisSemanticAdapter,
+        RelationRule,
+        RemoteCompositeMemoryService,
+        RuleBasedMockExtractorAdapter,
+        create_langgraph_model_hooks,
+        create_memory_platform_app,
+        mint_hs256_jwt,
+    )
+
+    if not (
+        _port_open("127.0.0.1", 5433)
+        and _port_open("127.0.0.1", 7687)
+        and _port_open("127.0.0.1", 6379)
+    ):
+        pytest.skip("Docker Postgres (:5433), Neo4j (:7687), and Redis (:6379) not running.")
+
+    tid = f"split_ent_{uuid.uuid4().hex[:6]}"
+    rival_tid = f"rival_ent_{uuid.uuid4().hex[:6]}"
+    jwt_secret = "live-docker-split-adapters-auto-dream-secret-2026"
+
+    admin_pg = PostgresEpisodicAdapter(
+        dsn="postgresql://platform_admin:platform_secret@127.0.0.1:5433/adk_memory_platform",
+        min_pool_size=1,
+        max_pool_size=2,
+    )
+    await admin_pg.init_schema(embedding_dim=1536, default_tenant=tid)
+    await admin_pg.close()
+
+    pg_episodic = PostgresEpisodicAdapter(
+        dsn="postgresql://platform_app_user:platform_secret@127.0.0.1:5433/adk_memory_platform",
+        min_pool_size=1,
+        max_pool_size=6,
+    )
+    redis_semantic = RedisSemanticAdapter(
+        redis_url="redis://127.0.0.1:6379/0",
+        key_prefix=f"adk_sem_{tid}",
+    )
+    neo4j_graph = Neo4jGraphAdapter(
+        uri="bolt://127.0.0.1:7687",
+        auth=("neo4j", "platform_secret"),
+    )
+    redis_playbooks = RedisPlaybookAndWorkingAdapter(
+        redis_url="redis://127.0.0.1:6379/0",
+        key_prefix=f"adk_pb_{tid}",
+    )
+
+    ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    use_ollama_embed = False
+    if _port_open("127.0.0.1", 11434):
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as hc:
+                tags = (await hc.get(f"{ollama_url}/api/tags")).json().get("models", [])
+                use_ollama_embed = any(
+                    str(m.get("name", "")).startswith("nomic-embed-text") for m in tags
+                )
+        except httpx.HTTPError:
+            use_ollama_embed = False
+
+    embedder = (
+        OllamaEmbeddingAdapter(model="nomic-embed-text", base_url=ollama_url, target_dim=1536)
+        if use_ollama_embed
+        else DeterministicHashEmbeddingAdapter(dim=1536)
+    )
+
+    extractor = RuleBasedMockExtractorAdapter()
+    extractor.add_keyword_rule(
+        "ord-77500 is fulfilled by fc-austin-01",
+        ExtractionPayload(
+            entities=[
+                ExtractedEntity(canonical_name="ORD-77500", entity_class="CustomerOrder", summary="Order ORD-77500"),
+                ExtractedEntity(canonical_name="FC-Austin-01", entity_class="FulfillmentCenter", summary="Austin Hub"),
+            ],
+            facts=[
+                ExtractedFact(
+                    source_entity="ORD-77500",
+                    source_class="CustomerOrder",
+                    predicate="FULFILLED_BY",
+                    target_entity="FC-Austin-01",
+                    target_class="FulfillmentCenter",
+                    fact_summary="ORD-77500 is fulfilled by FC-Austin-01",
+                    valid_from="2026-09-01T00:00:00Z",
+                )
+            ],
+        ),
+    )
+    extractor.add_keyword_rule(
+        "ord-77500 rerouted to fc-denver-02",
+        ExtractionPayload(
+            entities=[
+                ExtractedEntity(canonical_name="ORD-77500", entity_class="CustomerOrder", summary="Order ORD-77500"),
+                ExtractedEntity(canonical_name="FC-Denver-02", entity_class="FulfillmentCenter", summary="Denver Hub"),
+            ],
+            facts=[
+                ExtractedFact(
+                    source_entity="ORD-77500",
+                    source_class="CustomerOrder",
+                    predicate="FULFILLED_BY",
+                    target_entity="FC-Denver-02",
+                    target_class="FulfillmentCenter",
+                    fact_summary="ORD-77500 rerouted to FC-Denver-02",
+                    valid_from="2026-09-10T00:00:00Z",
+                )
+            ],
+        ),
+    )
+    extractor.add_keyword_rule(
+        "ord-77999 is fulfilled by fc-miami-04",
+        ExtractionPayload(
+            entities=[
+                ExtractedEntity(canonical_name="ORD-77999", entity_class="CustomerOrder", summary="Order ORD-77999"),
+                ExtractedEntity(canonical_name="FC-Miami-04", entity_class="FulfillmentCenter", summary="Miami Hub"),
+            ],
+            facts=[
+                ExtractedFact(
+                    source_entity="ORD-77999",
+                    source_class="CustomerOrder",
+                    predicate="FULFILLED_BY",
+                    target_entity="FC-Miami-04",
+                    target_class="FulfillmentCenter",
+                    fact_summary="ORD-77999 is fulfilled by FC-Miami-04",
+                    valid_from="2026-09-12T00:00:00Z",
+                )
+            ],
+        ),
+    )
+
+    service = CompositeMemoryService.from_modular_adapters(
+        registry_adapter=pg_episodic,
+        episodic_adapter=pg_episodic,
+        semantic_adapter=redis_semantic,
+        graph_adapter=neo4j_graph,
+        playbook_adapter=redis_playbooks,
+        embedding_adapter=embedder,
+        extractor_adapter=extractor,
+        default_tenant_id=tid,
+        auto_dream_config=AutoDreamConfig(
+            enabled=True,
+            interval_sec=120.0,
+            write_trigger_threshold=50,
+            min_episodes_to_compact=2,
+            synthesize_playbooks_from_traces=True,
+            min_trace_support_for_playbook=2,
+        ),
+    )
+    registrar = PlatformOntologyRegistrar(pg_episodic)
+    registrar.register_domain_pack(
+        DomainPackSpec(
+            pack_id="retail_split@1.0.0",
+            domain_name="retail_split",
+            version="1.0.0",
+            classes={"CustomerOrder": "p:Object", "FulfillmentCenter": "p:SpatialLocation"},
+            relations={
+                "FULFILLED_BY": RelationRule(
+                    predicate="FULFILLED_BY",
+                    domain_class="CustomerOrder",
+                    range_class="FulfillmentCenter",
+                    is_functional=True,
+                )
+            },
+        )
+    )
+    await registrar.register_adk_app(
+        AppMemoryManifest(
+            tenant_id=tid,
+            app_name="fulfillment_ops",
+            governance_tier=GovernanceTier.TIER2_DOMAIN_SHARED,
+            subscribed_domain_packs=["retail_split@1.0.0"],
+        )
+    )
+
+    app = create_memory_platform_app(
+        service=service,
+        registrar=registrar,
+        enable_auto_dream=True,
+        auth_policy=AuthPolicyConfig(enabled=True, jwt_secret=jwt_secret),
+    )
+    await service.start_background_workers(enable_auto_dream=True)
+
+    agent_jwt = mint_hs256_jwt(
+        {"sub": "svc_fulfillment", "tenant_id": tid, "roles": [MemoryRole.AGENT.value]},
+        jwt_secret,
+    )
+    rival_jwt = mint_hs256_jwt(
+        {"sub": "svc_rival", "tenant_id": rival_tid, "roles": [MemoryRole.AGENT.value]},
+        jwt_secret,
+    )
+
+    def check_warehouse_stock(order_id: str) -> dict[str, str]:
+        """Check stock availability for an order."""
+        return {"order_id": order_id, "available": "true"}
+
+    def assign_fulfillment_dock(hub: str) -> dict[str, str]:
+        """Assign outbound loading dock at a fulfillment center."""
+        return {"hub": hub, "dock": "DOCK-9"}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://split-memory.internal",
+        ) as http:
+            remote = RemoteCompositeMemoryService(
+                base_url="http://split-memory.internal",
+                api_key=agent_jwt,
+                http_client=http,
+            )
+
+            # 1. Verify Split Storage Topology (`Postgres` Episodic + `Redis` Semantic + `Neo4j` Graph)
+            topo = await remote.get_platform_topology()
+            assert topo["adapters"]["episodic_adapter"] == "PostgresPgVectorAdapter"
+            assert topo["adapters"]["semantic_adapter"] == "RedisEpisodicAndSeedAdapter"
+            assert topo["adapters"]["graph_adapter"] == "Neo4jGraphAdapter"
+            assert topo["adapters"]["split_episodic_and_semantic"] is True
+
+            # 2. Agent 1: Real Google ADK `Runner` + `CompositeMemoryAdkPlugin`
+            class _LiveAdkLlm(BaseLlm):
+                model: str = "live-adk-scripted"
+                step: int = 0
+
+                async def generate_content_async(self, llm_request, stream: bool = False):
+                    self.step += 1
+                    if self.step == 1:
+                        yield LlmResponse(
+                            content=genai_types.Content(
+                                role="model",
+                                parts=[
+                                    genai_types.Part.from_function_call(
+                                        name="check_warehouse_stock",
+                                        args={"order_id": "ORD-77500"},
+                                    )
+                                ],
+                            )
+                        )
+                    elif self.step == 2:
+                        yield LlmResponse(
+                            content=genai_types.Content(
+                                role="model",
+                                parts=[
+                                    genai_types.Part.from_function_call(
+                                        name="assign_fulfillment_dock",
+                                        args={"hub": "FC-Austin-01"},
+                                    )
+                                ],
+                            )
+                        )
+                    else:
+                        yield LlmResponse(
+                            content=genai_types.Content(
+                                role="model",
+                                parts=[
+                                    genai_types.Part.from_text(
+                                        text="ORD-77500 is fulfilled by FC-Austin-01 at DOCK-9."
+                                    )
+                                ],
+                            )
+                        )
+
+            adk_plugin = CompositeMemoryAdkPlugin(
+                remote,
+                default_app_name=f"{tid}:fulfillment_ops",
+                background_commit=True,
+            )
+            session_svc = InMemorySessionService()
+            await session_svc.create_session(
+                app_name=f"{tid}:fulfillment_ops", user_id="ops_maria", session_id="s_adk_1"
+            )
+            adk_runner = Runner(
+                app_name=f"{tid}:fulfillment_ops",
+                agent=LlmAgent(
+                    name="fulfillment_ops",
+                    model=_LiveAdkLlm(),
+                    tools=[check_warehouse_stock, assign_fulfillment_dock],
+                ),
+                session_service=session_svc,
+                memory_service=remote,
+                plugins=[adk_plugin],
+            )
+            async for _ in adk_runner.run_async(
+                user_id="ops_maria",
+                session_id="s_adk_1",
+                new_message=genai_types.Content(
+                    role="user",
+                    parts=[genai_types.Part.from_text(text="ORD-77500 is fulfilled by FC-Austin-01.")],
+                ),
+            ):
+                pass
+            await service.drain_background_tasks()
+
+            # 3. Agent 2: Real LangGraph `create_react_agent` + `create_langgraph_model_hooks`
+            lg_prompts: list[str] = []
+
+            class _LiveLangGraphChat(BaseChatModel):
+                call_n: int = 0
+
+                @property
+                def _llm_type(self) -> str:
+                    return "live-lg-scripted"
+
+                def bind_tools(self, tools, **kwargs):
+                    return self
+
+                def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                    lg_prompts.append(
+                        "\n".join(str(getattr(m, "content", "")) for m in messages)
+                    )
+                    self.call_n += 1
+                    if self.call_n == 1:
+                        m = AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "id": "call_1",
+                                    "name": "check_warehouse_stock",
+                                    "args": {"order_id": "ORD-77500"},
+                                }
+                            ],
+                        )
+                    elif self.call_n == 2:
+                        m = AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "id": "call_2",
+                                    "name": "assign_fulfillment_dock",
+                                    "args": {"hub": "FC-Denver-02"},
+                                }
+                            ],
+                        )
+                    else:
+                        m = AIMessage(
+                            content="ORD-77500 rerouted to FC-Denver-02 after Austin dock capacity check."
+                        )
+                    return ChatResult(generations=[ChatGeneration(message=m)])
+
+            lg_hooks = create_langgraph_model_hooks(
+                remote,
+                default_app_name=f"{tid}:fulfillment_ops",
+                default_user_id="ops_maria",
+                background_commit=True,
+            )
+            lg_agent = create_react_agent(
+                _LiveLangGraphChat(),
+                tools=[check_warehouse_stock, assign_fulfillment_dock],
+                store=LangGraphCompositeMemoryStore(
+                    remote,
+                    default_app_name=f"{tid}:fulfillment_ops",
+                    default_user_id="ops_maria",
+                ),
+                pre_model_hook=lg_hooks.pre_model_hook,
+                post_model_hook=lg_hooks.post_model_hook,
+            )
+            await lg_agent.ainvoke(
+                {"messages": [HumanMessage(content="Where is ORD-77500 currently fulfilled and rerouted?")]},
+                config={"configurable": {"thread_id": "s_lg_1"}},
+            )
+            # LangGraph `pre_model_hook` automatically recalled ADK's `FC-Austin-01` across Redis Semantic + Neo4j!
+            assert any("FC-Austin-01" in p for p in lg_prompts)
+            await service.drain_background_tasks()
+
+            # 4. Agent 3 (MCP `2026-07-28`): Queue Sleep-Time turn + Trigger 7-Stage Auto-Dreaming!
+            mcp_ingest = await http.post(
+                "/v1/mcp/call",
+                headers={"Authorization": f"Bearer {agent_jwt}"},
+                json={
+                    "tool_name": "commit_episode",
+                    "arguments": {
+                        "app_name": f"{tid}:fulfillment_ops",
+                        "user_id": "ops_maria",
+                        "raw_payload": "ORD-77999 is fulfilled by FC-Miami-04.",
+                        "session_id": "s_mcp_sleep",
+                        "extraction_mode": "sleep_time",
+                        "background": True,
+                    },
+                },
+            )
+            assert mcp_ingest.status_code == 200 and mcp_ingest.json()["result"]["status"] == "queued"
+            await service.drain_background_tasks()
+
+            mcp_dream = await http.post(
+                "/v1/mcp/call",
+                headers={"Authorization": f"Bearer {agent_jwt}"},
+                json={
+                    "tool_name": "trigger_auto_dream",
+                    "arguments": {"app_name": f"{tid}:fulfillment_ops", "wait": True},
+                },
+            )
+            assert mcp_dream.status_code == 200
+            dream_rep = mcp_dream.json()["result"]
+            assert dream_rep["sleep_time_extracted_episodes"] >= 1
+            assert dream_rep["synthesized_playbooks"] >= 1
+            assert dream_rep["synthesized_entity_dossiers"] >= 1
+
+            # Verify Neo4j has BOTH active `FC-Denver-02` (functional reroute!) AND `FC-Miami-04` (from Sleep-Time dream)!
+            facts_res = await remote.list_graph_facts(
+                app_name=f"{tid}:fulfillment_ops", user_id="ops_maria"
+            )
+            active_targets = {f["target_name"] for f in facts_res["facts"]}
+            assert {"FC-Denver-02", "FC-Miami-04"}.issubset(active_targets)
+            assert "FC-Austin-01" not in active_targets
+
+            # Verify Redis Playbooks has the `[AUTO_DREAM_SOP]` synthesized from Neo4j `:AgentRun` traces!
+            pbs = await remote.list_playbooks(f"{tid}:fulfillment_ops", user_id="ops_maria")
+            assert any(
+                "[AUTO_DREAM_SOP]" in pb["trigger_intent"]
+                and pb["workflow_steps"] == ["check_warehouse_stock", "assign_fulfillment_dock"]
+                for pb in pbs["playbooks"]
+            )
+
+            # Verify Redis Semantic Store received `[Dossier: FULFILLED_BY->FC-Denver-02]` during Semantic Dreaming!
+            ctx_check = await service.registry.resolve_context(tid, "fulfillment_ops", "ops_maria")
+            redis_seeds = await redis_semantic.list_namespace_seeds(
+                ctx_check, f"domain:{tid}:retail_split"
+            )
+            assert any("[Dossier:" in s.summary for s in redis_seeds)
+
+            # Verify Postgres RLS `platform_background_tasks` persisted task records and blocks rival tenant (`403`)!
+            tasks_list = await remote.list_background_tasks()
+            assert tasks_list["count"] >= 4
+            sample_task_id = tasks_list["tasks"][0]["task_id"]
+            rival_task_probe = await http.get(
+                f"/v1/tasks/{sample_task_id}",
+                headers={"Authorization": f"Bearer {rival_jwt}"},
+            )
+            assert rival_task_probe.status_code == 403
+    finally:
+        await service.stop_background_workers(drain=True)
+        await neo4j_graph.close()
+        await pg_episodic.close()
+
+
+
 
 
 

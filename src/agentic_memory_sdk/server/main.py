@@ -384,6 +384,8 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
         k in os.environ
         for k in (
             "ADK_REGISTRY_BACKEND",
+            "ADK_EPISODIC_BACKEND",
+            "ADK_SEMANTIC_BACKEND",
             "ADK_SEED_BACKEND",
             "ADK_GRAPH_BACKEND",
             "ADK_PLAYBOOK_BACKEND",
@@ -393,7 +395,13 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
     if has_per_port_override:
         mem_fallback = InMemoryUnifiedAdapter()
         reg_type = os.environ.get("ADK_REGISTRY_BACKEND", "postgres").lower()
-        seed_type = os.environ.get("ADK_SEED_BACKEND", "postgres").lower()
+        default_seed_type = os.environ.get("ADK_SEED_BACKEND", "postgres").lower()
+        episodic_type = os.environ.get(
+            "ADK_EPISODIC_BACKEND", default_seed_type
+        ).lower()
+        semantic_type = os.environ.get(
+            "ADK_SEMANTIC_BACKEND", default_seed_type
+        ).lower()
         graph_type = os.environ.get("ADK_GRAPH_BACKEND", "neo4j").lower()
         pb_type = os.environ.get("ADK_PLAYBOOK_BACKEND", "postgres").lower()
 
@@ -412,21 +420,41 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
                 f"Unsupported ADK_REGISTRY_BACKEND='{reg_type}'. Choose from: postgres, redis, memory."
             )
 
-        if seed_type == "postgres":
-            seed_adapter = PostgresPgVectorAdapter(
-                dsn=os.environ.get("POSTGRES_SEED_DSN", pg_dsn)
-            )
-        elif seed_type == "opensearch":
-            seed_adapter = _resolve_opensearch_adapter_from_env()
-        elif seed_type == "redis":
-            seed_adapter = RedisEpisodicAndSeedAdapter(
-                redis_url=os.environ.get("REDIS_SEED_URL", redis_url)
-            )
-        elif seed_type == "memory":
-            seed_adapter = mem_fallback
-        else:
+        def _build_episodic_or_semantic(b_type: str, env_label: str, dsn_key: str, redis_key: str):
+            if b_type == "postgres":
+                return PostgresPgVectorAdapter(
+                    dsn=os.environ.get(dsn_key, os.environ.get("POSTGRES_SEED_DSN", pg_dsn))
+                )
+            if b_type == "opensearch":
+                return _resolve_opensearch_adapter_from_env()
+            if b_type == "redis":
+                return RedisEpisodicAndSeedAdapter(
+                    redis_url=os.environ.get(redis_key, os.environ.get("REDIS_SEED_URL", redis_url))
+                )
+            if b_type == "memory":
+                return mem_fallback
             raise ValueError(
-                f"Unsupported ADK_SEED_BACKEND='{seed_type}'. Choose from: postgres, opensearch, redis, memory."
+                f"Unsupported {env_label}='{b_type}'. Choose from: postgres, opensearch, redis, memory."
+            )
+
+        episodic_adapter = _build_episodic_or_semantic(
+            episodic_type,
+            "ADK_EPISODIC_BACKEND" if "ADK_EPISODIC_BACKEND" in os.environ else "ADK_SEED_BACKEND",
+            "POSTGRES_EPISODIC_DSN",
+            "REDIS_EPISODIC_URL",
+        )
+        if (
+            semantic_type == episodic_type
+            and "POSTGRES_SEMANTIC_DSN" not in os.environ
+            and "REDIS_SEMANTIC_URL" not in os.environ
+        ):
+            semantic_adapter = episodic_adapter
+        else:
+            semantic_adapter = _build_episodic_or_semantic(
+                semantic_type,
+                "ADK_SEMANTIC_BACKEND" if "ADK_SEMANTIC_BACKEND" in os.environ else "ADK_SEED_BACKEND",
+                "POSTGRES_SEMANTIC_DSN",
+                "REDIS_SEMANTIC_URL",
             )
 
         if graph_type == "neo4j":
@@ -467,7 +495,8 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
 
         service = CompositeMemoryService(
             registry_adapter=registry_adapter,
-            seed_store_adapter=seed_adapter,
+            episodic_adapter=episodic_adapter,
+            semantic_adapter=semantic_adapter,
             graph_adapter=graph_adapter,
             embedding_adapter=embedder,
             extractor_adapter=extractor,
@@ -586,9 +615,21 @@ _enable_maint = os.getenv("ENABLE_MAINTENANCE_WORKER", "false").strip().lower() 
     "true",
     "yes",
 )
-_maint_interval = float(os.getenv("MAINTENANCE_INTERVAL_SEC", "300"))
+_enable_dream_env = os.getenv("ENABLE_AUTO_DREAM")
+_enable_auto_dream = (
+    _enable_dream_env.strip().lower() in ("1", "true", "yes")
+    if _enable_dream_env is not None
+    else _enable_maint
+)
+_maint_interval = float(
+    os.getenv("AUTO_DREAM_INTERVAL_SEC", os.getenv("MAINTENANCE_INTERVAL_SEC", "300"))
+)
+_dream_write_threshold = int(os.getenv("AUTO_DREAM_WRITE_THRESHOLD", "12"))
 _maint_min_ep = int(os.getenv("MAINTENANCE_MIN_EPISODES_TO_COMPACT", "4"))
 _maint_min_conf = float(os.getenv("MAINTENANCE_MIN_OVERFLOW_CONFIDENCE", "0.55"))
+service.background_tasks.dream_config.auto_evolve_overflow = os.getenv(
+    "AUTO_DREAM_EVOLVE_OVERFLOW", "false"
+).strip().lower() in ("1", "true", "yes")
 _auth_policy = AuthPolicyConfig.from_env()
 app = create_memory_platform_app(
     service,
@@ -597,5 +638,7 @@ app = create_memory_platform_app(
     maintenance_interval_sec=_maint_interval,
     maintenance_min_episodes_to_compact=_maint_min_ep,
     maintenance_min_overflow_confidence=_maint_min_conf,
+    enable_auto_dream=_enable_auto_dream,
+    auto_dream_write_threshold=_dream_write_threshold,
     auth_policy=_auth_policy,
 )

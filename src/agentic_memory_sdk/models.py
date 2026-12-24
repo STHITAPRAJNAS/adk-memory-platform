@@ -733,6 +733,7 @@ class MemoryRevisionRecord(BaseModel):
         "PROMOTE_HYPOTHESIS",
         "GRAPH_FACT_INVALIDATE",
         "PLAYBOOK_DELETE",
+        "AUTO_DREAM_PLAYBOOK",
     ]
     previous_content: str | None = None
     new_content: str | None = None
@@ -882,3 +883,92 @@ class DocumentIngestionReport(BaseModel):
     procedural_playbooks_registered: int
     episode_ids: list[str] = Field(default_factory=list)
     playbook_ids: list[str] = Field(default_factory=list)
+
+
+BackgroundTaskStatus = Literal["QUEUED", "RUNNING", "RETRYING", "SUCCEEDED", "FAILED"]
+BackgroundTaskType = Literal[
+    "INGEST_EVENTS",
+    "INGEST_DOCUMENT",
+    "RECORD_TRACE",
+    "AUTO_DREAM_CYCLE",
+    "OUTBOX_FLUSH",
+    "ONTOLOGY_EVOLVE",
+]
+
+
+class AutoDreamConfig(BaseModel):
+    """
+    Configuration for the built-in Auto-Dreaming (Sleep-Time Cognitive Consolidation)
+    and Managed Background Task Supervisor.
+    """
+
+    enabled: bool = True
+    interval_sec: float = Field(default=300.0, gt=0.05)
+    write_trigger_threshold: int = Field(
+        default=12,
+        ge=1,
+        description="Automatically wakes an Auto-Dreaming consolidation cycle after N writes accumulate.",
+    )
+    min_episodes_to_compact: int = Field(default=4, ge=2)
+    min_overflow_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
+    synthesize_playbooks_from_traces: bool = True
+    min_trace_support_for_playbook: int = Field(default=2, ge=1)
+    auto_evolve_overflow: bool = False
+    auto_evolve_min_support: int = Field(default=2, ge=1)
+    auto_evolve_min_confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    extract_atomic_facts_on_dream: bool = False
+    advisory_lock_id: int = 8842102026
+
+
+class AutoDreamReport(BaseModel):
+    """
+    Structured telemetry report returned by a 7-stage Auto-Dreaming consolidation cycle.
+    """
+
+    dream_id: str = Field(default_factory=lambda: f"drm_{uuid.uuid4().hex[:12]}")
+    triggered_by: str = "manual"
+    tenant_filter: str | None = None
+    app_filter: str | None = None
+    skipped_due_to_lock: bool = False
+    sleep_time_extracted_batches: int = 0
+    sleep_time_extracted_episodes: int = 0
+    atomic_facts_distilled: int = 0
+    outbox_flushed: int = 0
+    pruned_ephemeral_episodes: int = 0
+    expired_ttl_episodes: int = 0
+    compacted_raw_episodes: int = 0
+    summaries_created: int = 0
+    pruned_low_confidence_overflow_edges: int = 0
+    synthesized_playbooks: int = 0
+    auto_evolved_apps: list[str] = Field(default_factory=list)
+    overflow_recommendations: list[dict[str, Any]] = Field(default_factory=list)
+    synthesized_entity_dossiers: int = 0
+    duration_ms: float = 0.0
+    completed_at: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class BackgroundTaskRecord(BaseModel):
+    """
+    Auditable lifecycle record for every app-managed background task
+    (async ingestion, trace persistence, outbox flush, or Auto-Dreaming cycle).
+    """
+
+    task_id: str = Field(default_factory=lambda: f"tsk_{uuid.uuid4().hex[:14]}")
+    task_type: BackgroundTaskType
+    tenant_id: str = "*"
+    app_name: str = "*"
+    user_id: str = "system"
+    status: BackgroundTaskStatus = "QUEUED"
+    attempts: int = 0
+    max_attempts: int = 3
+    created_at: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    started_at: str | None = None
+    finished_at: str | None = None
+    duration_ms: float = 0.0
+    payload_summary: dict[str, Any] = Field(default_factory=dict)
+    result: dict[str, Any] = Field(default_factory=dict)
+    last_error: str | None = None

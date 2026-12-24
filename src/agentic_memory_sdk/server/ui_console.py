@@ -78,6 +78,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
     <button onclick="showTab('revisions', this)">Memory Revisions</button>
     <button onclick="showTab('ontology', this)">Ontology Steward</button>
     <button onclick="showTab('documents', this)">Documents &amp; Runbooks</button>
+    <button onclick="showTab('dream', this)">Auto-Dream &amp; Tasks</button>
     <button onclick="showTab('metrics', this)">Metrics &amp; Topology</button>
   </nav>
 
@@ -170,6 +171,22 @@ CONSOLE_HTML = """<!DOCTYPE html>
         <textarea id="docContent" rows="8" placeholder="# Payment Router Runbook&#10;## Region Failover Procedure&#10;1. Drain us-east-1 traffic.&#10;2. Promote eu-central-1 replica." style="width:100%;"></textarea>
         <pre id="docReport" style="margin-top:8px;">Awaiting ingestion...</pre>
       </div>
+    </section>
+
+    <section id="tab-dream" class="tab">
+      <div class="card row">
+        <div>
+          <strong>7-Stage Auto-Dreaming &amp; Managed Background Task Supervisor</strong>
+          <div class="muted">Inspect worker queue health, Sleep-Time extraction, implicit playbook synthesis from traces, and recent background tasks.</div>
+        </div>
+        <div class="controls">
+          <button onclick="triggerDream(true)">Run Auto-Dream Now</button>
+          <button class="sec" onclick="triggerDream(false)">Queue Async Auto-Dream</button>
+          <button class="sec" onclick="loadTasks()">Reload Tasks</button>
+        </div>
+      </div>
+      <div class="card"><strong>Worker &amp; Auto-Dream Supervisor Status (/v1/tasks/status)</strong><pre id="tasksStatusRaw">{}</pre></div>
+      <div class="card"><strong>Recent Managed Background Tasks (/v1/tasks)</strong><pre id="tasksListRaw">[]</pre></div>
     </section>
 
     <section id="tab-metrics" class="tab">
@@ -381,10 +398,29 @@ CONSOLE_HTML = """<!DOCTYPE html>
       document.getElementById("docReport").textContent = JSON.stringify(data, null, 2);
       loadMemories();
     }
+    async function loadTasks() {
+      const [sRes, lRes] = await Promise.all([
+        fetch("/v1/tasks/status", { headers: headers() }),
+        fetch("/v1/tasks?limit=25", { headers: headers() }),
+      ]);
+      const sData = await sRes.json();
+      const lData = await lRes.json();
+      document.getElementById("tasksStatusRaw").textContent = JSON.stringify(sData, null, 2);
+      document.getElementById("tasksListRaw").textContent = JSON.stringify(lData.tasks || [], null, 2);
+    }
+    async function triggerDream(waitFlag) {
+      const c = ctx();
+      const res = await fetch("/v1/tasks/dream", {
+        method: "POST", headers: headers(),
+        body: JSON.stringify({ app_name: c.rawApp || null, wait: waitFlag })
+      });
+      await res.json();
+      loadTasks(); loadGraphAndPlaybooks(); loadMemories();
+    }
     function escapeHtml(str) {
       return String(str).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
     }
-    function refreshAll() { loadMemories(); loadGraphAndPlaybooks(); loadBlocks(); loadRevisions(); loadOntology(); loadMetrics(); }
+    function refreshAll() { loadMemories(); loadGraphAndPlaybooks(); loadBlocks(); loadRevisions(); loadOntology(); loadTasks(); loadMetrics(); }
     refreshAll();
   </script>
 </body>

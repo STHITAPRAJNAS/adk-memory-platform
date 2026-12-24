@@ -467,6 +467,108 @@ class RedisEpisodicAndSeedAdapter(
             await r.hdel(cue_key, *cue_del)
         return purged_ids
 
+    async def upsert_semantic_seeds(
+        self,
+        ctx: PlatformTenantContext,
+        vertex_upserts: Sequence[GraphVertexUpsert],
+    ) -> None:
+        if not vertex_upserts:
+            return
+        r = await self._get_redis()
+        pipe = r.pipeline(transaction=True)
+        for v in vertex_upserts:
+            if v.tenant_id != ctx.tenant_id:
+                raise PermissionError("Redis semantic seed write tenant mismatch")
+            pipe.hset(self._k_vertices(ctx.tenant_id), v.vertex_id, v.model_dump_json())
+        await pipe.execute()
+
+    async def list_namespace_seeds(
+        self,
+        ctx: PlatformTenantContext,
+        namespace: str,
+        limit: int = 200,
+    ) -> list[GraphVertexUpsert]:
+        r = await self._get_redis()
+        raw_vertices = await r.hvals(self._k_vertices(ctx.tenant_id))
+        out: list[GraphVertexUpsert] = []
+        for raw in raw_vertices:
+            v = GraphVertexUpsert.model_validate_json(raw)
+            if v.namespace == namespace:
+                out.append(v)
+                if len(out) >= limit:
+                    break
+        return out
+
+    async def update_seed_dossier(
+        self,
+        tenant_id: str,
+        vertex_id: str,
+        dossier_summary: str,
+        embedding: list[float] | None = None,
+    ) -> bool:
+        r = await self._get_redis()
+        vkey = self._k_vertices(tenant_id)
+        raw = await r.hget(vkey, vertex_id)
+        if not raw:
+            return False
+        v = GraphVertexUpsert.model_validate_json(raw)
+        v.summary = dossier_summary
+        if embedding:
+            v.embedding = list(embedding)
+        await r.hset(vkey, vertex_id, v.model_dump_json())
+        return True
+
+    async def purge_user_semantic_seeds(self, ctx: PlatformTenantContext) -> int:
+        r = await self._get_redis()
+        user_ns = f"user:{ctx.tenant_id}:{ctx.user_id}"
+        vkey = self._k_vertices(ctx.tenant_id)
+        raw_map = await r.hgetall(vkey)
+        vids = [
+            vid
+            for vid, raw in raw_map.items()
+            if GraphVertexUpsert.model_validate_json(raw).namespace == user_ns
+        ]
+        if vids:
+            await r.hdel(vkey, *vids)
+        return len(vids)
+
+    async def list_user_episodes(
+        self, ctx: PlatformTenantContext, limit: int = 50
+    ) -> list[EpisodicRecord]:
+        r = await self._get_redis()
+        raw_eps = await r.hvals(self._k_episodes(ctx.tenant_id))
+        matched = [
+            EpisodicRecord.model_validate_json(raw)
+            for raw in raw_eps
+        ]
+        filtered = [
+            ep
+            for ep in matched
+            if ep.app_name == ctx.app_name and ep.user_id == ctx.user_id
+        ]
+        filtered.sort(key=lambda ep: ep.created_at, reverse=True)
+        return filtered[:limit]
+
+    async def patch_episode_metadata(
+        self,
+        ctx: PlatformTenantContext,
+        episode_id: str,
+        metadata_patch: dict,
+    ) -> str | None:
+        r = await self._get_redis()
+        ekey = self._k_episodes(ctx.tenant_id)
+        raw = await r.hget(ekey, episode_id)
+        if not raw:
+            return None
+        ep = EpisodicRecord.model_validate_json(raw)
+        if ep.user_id != ctx.user_id:
+            raise PermissionError("Redis episode patch user mismatch")
+        ep.metadata.update(metadata_patch)
+        if "expires_at" in metadata_patch and metadata_patch["expires_at"] is not None:
+            ep.expires_at = str(metadata_patch["expires_at"])
+        await r.hset(ekey, episode_id, ep.model_dump_json())
+        return ep.content_text
+
 
 class RedisGraphAdapter(RedisPlaybookAndWorkingAdapter, GraphStoreAdapter):
     """

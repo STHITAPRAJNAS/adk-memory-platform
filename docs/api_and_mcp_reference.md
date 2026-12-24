@@ -31,6 +31,8 @@ Every Data-Plane, Control-Plane, Playbook, and Maintenance capability is accessi
 | **Register / Reinforce Tier-3 Playbook** | `service.register_playbook(...)` | `POST /v1/playbooks/register` | Tool: `register_playbook` |
 | **Bottom-Up Ontology Auto-Evolution** | `service.evolve_app_ontology_from_overflow(...)` | `POST /v1/ontology/evolve` (`/v1/domains/evolve/{app}`) | Tool: `evolve_app_ontology` |
 | **Sleep-Time Maintenance & Dossiers** | `service.run_memory_maintenance(...)` | `POST /v1/maintenance/run` | Tool: `run_memory_maintenance` |
+| **7-Stage Auto-Dreaming & Managed Background Tasks** | `service.run_auto_dream_cycle(...)`, `service.enqueue_events_to_memory(...)`, `service.background_tasks` | `GET /v1/tasks/status`, `GET /v1/tasks`, `GET /v1/tasks/{id}`, `POST /v1/tasks/dream`, `POST /v1/tasks/{id}/retry` | Tools: `trigger_auto_dream`, `inspect_background_tasks`<br>Resource: `memory://tasks/status` |
+| **Human-in-the-Loop Graph & Overflow Governance** | `service.inspect_app_ontology_overflow(...)`, `service.query_graph_facts(...)`, `service.invalidate_graph_fact(...)` | `GET /v1/ontology/overflow`, `GET /v1/graph/facts`, `POST /v1/graph/facts/invalidate` | Tools: `inspect_ontology_overflow`, `inspect_graph_facts`, `invalidate_graph_fact` |
 | **Flush Transactional Outbox** | `service.process_outbox_batch(...)` | `POST /v1/outbox/flush` | *(Automatic background worker + `run_memory_maintenance`)* |
 | **Ontology Audit Provenance Log** | `registrar.audit_log` | `GET /v1/audit/ontology` | Resource: `memory://audit/ontology` |
 | **GDPR Right-to-be-Forgotten Purge** | `service.purge_user_lineage(...)` | `POST /v1/lineage/purge` | Tool: `purge_user_lineage` |
@@ -65,10 +67,12 @@ adk-memory migrate-db --dsn postgresql://platform_admin:platform_secret@127.0.0.
 | Variable | Values / Default | Description |
 | :--- | :--- | :--- |
 | `ADK_MEMORY_MODE` | `in_memory` (default), `postgres_stack`, `redis_stack`, `production` | Selects overall storage stack mode |
-| `ADK_REGISTRY_BACKEND` | `postgres`, `redis`, `in_memory` | Per-port override for `RegistryStoreAdapter` |
-| `ADK_SEED_BACKEND` | `postgres`, `opensearch`, `redis`, `in_memory` | Per-port override for `EpisodicAndSeedStoreAdapter` |
-| `ADK_GRAPH_BACKEND` | `neo4j`, `neptune`, `postgres`, `redis`, `in_memory` | Per-port override for `GraphStoreAdapter` |
-| `ADK_PLAYBOOK_BACKEND` | `redis`, `postgres`, `in_memory` | Per-port override for `PlaybookStoreAdapter` |
+| `ADK_REGISTRY_BACKEND` | `postgres`, `redis`, `memory` | Per-port override for `RegistryStoreAdapter` |
+| `ADK_EPISODIC_BACKEND` | `postgres`, `opensearch`, `redis`, `memory` | Independent per-port override for `EpisodicStoreAdapter` (falls back to `ADK_SEED_BACKEND`) |
+| `ADK_SEMANTIC_BACKEND` | `postgres`, `opensearch`, `redis`, `memory` | Independent per-port override for `SemanticStoreAdapter` (falls back to `ADK_SEED_BACKEND`) |
+| `ADK_SEED_BACKEND` | `postgres`, `opensearch`, `redis`, `memory` | Unified fallback override for both `EpisodicStoreAdapter` and `SemanticStoreAdapter` |
+| `ADK_GRAPH_BACKEND` | `neo4j`, `neptune`, `postgres`, `redis`, `memory` | Independent per-port override for `GraphStoreAdapter` |
+| `ADK_PLAYBOOK_BACKEND` | `redis`, `postgres`, `memory` | Independent per-port override for `PlaybookStoreAdapter` |
 | `ADK_LLM_PROVIDER` | `gemini`, `bedrock`, `openai`, `ollama`, `mock` | Selects `OntologyExtractorAdapter` |
 | `ADK_EMBEDDING_PROVIDER` | `gemini`, `bedrock`, `openai`, `ollama`, `local`, `hash` | Selects `EmbeddingAdapter` |
 | `ADK_EMBEDDING_DIM` | `1536` (or `64` in `in_memory`) | Target vector dimension |
@@ -80,8 +84,10 @@ adk-memory migrate-db --dsn postgresql://platform_admin:platform_secret@127.0.0.
 | `MEMORY_JWT_ISSUER` / `MEMORY_JWT_AUDIENCE` | Optional strings | Expected `iss` and `aud` JWT claims |
 | `MEMORY_ADMIN_API_KEY` / `MEMORY_AGENT_API_KEY` | Optional API keys | Convenience `PLATFORM_ADMIN` (`tenant_id="*"`) and `AGENT` keys |
 | `MEMORY_API_KEYS_JSON` | JSON map `{key: AuthPrincipal}` | Multi-principal static API-key map with roles & scopes |
-| `ENABLE_MAINTENANCE_WORKER` | `false` (default) / `true` | Starts built-in multi-replica-safe (`pg_try_advisory_lock`) Sleep-Time maintenance loop |
-| `MAINTENANCE_INTERVAL_SEC` | `300` | Interval in seconds between automatic Sleep-Time maintenance runs |
+| `ENABLE_MAINTENANCE_WORKER` / `ENABLE_AUTO_DREAM` | `false` (default) / `true` | Starts built-in multi-replica-safe (`pg_try_advisory_lock` / Redis `SET NX PX`) Auto-Dreaming & Sleep-Time scheduler |
+| `AUTO_DREAM_INTERVAL_SEC` / `MAINTENANCE_INTERVAL_SEC` | `300` | Interval in seconds between scheduled Auto-Dreaming consolidation runs |
+| `AUTO_DREAM_WRITE_THRESHOLD` | `12` | Wakes Auto-Dreaming reactively as soon as `N` writes accumulate |
+| `AUTO_DREAM_EVOLVE_OVERFLOW` | `false` (default) / `true` | When `true`, Stage-6 Ontology Dreaming auto-promotes qualifying Bucket-2 concepts instead of staging recommendations |
 
 ---
 

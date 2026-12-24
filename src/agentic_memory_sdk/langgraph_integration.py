@@ -122,12 +122,21 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
         default_app_name: str = "default:langgraph_app",
         default_user_id: str = "default_user",
         extraction_mode: ExtractionMode | str | None = None,
+        background_commit: bool = False,
+        segment_topically: bool = False,
+        extract_atomic_facts: bool = False,
+        retrieval_strategy: str = "harmonic_rrf",
     ):
         self.memory_service = memory_service
         self.default_app_name = default_app_name
         self.default_user_id = default_user_id
         self.extraction_mode = extraction_mode
+        self.background_commit = background_commit
+        self.segment_topically = segment_topically
+        self.extract_atomic_facts = extract_atomic_facts
+        self.retrieval_strategy = retrieval_strategy
         self._items: dict[tuple[tuple[str, ...], str], Item] = {}
+        self.submitted_task_ids: list[str] = []
 
     def _resolve_app_and_user(
         self, namespace: tuple[str, ...] | Sequence[str]
@@ -187,13 +196,32 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
                 role="user", parts=[types.Part.from_text(text=str(text))]
             ),
         )
-        await self.memory_service.add_events_to_memory(
-            app_name=app_name,
-            user_id=user_id,
-            events=[ev],
-            session_id=session_id,
-            extraction_mode=mode,
-        )
+        use_bg = bool(value.get("background", self.background_commit))
+        seg_top = bool(value.get("segment_topically", self.segment_topically))
+        ext_facts = bool(value.get("extract_atomic_facts", self.extract_atomic_facts))
+        if use_bg and hasattr(self.memory_service, "enqueue_events_to_memory"):
+            rec = await getattr(self.memory_service, "enqueue_events_to_memory")(
+                app_name=app_name,
+                user_id=user_id,
+                events=[ev],
+                session_id=session_id,
+                extraction_mode=mode,
+                segment_topically=seg_top,
+                extract_atomic_facts=ext_facts,
+            )
+            tid = rec.get("task_id") if isinstance(rec, dict) else getattr(rec, "task_id", None)
+            if tid:
+                self.submitted_task_ids.append(str(tid))
+        else:
+            await self.memory_service.add_events_to_memory(
+                app_name=app_name,
+                user_id=user_id,
+                events=[ev],
+                session_id=session_id,
+                extraction_mode=mode,
+                segment_topically=seg_top,
+                extract_atomic_facts=ext_facts,
+            )
 
     async def aget(
         self,
@@ -228,6 +256,11 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
             user_id = str(filter.get("user_id", user_id))
         as_of_iso = filter.get("as_of_iso") if filter else None
         max_hops = int(filter.get("max_hops", 2)) if filter else 2
+        strategy = (
+            str(filter.get("retrieval_strategy", self.retrieval_strategy))
+            if filter
+            else self.retrieval_strategy
+        )
 
         if query:
             resp = await self.memory_service.search_memory(
@@ -236,7 +269,9 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
                 query=query,
                 as_of_iso=as_of_iso,
                 max_hops=max_hops,
+                retrieval_strategy=strategy,
             )
+            now_dt = datetime.now(timezone.utc)
             results: list[SearchItem] = []
             for idx, m in enumerate(resp.memories):
                 text_val = ""
@@ -256,6 +291,8 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
                             "timestamp": getattr(m, "timestamp", None),
                             "as_of_iso": as_of_iso,
                         },
+                        created_at=now_dt,
+                        updated_at=now_dt,
                         score=score,
                     )
                 )
@@ -298,43 +335,110 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
         return seen[offset : offset + limit]
 
     async def abatch(self, ops: Iterable[Any]) -> list[Any]:
-        """Executes a batch of LangGraph `BaseStore` operations (`GetOp`, `PutOp`, `SearchOp`, `ListNamespacesOp`)."""
-        results: list[Any] = []
-        for op in ops:
+        """
+        Executes a batch of LangGraph `BaseStore` operations (`GetOp`, `PutOp`, `SearchOp`, `ListNamespacesOp`),
+        coalescing multi-turn `PutOp` writes within the same `(app_name, user_id, session_id)` scope into
+        a single atomic batch ingestion call (`segment_topically`, `extract_atomic_facts`, single-fetch reconciliation).
+        """
+        from collections import defaultdict
+
+        op_list = list(ops)
+        results: list[Any] = [None] * len(op_list)
+        batched_puts: dict[tuple[str, str, str, Any, bool, bool, bool], list[Event]] = defaultdict(list)
+
+        for idx, op in enumerate(op_list):
+            op_cls = type(op).__name__
+            if op_cls == "PutOp":
+                ns = tuple(op.namespace)
+                val = getattr(op, "value", None)
+                if val is None:
+                    await self.adelete(ns, op.key)
+                    continue
+                now = datetime.now(timezone.utc)
+                existing = self._items.get((ns, op.key))
+                self._items[(ns, op.key)] = Item(
+                    value=val,
+                    key=op.key,
+                    namespace=ns,
+                    created_at=existing.created_at if existing else now,
+                    updated_at=now,
+                )
+                if getattr(op, "index", None) is False:
+                    continue
+                app_name, user_id = self._resolve_app_and_user(ns)
+                text = (
+                    val.get("text")
+                    or val.get("content")
+                    or val.get("memory")
+                    or val.get("fact")
+                    or json.dumps(val)
+                )
+                author = str(val.get("author") or val.get("role") or "user")
+                session_id = str(val.get("session_id") or val.get("thread_id") or "lg_batch_session")
+                mode = val.get("extraction_mode") or self.extraction_mode
+                use_bg = bool(val.get("background", self.background_commit))
+                seg_top = bool(val.get("segment_topically", self.segment_topically))
+                ext_facts = bool(val.get("extract_atomic_facts", self.extract_atomic_facts))
+                batched_puts[(app_name, user_id, session_id, mode, use_bg, seg_top, ext_facts)].append(
+                    Event(
+                        author=author,
+                        content=types.Content(
+                            role="user", parts=[types.Part.from_text(text=str(text))]
+                        ),
+                    )
+                )
+
+        for (
+            app_name,
+            user_id,
+            session_id,
+            mode,
+            use_bg,
+            seg_top,
+            ext_facts,
+        ), events_batch in batched_puts.items():
+            if use_bg and hasattr(self.memory_service, "enqueue_events_to_memory"):
+                rec = await getattr(self.memory_service, "enqueue_events_to_memory")(
+                    app_name=app_name,
+                    user_id=user_id,
+                    events=events_batch,
+                    session_id=session_id,
+                    extraction_mode=mode,
+                    segment_topically=seg_top,
+                    extract_atomic_facts=ext_facts,
+                )
+                tid = rec.get("task_id") if isinstance(rec, dict) else getattr(rec, "task_id", None)
+                if tid:
+                    self.submitted_task_ids.append(str(tid))
+            else:
+                await self.memory_service.add_events_to_memory(
+                    app_name=app_name,
+                    user_id=user_id,
+                    events=events_batch,
+                    session_id=session_id,
+                    extraction_mode=mode,
+                    segment_topically=seg_top,
+                    extract_atomic_facts=ext_facts,
+                )
+
+        for idx, op in enumerate(op_list):
             op_cls = type(op).__name__
             if op_cls == "GetOp":
-                results.append(await self.aget(op.namespace, op.key))
-            elif op_cls == "PutOp":
-                if getattr(op, "value", None) is None:
-                    await self.adelete(op.namespace, op.key)
-                else:
-                    await self.aput(
-                        op.namespace,
-                        op.key,
-                        op.value,
-                        index=getattr(op, "index", None),
-                    )
-                results.append(None)
+                results[idx] = await self.aget(op.namespace, op.key)
             elif op_cls == "SearchOp":
-                results.append(
-                    await self.asearch(
-                        op.namespace_prefix,
-                        query=getattr(op, "query", None),
-                        filter=getattr(op, "filter", None),
-                        limit=getattr(op, "limit", 10),
-                        offset=getattr(op, "offset", 0),
-                    )
+                results[idx] = await self.asearch(
+                    op.namespace_prefix,
+                    query=getattr(op, "query", None),
+                    filter=getattr(op, "filter", None),
+                    limit=getattr(op, "limit", 10),
+                    offset=getattr(op, "offset", 0),
                 )
             elif op_cls == "ListNamespacesOp":
-                results.append(
-                    await self.alist_namespaces(
-                        max_depth=getattr(op, "max_depth", None),
-                        limit=getattr(op, "limit", 100),
-                        offset=getattr(op, "offset", 0),
-                    )
+                results[idx] = await self.alist_namespaces(
+                    max_depth=getattr(op, "max_depth", None),
+                    limit=getattr(op, "limit", 100),
+                    offset=getattr(op, "offset", 0),
                 )
-            else:
-                results.append(None)
         return results
 
     def batch(self, ops: Iterable[Any]) -> list[Any]:
@@ -358,16 +462,84 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
 class LangGraphMemoryNodes:
     """
     Pre-built async LangGraph `StateGraph` nodes for automatic 3-Tier Memory Recall,
-    Pre-Flight Answerability Checking, and Turn/Trace Commit:
-      - `recall_node(state, config=None)`: Enriches state with `memory_context` (and optional
-        `answerability` or prepended `SystemMessage`).
-      - `commit_node(state, config=None)`: Commits the latest user + assistant turn to
-        Episodic + Bi-Temporal Graph memory and records any tool calls as Tier-3 Reasoning Traces.
+    Pre-Flight Answerability Checking, Turn/Trace Commit, and Auto-Dreaming:
+      - `recall_node(state, config=None)`
+      - `commit_node(state, config=None)`
+      - `check_answerable_node(state, config=None)`
+      - `dream_node(state, config=None)`
     """
 
     recall_node: Callable[..., Any]
     commit_node: Callable[..., Any]
     check_answerable_node: Callable[..., Any]
+    dream_node: Callable[..., Any]
+
+
+def _extract_turn_events_and_paired_traces(
+    messages: Sequence[Any],
+) -> tuple[list[Event], list[ReasoningTraceStep]]:
+    """
+    Extracts non-system turn `Event`s and pairs `AIMessage.tool_calls` with their
+    matching `ToolMessage` outputs (`tool_call_id`) from the active turn window.
+    """
+    # Slice from the latest user/human message onwards so multi-step ReAct loops capture
+    # the user prompt, all intermediate tool calls + ToolMessage results, and final answer.
+    start_idx = 0
+    for idx in range(len(messages) - 1, -1, -1):
+        role, _ = _extract_message_role_and_text(messages[idx])
+        if role in ("user", "human"):
+            start_idx = idx
+            break
+    window = list(messages[start_idx:])
+
+    tool_outputs_by_id: dict[str, str] = {}
+    for msg in window:
+        role, txt = _extract_message_role_and_text(msg)
+        tc_id = getattr(msg, "tool_call_id", None) or (
+            msg.get("tool_call_id") if isinstance(msg, dict) else None
+        )
+        if (role == "tool" or tc_id) and tc_id:
+            tool_outputs_by_id[str(tc_id)] = txt[:300]
+
+    adk_events: list[Event] = []
+    trace_steps: list[ReasoningTraceStep] = []
+    for idx, msg in enumerate(window, start=1):
+        role, text = _extract_message_role_and_text(msg)
+        if role in ("system", "tool"):
+            continue
+        author = "user" if role in ("user", "human") else "agent"
+        if text.strip():
+            adk_events.append(
+                Event(
+                    author=author,
+                    content=types.Content(
+                        role="user",
+                        parts=[types.Part.from_text(text=text)],
+                    ),
+                )
+            )
+        tool_calls = getattr(msg, "tool_calls", None) or (
+            msg.get("tool_calls") if isinstance(msg, dict) else None
+        )
+        for t_idx, tc in enumerate(tool_calls or [], start=1):
+            t_name = tc.get("name", "tool") if isinstance(tc, dict) else getattr(tc, "name", "tool")
+            t_args = tc.get("args", {}) if isinstance(tc, dict) else getattr(tc, "args", {})
+            t_id = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
+            out_sum = (
+                tool_outputs_by_id.get(str(t_id), "Executed via LangGraph tool node")
+                if t_id
+                else "Executed via LangGraph tool node"
+            )
+            trace_steps.append(
+                ReasoningTraceStep(
+                    step_index=idx * 10 + t_idx,
+                    tool_name=str(t_name),
+                    tool_input_summary=json.dumps(t_args, default=str)[:300],
+                    tool_output_summary=out_sum,
+                    touched_vertex_ids=[],
+                )
+            )
+    return adk_events, trace_steps
 
 
 def create_langgraph_memory_nodes(
@@ -377,10 +549,14 @@ def create_langgraph_memory_nodes(
     default_user_id: str = "default_user",
     inject_system_message: bool = False,
     extraction_mode: ExtractionMode | str | None = None,
+    background_commit: bool = False,
+    segment_topically: bool = False,
+    extract_atomic_facts: bool = False,
+    retrieval_strategy: str = "harmonic_rrf",
 ) -> LangGraphMemoryNodes:
     """
     Builds ready-to-wire LangGraph `StateGraph` nodes (`recall_node`, `commit_node`,
-    `check_answerable_node`) compatible with `MessagesState` or custom state dicts.
+    `check_answerable_node`, `dream_node`) compatible with `MessagesState` or custom state dicts.
     """
 
     def _extract_cfg(state: dict[str, Any], config: dict[str, Any] | None) -> tuple[str, str, str, str | None]:
@@ -430,6 +606,7 @@ def create_langgraph_memory_nodes(
             user_id=user_id,
             query=query,
             as_of_iso=as_of_iso,
+            retrieval_strategy=str(state.get("retrieval_strategy") or retrieval_strategy),
         )
         blocks: list[str] = []
         for m in resp.memories:
@@ -475,67 +652,262 @@ def create_langgraph_memory_nodes(
     ) -> dict[str, Any]:
         app_name, user_id, session_id, _ = _extract_cfg(state, config)
         messages = state.get("messages") or []
-        recent = messages[-2:] if len(messages) >= 2 else messages
-        adk_events: list[Event] = []
-        trace_steps: list[ReasoningTraceStep] = []
-
-        for idx, msg in enumerate(recent, start=1):
-            role, text = _extract_message_role_and_text(msg)
-            if role == "system":
-                continue
-            author = "user" if role in ("user", "human") else "agent"
-            if text.strip():
-                adk_events.append(
-                    Event(
-                        author=author,
-                        content=types.Content(
-                            role="user",
-                            parts=[types.Part.from_text(text=text)],
-                        ),
-                    )
-                )
-            # Extract LangChain / LangGraph tool_calls if present on AIMessage
-            tool_calls = getattr(msg, "tool_calls", None) or (
-                msg.get("tool_calls") if isinstance(msg, dict) else None
-            )
-            for t_idx, tc in enumerate(tool_calls or [], start=1):
-                t_name = tc.get("name", "tool") if isinstance(tc, dict) else getattr(tc, "name", "tool")
-                t_args = tc.get("args", {}) if isinstance(tc, dict) else getattr(tc, "args", {})
-                trace_steps.append(
-                    ReasoningTraceStep(
-                        step_index=idx * 10 + t_idx,
-                        tool_name=str(t_name),
-                        tool_input_summary=json.dumps(t_args)[:300],
-                        tool_output_summary="Executed via LangGraph node",
-                        touched_vertex_ids=[],
-                    )
-                )
+        adk_events, trace_steps = _extract_turn_events_and_paired_traces(messages)
+        task_ids: list[str] = []
+        eff_mode = state.get("extraction_mode") or extraction_mode
+        use_bg = bool(state.get("background_commit", background_commit))
 
         if adk_events:
-            await memory_service.add_events_to_memory(
-                app_name=app_name,
-                user_id=user_id,
-                events=adk_events,
-                session_id=session_id,
-                extraction_mode=state.get("extraction_mode") or extraction_mode,
-            )
+            if use_bg and hasattr(memory_service, "enqueue_events_to_memory"):
+                rec = await getattr(memory_service, "enqueue_events_to_memory")(
+                    app_name=app_name,
+                    user_id=user_id,
+                    events=adk_events,
+                    session_id=session_id,
+                    extraction_mode=eff_mode,
+                    segment_topically=segment_topically,
+                    extract_atomic_facts=extract_atomic_facts,
+                )
+                tid = rec.get("task_id") if isinstance(rec, dict) else getattr(rec, "task_id", None)
+                if tid:
+                    task_ids.append(str(tid))
+            else:
+                await memory_service.add_events_to_memory(
+                    app_name=app_name,
+                    user_id=user_id,
+                    events=adk_events,
+                    session_id=session_id,
+                    extraction_mode=eff_mode,
+                    segment_topically=segment_topically,
+                    extract_atomic_facts=extract_atomic_facts,
+                )
         if trace_steps:
-            await memory_service.record_decision_trace(
-                app_name=app_name,
-                user_id=user_id,
-                run_id=f"lg_run_{uuid.uuid4().hex[:10]}",
-                session_id=session_id,
-                steps=trace_steps,
-            )
+            run_id = f"lg_run_{uuid.uuid4().hex[:10]}"
+            if use_bg and hasattr(memory_service, "enqueue_decision_trace"):
+                rec_tr = await getattr(memory_service, "enqueue_decision_trace")(
+                    app_name=app_name,
+                    user_id=user_id,
+                    run_id=run_id,
+                    session_id=session_id,
+                    steps=trace_steps,
+                )
+                tid = rec_tr.get("task_id") if isinstance(rec_tr, dict) else getattr(rec_tr, "task_id", None)
+                if tid:
+                    task_ids.append(str(tid))
+            else:
+                await memory_service.record_decision_trace(
+                    app_name=app_name,
+                    user_id=user_id,
+                    run_id=run_id,
+                    session_id=session_id,
+                    steps=trace_steps,
+                )
         return {
             "memory_committed_events": len(adk_events),
             "memory_recorded_traces": len(trace_steps),
+            "memory_task_ids": task_ids,
         }
+
+    async def dream_node(
+        state: dict[str, Any], config: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        app_name, _user_id, _session_id, _ = _extract_cfg(state, config)
+        wait = not bool(state.get("background_commit", background_commit))
+        if hasattr(memory_service, "trigger_auto_dream"):
+            rep = await getattr(memory_service, "trigger_auto_dream")(
+                app_name=app_name, wait=wait
+            )
+            return {"auto_dream_report": rep}
+        if wait and hasattr(memory_service, "run_auto_dream_cycle"):
+            rep_obj = await getattr(memory_service, "run_auto_dream_cycle")(
+                triggered_by="langgraph_node", app_name=app_name
+            )
+            return {"auto_dream_report": rep_obj.model_dump()}
+        rec = await getattr(memory_service, "enqueue_auto_dream")(
+            app_name=app_name, triggered_by="langgraph_node"
+        )
+        return {"auto_dream_report": rec.model_dump()}
 
     return LangGraphMemoryNodes(
         recall_node=recall_node,
         commit_node=commit_node,
         check_answerable_node=check_answerable_node,
+        dream_node=dream_node,
+    )
+
+
+@dataclass
+class LangGraphModelHooks:
+    """
+    Native `pre_model_hook` + `post_model_hook` bundle for `langgraph.prebuilt.create_react_agent`:
+      `agent = create_react_agent(model, tools, store=lg_store, pre_model_hook=hooks.pre_model_hook, post_model_hook=hooks.post_model_hook)`
+    """
+
+    pre_model_hook: Callable[..., Any]
+    post_model_hook: Callable[..., Any]
+    submitted_task_ids: list[str]
+
+
+def create_langgraph_model_hooks(
+    memory_service: MemoryServiceLike,
+    *,
+    default_app_name: str = "default:langgraph_app",
+    default_user_id: str = "default_user",
+    background_commit: bool = True,
+    extraction_mode: ExtractionMode | str | None = None,
+    segment_topically: bool = False,
+    extract_atomic_facts: bool = False,
+    retrieval_strategy: str = "harmonic_rrf",
+    max_hops: int = 2,
+) -> LangGraphModelHooks:
+    """
+    Creates zero-boilerplate LangGraph `pre_model_hook` and `post_model_hook` callables
+    for `langgraph.prebuilt.create_react_agent`:
+      - `pre_model_hook`: recalls 3-Tier Composite Memory for the active user query and returns
+        `{"llm_input_messages": [SystemMessage(memory_context), *messages]}` without mutating
+        persistent state messages.
+      - `post_model_hook`: when the model emits its final turn response (no pending `tool_calls`),
+        automatically extracts the full turn + paired `AIMessage.tool_calls <-> ToolMessage`
+        trajectories and commits them via `BackgroundTaskManager` (or inline).
+    """
+    cached_context_by_turn: dict[tuple[str, str, str], str] = {}
+    committed_turns: set[tuple[str, str, int]] = set()
+    submitted_task_ids: list[str] = []
+
+    def _cfg(state: dict[str, Any], config: dict[str, Any] | None) -> tuple[str, str, str]:
+        cfg = (config or {}).get("configurable", {}) if isinstance(config, dict) else {}
+        app_name = str(state.get("app_name") or cfg.get("app_name") or default_app_name)
+        user_id = str(state.get("user_id") or cfg.get("user_id") or default_user_id)
+        session_id = str(
+            state.get("session_id")
+            or cfg.get("thread_id")
+            or cfg.get("session_id")
+            or "langgraph_react_thread"
+        )
+        return app_name, user_id, session_id
+
+    async def pre_model_hook(
+        state: dict[str, Any], config: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        app_name, user_id, session_id = _cfg(state, config)
+        messages = list(state.get("messages") or [])
+        query = ""
+        for msg in reversed(messages):
+            role, txt = _extract_message_role_and_text(msg)
+            if role in ("user", "human") and txt.strip():
+                query = txt.strip()
+                break
+        if not query:
+            return {"llm_input_messages": messages}
+
+        cache_key = (app_name, session_id, query)
+        if cache_key in cached_context_by_turn:
+            combined = cached_context_by_turn[cache_key]
+        else:
+            resp = await memory_service.search_memory(
+                app_name=app_name,
+                user_id=user_id,
+                query=query,
+                max_hops=max_hops,
+                retrieval_strategy=retrieval_strategy,
+            )
+            blocks = []
+            for m in resp.memories:
+                if getattr(m, "content", None) and getattr(m.content, "parts", None):
+                    txt = "\n".join(
+                        p.text for p in m.content.parts if getattr(p, "text", None)
+                    )
+                    if txt:
+                        blocks.append(txt)
+            combined = "\n\n".join(blocks)
+            cached_context_by_turn[cache_key] = combined
+            if len(cached_context_by_turn) > 512:
+                cached_context_by_turn.clear()
+
+        if not combined:
+            return {"llm_input_messages": messages}
+
+        mem_sys = SystemMessage(
+            content=(
+                "Ground your response in the following 3-Tier Composite Memory context "
+                "(Working Memory + Procedural Playbooks + Bi-Temporal Knowledge Graph + Episodic Memory):\n\n"
+                f"{combined}"
+            )
+        )
+        return {"llm_input_messages": [mem_sys, *messages]}
+
+    async def post_model_hook(
+        state: dict[str, Any], config: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        messages = list(state.get("messages") or [])
+        if not messages:
+            return {}
+        last_msg = messages[-1]
+        pending_tcs = getattr(last_msg, "tool_calls", None) or (
+            last_msg.get("tool_calls") if isinstance(last_msg, dict) else None
+        )
+        # Wait until the ReAct tool loop completes and emits the final assistant message
+        if pending_tcs:
+            return {}
+
+        app_name, user_id, session_id = _cfg(state, config)
+        dedup_key = (app_name, session_id, len(messages))
+        if dedup_key in committed_turns:
+            return {}
+        committed_turns.add(dedup_key)
+
+        adk_events, trace_steps = _extract_turn_events_and_paired_traces(messages)
+        if adk_events:
+            if background_commit and hasattr(memory_service, "enqueue_events_to_memory"):
+                rec = await getattr(memory_service, "enqueue_events_to_memory")(
+                    app_name=app_name,
+                    user_id=user_id,
+                    events=adk_events,
+                    session_id=session_id,
+                    extraction_mode=extraction_mode,
+                    segment_topically=segment_topically,
+                    extract_atomic_facts=extract_atomic_facts,
+                )
+                tid = rec.get("task_id") if isinstance(rec, dict) else getattr(rec, "task_id", None)
+                if tid:
+                    submitted_task_ids.append(str(tid))
+            else:
+                await memory_service.add_events_to_memory(
+                    app_name=app_name,
+                    user_id=user_id,
+                    events=adk_events,
+                    session_id=session_id,
+                    extraction_mode=extraction_mode,
+                    segment_topically=segment_topically,
+                    extract_atomic_facts=extract_atomic_facts,
+                )
+        if trace_steps:
+            run_id = f"lg_hook_{uuid.uuid4().hex[:10]}"
+            if background_commit and hasattr(memory_service, "enqueue_decision_trace"):
+                rec_tr = await getattr(memory_service, "enqueue_decision_trace")(
+                    app_name=app_name,
+                    user_id=user_id,
+                    run_id=run_id,
+                    session_id=session_id,
+                    steps=trace_steps,
+                )
+                tid = rec_tr.get("task_id") if isinstance(rec_tr, dict) else getattr(rec_tr, "task_id", None)
+                if tid:
+                    submitted_task_ids.append(str(tid))
+            else:
+                await memory_service.record_decision_trace(
+                    app_name=app_name,
+                    user_id=user_id,
+                    run_id=run_id,
+                    session_id=session_id,
+                    steps=trace_steps,
+                )
+        return {}
+
+    return LangGraphModelHooks(
+        pre_model_hook=pre_model_hook,
+        post_model_hook=post_model_hook,
+        submitted_task_ids=submitted_task_ids,
     )
 
 
@@ -699,6 +1071,59 @@ def get_langgraph_memory_tools(
         )
         return {"status": "recorded", "run_id": run_id}
 
+    async def ingest_memory_document(
+        document_title: str,
+        content: str,
+        filename: str = "runbook.md",
+        app_name: str = default_app_name,
+        user_id: str = default_user_id,
+    ) -> dict[str, Any]:
+        """Ingest a structured document or Markdown SOP runbook into Episodic Memory, Ontology Graph, and Procedural Playbooks."""
+        res = await getattr(memory_service, "ingest_document")(
+            app_name=app_name,
+            user_id=user_id,
+            document_title=document_title,
+            content=content,
+            filename=filename,
+        )
+        return res if isinstance(res, dict) else res.model_dump()
+
+    async def edit_working_memory_block(
+        label: str,
+        value: str,
+        mode: str = "replace",
+        app_name: str = default_app_name,
+        user_id: str = default_user_id,
+    ) -> dict[str, Any]:
+        """Pin, replace, or append a Letta-style Core Working Memory block (`label` -> `value`)."""
+        if hasattr(memory_service, "async_upsert_working_memory_block"):
+            blk = await getattr(memory_service, "async_upsert_working_memory_block")(
+                app_name=app_name, user_id=user_id, label=label, value=value, mode=mode
+            )
+            return blk.model_dump()
+        return await getattr(memory_service, "upsert_working_memory_block")(
+            app_name=app_name, user_id=user_id, label=label, value=value, mode=mode
+        )
+
+    async def trigger_memory_dream(
+        wait: bool = False,
+        app_name: str = default_app_name,
+    ) -> dict[str, Any]:
+        """Trigger or enqueue an Auto-Dreaming cognitive consolidation cycle."""
+        if hasattr(memory_service, "trigger_auto_dream"):
+            return await getattr(memory_service, "trigger_auto_dream")(
+                app_name=app_name, wait=wait
+            )
+        if wait and hasattr(memory_service, "run_auto_dream_cycle"):
+            rep = await getattr(memory_service, "run_auto_dream_cycle")(
+                triggered_by="langgraph_tool", app_name=app_name
+            )
+            return rep.model_dump()
+        rec = await getattr(memory_service, "enqueue_auto_dream")(
+            app_name=app_name, triggered_by="langgraph_tool"
+        )
+        return rec.model_dump()
+
     return [
         _wrap_langchain_tool(
             recall_memory_context,
@@ -724,6 +1149,21 @@ def get_langgraph_memory_tools(
             record_memory_decision_trace,
             "record_memory_decision_trace",
             record_memory_decision_trace.__doc__ or "",
+        ),
+        _wrap_langchain_tool(
+            ingest_memory_document,
+            "ingest_memory_document",
+            ingest_memory_document.__doc__ or "",
+        ),
+        _wrap_langchain_tool(
+            edit_working_memory_block,
+            "edit_working_memory_block",
+            edit_working_memory_block.__doc__ or "",
+        ),
+        _wrap_langchain_tool(
+            trigger_memory_dream,
+            "trigger_memory_dream",
+            trigger_memory_dream.__doc__ or "",
         ),
     ]
 

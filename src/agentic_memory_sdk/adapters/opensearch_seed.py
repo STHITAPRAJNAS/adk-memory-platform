@@ -821,3 +821,100 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                 refresh=True,
             )
         return episode_ids
+
+    async def upsert_semantic_seeds(
+        self,
+        ctx: PlatformTenantContext,
+        vertex_upserts: Sequence[GraphVertexUpsert],
+    ) -> None:
+        if not vertex_upserts:
+            return
+        client = self._get_client()
+        bulk_ops: list[dict[str, Any]] = []
+        for v in vertex_upserts:
+            if v.tenant_id != ctx.tenant_id:
+                raise PermissionError("OpenSearch semantic seed write tenant isolation error")
+            doc_id = f"{v.tenant_id}:{v.vertex_id}"
+            bulk_ops.append({"index": {"_index": self.seed_index, "_id": doc_id}})
+            bulk_ops.append(v.model_dump())
+        resp = await client.bulk(body=bulk_ops, refresh="wait_for")
+        self._assert_bulk_succeeded(resp, "upsert_semantic_seeds")
+
+    async def list_namespace_seeds(
+        self,
+        ctx: PlatformTenantContext,
+        namespace: str,
+        limit: int = 200,
+    ) -> list[GraphVertexUpsert]:
+        client = self._get_client()
+        resp = await client.search(
+            index=self.seed_index,
+            body={
+                "size": limit,
+                "query": {
+                    "bool": {
+                        "filter": [
+                            {"term": {"tenant_id": ctx.tenant_id}},
+                            {"term": {"namespace": namespace}},
+                        ]
+                    }
+                },
+                "_source": {"excludes": ["embedding"]},
+            },
+        )
+        hits = resp.get("hits", {}).get("hits", [])
+        return [
+            GraphVertexUpsert(
+                **{
+                    **h["_source"],
+                    "embedding": [],
+                }
+            )
+            for h in hits
+        ]
+
+    async def update_seed_dossier(
+        self,
+        tenant_id: str,
+        vertex_id: str,
+        dossier_summary: str,
+        embedding: list[float] | None = None,
+    ) -> bool:
+        client = self._get_client()
+        doc_id = f"{tenant_id}:{vertex_id}"
+        if not await client.exists(index=self.seed_index, id=doc_id):
+            return False
+        doc_patch: dict[str, Any] = {
+            "summary": dossier_summary,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if embedding:
+            doc_patch["embedding"] = list(embedding)
+        await client.update(
+            index=self.seed_index,
+            id=doc_id,
+            body={"doc": doc_patch},
+            refresh="wait_for",
+        )
+        return True
+
+    async def purge_user_semantic_seeds(self, ctx: PlatformTenantContext) -> int:
+        client = self._get_client()
+        user_ns = f"user:{ctx.tenant_id}:{ctx.user_id}"
+        if not await client.indices.exists(index=self.seed_index):
+            return 0
+        resp = await client.delete_by_query(
+            index=self.seed_index,
+            body={
+                "query": {
+                    "bool": {
+                        "filter": [
+                            {"term": {"tenant_id": ctx.tenant_id}},
+                            {"term": {"namespace": user_ns}},
+                        ]
+                    }
+                }
+            },
+            refresh=True,
+        )
+        return int((resp or {}).get("deleted", 0))

@@ -39,15 +39,50 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     p_api.add_argument(
+        "--episodic-backend",
+        choices=["postgres", "opensearch", "redis", "memory"],
+        default=None,
+        help="Override ADK_EPISODIC_BACKEND independently of semantic & graph stores",
+    )
+    p_api.add_argument(
+        "--semantic-backend",
+        choices=["postgres", "opensearch", "redis", "memory"],
+        default=None,
+        help="Override ADK_SEMANTIC_BACKEND independently of episodic & graph stores",
+    )
+    p_api.add_argument(
+        "--graph-backend",
+        choices=["neo4j", "neptune", "postgres", "redis", "memory"],
+        default=None,
+        help="Override ADK_GRAPH_BACKEND independently of episodic & semantic stores",
+    )
+    p_api.add_argument(
+        "--playbook-backend",
+        choices=["redis", "postgres", "memory"],
+        default=None,
+        help="Override ADK_PLAYBOOK_BACKEND",
+    )
+    p_api.add_argument(
         "--enable-maintenance-worker",
         action="store_true",
-        help="Enable built-in periodic Sleep-Time batch extraction & TTL maintenance scheduler",
+        help="Enable built-in periodic Sleep-Time / Auto-Dreaming scheduler",
+    )
+    p_api.add_argument(
+        "--enable-auto-dream",
+        action="store_true",
+        help="Enable 7-stage Auto-Dreaming cognitive consolidation scheduler & write-threshold triggers",
     )
     p_api.add_argument(
         "--maintenance-interval-sec",
         type=float,
         default=None,
-        help="Interval in seconds between background maintenance cycles (default: 300)",
+        help="Interval in seconds between background maintenance / Auto-Dreaming cycles (default: 300)",
+    )
+    p_api.add_argument(
+        "--dream-write-threshold",
+        type=int,
+        default=None,
+        help="Wake Auto-Dreaming automatically after N writes accumulate (default: 12)",
     )
     p_api.add_argument(
         "--auth-enabled",
@@ -108,6 +143,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_outbox.add_argument("--batch-size", type=int, default=50, help="Batch size (default: 50)")
 
+    # 5. run-dream: Execute a single 7-stage Auto-Dreaming consolidation cycle via CLI
+    p_dream = sub.add_parser(
+        "run-dream",
+        help="Run a single multi-replica-safe 7-Stage Auto-Dreaming consolidation cycle",
+    )
+    p_dream.add_argument("--app-name", default=None, help="Optional tenant:app_name filter")
+    p_dream.add_argument("--tenant", default=None, help="Optional tenant_id filter")
+
     args = parser.parse_args(argv)
 
     if args.command == "serve-api":
@@ -125,10 +168,22 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.backend:
             os.environ["MEMORY_BACKEND"] = args.backend
-        if args.enable_maintenance_worker:
+        if args.episodic_backend:
+            os.environ["ADK_EPISODIC_BACKEND"] = args.episodic_backend
+        if args.semantic_backend:
+            os.environ["ADK_SEMANTIC_BACKEND"] = args.semantic_backend
+        if args.graph_backend:
+            os.environ["ADK_GRAPH_BACKEND"] = args.graph_backend
+        if args.playbook_backend:
+            os.environ["ADK_PLAYBOOK_BACKEND"] = args.playbook_backend
+        if args.enable_maintenance_worker or args.enable_auto_dream:
             os.environ["ENABLE_MAINTENANCE_WORKER"] = "true"
+            os.environ["ENABLE_AUTO_DREAM"] = "true"
         if args.maintenance_interval_sec is not None:
             os.environ["MAINTENANCE_INTERVAL_SEC"] = str(args.maintenance_interval_sec)
+            os.environ["AUTO_DREAM_INTERVAL_SEC"] = str(args.maintenance_interval_sec)
+        if args.dream_write_threshold is not None:
+            os.environ["AUTO_DREAM_WRITE_THRESHOLD"] = str(args.dream_write_threshold)
         if args.auth_enabled:
             os.environ["MEMORY_AUTH_ENABLED"] = "true"
         from .security import AuthPolicyConfig
@@ -193,6 +248,23 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Flushed {count} outbox operations.")
 
         asyncio.run(_run_flush())
+        return 0
+
+    if args.command == "run-dream":
+        import json as _json
+        from .server.main import build_platform_service_from_env
+
+        async def _run_dream() -> None:
+            service, registrar = build_platform_service_from_env()
+            rep = await service.background_tasks.run_dream_with_distributed_lock(
+                triggered_by="cli",
+                tenant_id=args.tenant,
+                app_name=args.app_name,
+                registrar=registrar,
+            )
+            print(_json.dumps(rep.model_dump(), indent=2))
+
+        asyncio.run(_run_dream())
         return 0
 
     return 1

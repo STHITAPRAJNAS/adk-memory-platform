@@ -605,6 +605,86 @@ class InMemoryUnifiedAdapter(
                 del self.cue_anchors[key]
         return purged
 
+    async def upsert_semantic_seeds(
+        self,
+        ctx: PlatformTenantContext,
+        vertex_upserts: Sequence[GraphVertexUpsert],
+    ) -> None:
+        for v in vertex_upserts:
+            if v.tenant_id != ctx.tenant_id:
+                raise PermissionError(
+                    f"RLS violation: cannot write semantic seed for tenant {v.tenant_id} under {ctx.tenant_id}"
+                )
+            self.seeds[(ctx.tenant_id, v.vertex_id)] = v
+
+    async def list_namespace_seeds(
+        self,
+        ctx: PlatformTenantContext,
+        namespace: str,
+        limit: int = 200,
+    ) -> list[GraphVertexUpsert]:
+        out = [
+            s
+            for (t_id, _vid), s in self.seeds.items()
+            if t_id == ctx.tenant_id and s.namespace == namespace
+        ]
+        return out[:limit]
+
+    async def update_seed_dossier(
+        self,
+        tenant_id: str,
+        vertex_id: str,
+        dossier_summary: str,
+        embedding: list[float] | None = None,
+    ) -> bool:
+        seed = self.seeds.get((tenant_id, vertex_id))
+        if seed is None:
+            return False
+        seed.summary = dossier_summary
+        if embedding:
+            seed.embedding = list(embedding)
+        return True
+
+    async def purge_user_semantic_seeds(self, ctx: PlatformTenantContext) -> int:
+        user_ns = f"user:{ctx.tenant_id}:{ctx.user_id}"
+        keys_to_del = [
+            k
+            for k, s in self.seeds.items()
+            if k[0] == ctx.tenant_id and s.namespace == user_ns
+        ]
+        for k in keys_to_del:
+            del self.seeds[k]
+        return len(keys_to_del)
+
+    async def list_user_episodes(
+        self, ctx: PlatformTenantContext, limit: int = 50
+    ) -> list[EpisodicRecord]:
+        return [
+            ep
+            for ep in self.episodes
+            if ep.tenant_id == ctx.tenant_id
+            and ep.app_name == ctx.app_name
+            and ep.user_id == ctx.user_id
+        ][-limit:]
+
+    async def patch_episode_metadata(
+        self,
+        ctx: PlatformTenantContext,
+        episode_id: str,
+        metadata_patch: dict[str, object],
+    ) -> str | None:
+        for ep in self.episodes:
+            if (
+                ep.episode_id == episode_id
+                and ep.tenant_id == ctx.tenant_id
+                and ep.user_id == ctx.user_id
+            ):
+                ep.metadata.update(metadata_patch)
+                if "expires_at" in metadata_patch and metadata_patch["expires_at"] is not None:
+                    ep.expires_at = str(metadata_patch["expires_at"])
+                return ep.content_text
+        return None
+
     async def purge_episode_lineage(
         self, tenant_id: str, episode_ids: Sequence[str], user_id: str
     ) -> None:

@@ -288,7 +288,8 @@ finally:
 | **Ingest Hierarchical Documents & Runbook SOPs** | `service.ingest_document(..., content=..., filename=...)` | `POST /v1/memory/documents` | Tool: `ingest_document` |
 | **3-Tier Harmonic Recall + Iterative Policy + Point-in-Time** | `service.search_memory` / `search_memory_with_trace(..., query_mode=..., retrieval_strategy=..., decompose_query=..., enable_relevance_filter=...)` | `POST /v1/memory/search` | Tool: `recall_context`<br>Prompt: `memory_grounded_assistant` |
 | **Record Trace & Curate Tier-3 Playbooks** | `service.record_decision_trace` / `register_playbook` / `list_playbooks` / `delete_playbook` | `POST /v1/traces`, `GET /v1/playbooks`, `POST /v1/playbooks/register`, `DELETE /v1/playbooks/{playbook_id}` | Tools: `record_decision_trace`, `register_playbook` |
-| **Human-in-the-Loop Graph & Overflow Governance** | `service.inspect_app_ontology_overflow` / `evolve_app_ontology_from_overflow` / `query_graph_facts` / `invalidate_graph_fact` | `GET /v1/ontology/overflow`, `POST /v1/ontology/evolve`, `GET /v1/graph/facts`, `POST /v1/graph/facts/invalidate` | Tool: `evolve_app_ontology` |
+| **Human-in-the-Loop Graph & Overflow Governance** | `service.inspect_app_ontology_overflow` / `evolve_app_ontology_from_overflow` / `query_graph_facts` / `invalidate_graph_fact` | `GET /v1/ontology/overflow`, `POST /v1/ontology/evolve`, `GET /v1/graph/facts`, `POST /v1/graph/facts/invalidate` | Tools: `evolve_app_ontology`, `inspect_ontology_overflow`, `inspect_graph_facts`, `invalidate_graph_fact` |
+| **7-Stage Auto-Dreaming & Managed Background Tasks** | `service.run_auto_dream_cycle` / `enqueue_events_to_memory` / `background_tasks` | `GET /v1/tasks/status`, `GET /v1/tasks`, `GET /v1/tasks/{task_id}`, `POST /v1/tasks/dream`, `POST /v1/tasks/{task_id}/retry` | Tools: `trigger_auto_dream`, `inspect_background_tasks`<br>Resource: `memory://tasks/status` |
 | **Sleep-Time Maintenance, Outbox & Dossiers** | `service.run_memory_maintenance` / `get_outbox_status` / `process_outbox_batch` | `POST /v1/maintenance/run`, `GET /v1/outbox/status`, `POST /v1/outbox/flush` | Tool: `run_memory_maintenance` |
 | **Ontology Audit Provenance Log** | `registrar.audit_log` | `GET /v1/audit/ontology` | Resource: `memory://audit/ontology` |
 | **Inspect / Edit / Delete Memories** | `service.list_user_memories(...)` / `edit_user_memory(...)` | `GET/PUT/DELETE /v1/memory/items` | Tool: `list_user_memories` |
@@ -309,10 +310,10 @@ You can test the full multi-backend platform locally using the included [`docker
 # 1. Start PostgreSQL 16 (pgvector + RLS), Neo4j 5, and Redis 7
 docker compose up -d --wait
 
-# 2. Run the standalone unit & statistical regression test suite (28 tests)
+# 2. Run the standalone unit & statistical regression test suite (29 tests)
 uv run --extra dev pytest tests/test_composite_memory_platform.py tests/test_benchmark_stats.py -v
 
-# 3. Run the live Docker + Multi-Domain Connected Agents + Human Governance + OpenAPI + Ollama qwen3:8b E2E suite (6 tests)
+# 3. Run the live Docker + Split Adapters + Native ADK/LangGraph/MCP + Auto-Dreaming E2E suite (7 tests)
 uv run --extra all --extra dev pytest tests/test_a2a_docker_e2e.py -v -s
 
 # 4. Run the 4-Agent Omnichannel Retail Suite & 3 Consumption Patterns (SDK, FastAPI, MCP) Demo

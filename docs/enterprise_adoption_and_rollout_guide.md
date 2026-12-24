@@ -53,7 +53,7 @@ Install only the modular extras matching your cloud/on-prem standards:
 | **AWS OpenSearch + Amazon Neptune + RDS** | `pip install "agentic-composite-memory[postgres,opensearch,neptune,aws,server]"` | `MEMORY_BACKEND=opensearch_neptune` (`CompositeMemoryService.from_opensearch_neptune_stack`) | **Postgres**: Tenant Registry & Revisions<br>**OpenSearch (k-NN + BM25)**: Tier-1 Semantic/Cues & Outbox<br>**Neptune**: Tier-2 Graph |
 | **Polyglot Kubernetes / Docker** | `pip install "agentic-composite-memory[postgres,neo4j,redis,server]"` | `MEMORY_BACKEND=docker` | **Postgres (`pgvector` + RLS)** + **Neo4j 5** + **Redis 7** |
 | **Single-Database PostgreSQL** | `pip install "agentic-composite-memory[postgres,server]"` | `MEMORY_BACKEND=postgres_only` (`CompositeMemoryService.from_postgres_stack`) | All 3 tiers + RLS + Revisions + Playbooks on **PostgreSQL 16+** |
-| **Custom Per-Layer Mix-and-Match** | Pick per-adapter extras | `ADK_REGISTRY_BACKEND`, `ADK_SEED_BACKEND`, `ADK_GRAPH_BACKEND`, `ADK_PLAYBOOK_BACKEND` | Independently assign `postgres`, `opensearch`, `redis`, `neo4j`, `neptune`, or `memory` per port |
+| **Custom Per-Layer Mix-and-Match** | Pick per-adapter extras | `ADK_REGISTRY_BACKEND`, `ADK_EPISODIC_BACKEND`, `ADK_SEMANTIC_BACKEND`, `ADK_GRAPH_BACKEND`, `ADK_PLAYBOOK_BACKEND` (`CompositeMemoryService.from_modular_adapters`) | Independently assign **Episodic** (`postgres`, `opensearch`, `redis`, `memory`), **Semantic** (`postgres`, `opensearch`, `redis`, `memory`), **Graph** (`neo4j`, `neptune`, `postgres`, `redis`, `memory`), and **Playbooks** (`redis`, `postgres`, `memory`) |
 
 #### Bootstrap PostgreSQL Fail-Closed RLS (Run Once as Admin DDL Role)
 ```bash
@@ -104,7 +104,7 @@ export AWS_REGION="us-east-1"
 export MEMORY_AUTH_ENABLED="true"
 export MEMORY_JWT_SECRET="<32_PLUS_BYTE_SIGNING_SECRET>"
 
-adk-memory serve-api --host 0.0.0.0 --port 8095 --enable-maintenance-worker --maintenance-interval-sec 300
+adk-memory serve-api --host 0.0.0.0 --port 8095 --enable-auto-dream --maintenance-interval-sec 300 --dream-write-threshold 12
 ```
 
 Once running:
@@ -205,39 +205,64 @@ curl -X POST http://memory.internal:8095/v1/apps/register \
 
 #### 4.2 Connect Agents (Zero DB Credentials Required in Agent Pods)
 
-1. **Google ADK Agent (`pip install "agentic-composite-memory[adk]"`)**:
+1. **Google ADK Agent — Zero-Boilerplate Native `CompositeMemoryAdkPlugin` (`pip install "agentic-composite-memory[adk]"`)**:
    ```python
    from google.adk.agents import LlmAgent
    from google.adk.runners import Runner
    from agentic_composite_memory import (
+       CompositeMemoryAdkPlugin,
        RemoteCompositeMemoryService,
        get_adk_memory_tools,
-       non_blocking_memory_commit_callback,
    )
 
    memory = RemoteCompositeMemoryService(
        base_url="http://memory.internal:8095",
        api_key=AGENT_JWT,  # scoped to tenant_id="acme_prod", allowed_apps=["order_concierge"]
    )
+   # Automatically recalls 3-tier memory before model calls, captures ADK tool traces,
+   # and queues turn + trace commits onto the server's managed BackgroundTaskManager!
+   memory_plugin = CompositeMemoryAdkPlugin(
+       memory,
+       default_app_name="acme_prod:order_concierge",
+       background_commit=True,
+   )
    agent = LlmAgent(
        name="order_concierge",
        model="gemini-2.5-flash",
        tools=get_adk_memory_tools(memory, default_app_name="acme_prod:order_concierge"),
-       after_agent_callback=non_blocking_memory_commit_callback,
    )
-   runner = Runner(app_name="acme_prod:order_concierge", agent=agent, memory_service=memory)
+   runner = Runner(
+       app_name="acme_prod:order_concierge",
+       agent=agent,
+       session_service=session_service,
+       memory_service=memory,
+       plugins=[memory_plugin],
+   )
    ```
 
-2. **LangGraph Agent (`pip install "agentic-composite-memory[langgraph]"`)**:
+2. **LangGraph Agent — Zero-Boilerplate `pre_model_hook` + `post_model_hook` & `BaseStore` (`pip install "agentic-composite-memory[langgraph]"`)**:
    ```python
+   from langgraph.prebuilt import create_react_agent
    from agentic_composite_memory import (
        LangGraphCompositeMemoryStore,
        RemoteCompositeMemoryService,
        create_langgraph_memory_nodes,
+       create_langgraph_model_hooks,
    )
 
    memory = RemoteCompositeMemoryService(base_url="http://memory.internal:8095", api_key=AGENT_JWT)
-   store = LangGraphCompositeMemoryStore(memory, default_app_name="acme_prod:sre_commander")
+   store = LangGraphCompositeMemoryStore(memory, default_app_name="acme_prod:sre_commander", background_commit=True)
+   hooks = create_langgraph_model_hooks(memory, default_app_name="acme_prod:sre_commander", background_commit=True)
+
+   # Native ReAct wiring: `pre_model_hook` injects 3-tier memory; `post_model_hook` queues turn + paired ToolMessage traces!
+   graph = create_react_agent(
+       model,
+       tools=sre_tools,
+       store=store,
+       pre_model_hook=hooks.pre_model_hook,
+       post_model_hook=hooks.post_model_hook,
+   )
+   # Or use explicit StateGraph nodes (`nodes.recall_node`, `nodes.commit_node`, `nodes.dream_node`)
    nodes = create_langgraph_memory_nodes(memory, default_app_name="acme_prod:sre_commander")
    ```
 
@@ -258,6 +283,9 @@ Every operation where human judgment, steward review, incident correction, or pr
 | **Promote Approved Overflow to Graph TBox** | `POST /v1/ontology/evolve` | `ontology_steward` | Promotes candidate classes/predicates meeting `min_support_count` & `min_confidence_to_promote` from `app:{tenant}:{app}` into governed `domain:{tenant}:{domain}`. |
 | **Inspect Bi-Temporal Graph Facts** | `GET /v1/graph/facts?app_name=...&query=...&as_of_iso=...&include_historical=true` | `reader` | Returns structured `GraphFactReadResult` triples (`source_name`, `predicate`, `target_name`, `t_valid`, `t_invalid`, `confidence`, `source_episode_id`). |
 | **Manually Invalidate a Wrong Graph Fact** | `POST /v1/graph/facts/invalidate` | `ontology_steward` | Closes `t_invalid` on an erroneous or revoked active graph edge `(source_name, predicate, target_name)` and writes an immutable `GRAPH_FACT_INVALIDATE` revision. |
+| **Inspect Managed Background Tasks & Auto-Dream Status** | `GET /v1/tasks/status`, `GET /v1/tasks`, `GET /v1/tasks/{task_id}` | `reader` | Reports worker pool health, queue depth, last Auto-Dreaming report, and tenant-scoped async jobs (`platform_background_tasks`). |
+| **Trigger 7-Stage Auto-Dreaming Consolidation** | `POST /v1/tasks/dream` | `agent` / `ontology_steward` | Runs (`wait=true`) or enqueues (`wait=false`) Sleep-Time extraction, outbox drain, TTL sweep, session compaction, implicit SOP Playbook synthesis from recurring tool traces, overflow consensus scan, and Layer-3 entity dossiers. |
+| **Replay Failed Background Task** | `POST /v1/tasks/{task_id}/retry` | `agent` / `ontology_steward` | Re-queues a failed background task onto the managed worker pool. |
 | **Curate Episodic User Memories** | `GET /v1/memory/items`<br>`PUT /v1/memory/items/{episode_id}`<br>`DELETE /v1/memory/items/{episode_id}` | `reader` (`GET`)<br>`compliance_admin` (`PUT`/`DELETE`) | Inspects, inline-edits (with automatic re-embedding), or deletes individual user memories, recording `MANUAL_EDIT` / `DELETE` revisions. |
 | **Curate Procedural Playbook SOPs** | `GET /v1/playbooks?app_name=...`<br>`DELETE /v1/playbooks/{playbook_id}?app_name=...` | `reader` (`GET`)<br>`ontology_steward` (`DELETE`) | Lists active Tier-3 SOP playbooks and retires outdated procedures (logging a `PLAYBOOK_DELETE` revision). |
 | **Edit Core Working Memory Blocks** | `GET /v1/memory/blocks`<br>`POST /v1/memory/blocks` | `reader` (`GET`)<br>`agent` (`POST`) | Reads, replaces, or appends pinned `[WORKING_MEMORY_BLOCKS]` context for a user/app. |
