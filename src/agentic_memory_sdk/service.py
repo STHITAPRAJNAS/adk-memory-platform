@@ -265,6 +265,164 @@ class CompositeMemoryService(BaseMemoryService):
             playbook_adapter=unified,
         )
 
+    @classmethod
+    def from_postgres_neptune_stack(
+        cls,
+        dsn: str,
+        neptune_endpoint: dict[str, str] | str,
+        embedding_adapter: EmbeddingAdapter,
+        extractor_adapter: OntologyExtractorAdapter,
+        *,
+        region: str = "us-east-1",
+        postgres_auth_provider: Any = None,
+        postgres_tls_config: Any = None,
+        neptune_auth_provider: Any = None,
+        redis_url: str | None = None,
+        redis_auth_provider: Any = None,
+        redis_tls_config: Any = None,
+        default_tenant_id: str = "t1",
+        default_extraction_mode: ExtractionMode | str = ExtractionMode.HOT,
+    ) -> "CompositeMemoryService":
+        """
+        Creates a readymade `PostgreSQL (pgvector + RLS) + Amazon Neptune` stack:
+          - Registry, Tier-1 Dual-Fidelity Episodic/Cue Anchors/Seed Index, Revisions,
+            and Transactional Outbox run on PostgreSQL (`PostgresPgVectorAdapter`).
+          - Tier-2 Bi-Temporal Ontology Graph & Reasoning Traces run on Amazon Neptune
+            openCypher (`NeptuneOpenCypherAdapter`, supporting AWS IAM SigV4 / STS).
+          - Tier-3 Procedural Playbooks run on Redis (`RedisPlaybookAndWorkingAdapter`)
+            when `redis_url` is provided, or PostgreSQL (`PostgresPlaybookAdapter`) otherwise.
+        """
+        from .adapters.neptune_cypher import NeptuneOpenCypherAdapter
+        from .adapters.postgres_pgvector import PostgresPgVectorAdapter
+        from .adapters.postgres_unified import PostgresPlaybookAdapter
+
+        pg_adapter = PostgresPgVectorAdapter(
+            dsn=dsn,
+            auth_provider=postgres_auth_provider,
+            tls_config=postgres_tls_config,
+        )
+        neptune_adapter = NeptuneOpenCypherAdapter(
+            endpoint_by_tenant=neptune_endpoint,
+            region=region,
+            aws_auth_provider=neptune_auth_provider,
+        )
+        playbook_adapter: PlaybookStoreAdapter
+        if redis_url:
+            playbook_adapter = RedisPlaybookAndWorkingAdapter(
+                redis_url=redis_url,
+                auth_provider=redis_auth_provider,
+                tls_config=redis_tls_config,
+            )
+        else:
+            playbook_adapter = PostgresPlaybookAdapter(
+                dsn=dsn,
+                auth_provider=postgres_auth_provider,
+                tls_config=postgres_tls_config,
+            )
+        return cls(
+            registry_adapter=pg_adapter,
+            seed_store_adapter=pg_adapter,
+            graph_adapter=neptune_adapter,
+            embedding_adapter=embedding_adapter,
+            extractor_adapter=extractor_adapter,
+            default_tenant_id=default_tenant_id,
+            sync_outbox_immediately=True,
+            default_extraction_mode=default_extraction_mode,
+            playbook_adapter=playbook_adapter,
+        )
+
+    from_aws_neptune_stack = from_postgres_neptune_stack
+
+    @classmethod
+    def from_opensearch_neptune_stack(
+        cls,
+        *,
+        postgres_dsn: str,
+        opensearch_hosts: list[dict[str, Any]] | list[str],
+        neptune_endpoint: dict[str, str] | str,
+        embedding_adapter: EmbeddingAdapter,
+        extractor_adapter: OntologyExtractorAdapter,
+        region: str = "us-east-1",
+        opensearch_http_auth: tuple[str, str] | Any = None,
+        opensearch_use_ssl: bool = True,
+        opensearch_auth_provider: Any = None,
+        opensearch_aws_service: str = "es",
+        postgres_auth_provider: Any = None,
+        postgres_tls_config: Any = None,
+        neptune_auth_provider: Any = None,
+        redis_url: str | None = None,
+        redis_auth_provider: Any = None,
+        redis_tls_config: Any = None,
+        registry_adapter: RegistryStoreAdapter | None = None,
+        default_tenant_id: str = "t1",
+        default_extraction_mode: ExtractionMode | str = ExtractionMode.HOT,
+    ) -> "CompositeMemoryService":
+        """
+        Creates a readymade `PostgreSQL Registry + Amazon OpenSearch Seed/Episodic + Amazon Neptune Graph`
+        stack (with optional ElastiCache Redis or PostgreSQL Playbooks).
+        """
+        from .adapters.neptune_cypher import NeptuneOpenCypherAdapter
+        from .adapters.opensearch_seed import OpenSearchSeedAdapter
+        from .adapters.postgres_pgvector import PostgresPgVectorAdapter
+        from .adapters.postgres_unified import PostgresPlaybookAdapter
+
+        reg_adapter: RegistryStoreAdapter = (
+            registry_adapter
+            if registry_adapter is not None
+            else PostgresPgVectorAdapter(
+                dsn=postgres_dsn,
+                auth_provider=postgres_auth_provider,
+                tls_config=postgres_tls_config,
+            )
+        )
+        os_adapter = OpenSearchSeedAdapter(
+            hosts=opensearch_hosts,
+            http_auth=opensearch_http_auth,
+            use_ssl=opensearch_use_ssl,
+            aws_auth_provider=opensearch_auth_provider,
+            aws_region=region,
+            aws_service=opensearch_aws_service,
+        )
+        neptune_adapter = NeptuneOpenCypherAdapter(
+            endpoint_by_tenant=neptune_endpoint,
+            region=region,
+            aws_auth_provider=neptune_auth_provider,
+        )
+        playbook_adapter: PlaybookStoreAdapter
+        if redis_url:
+            playbook_adapter = RedisPlaybookAndWorkingAdapter(
+                redis_url=redis_url,
+                auth_provider=redis_auth_provider,
+                tls_config=redis_tls_config,
+            )
+        else:
+            playbook_adapter = PostgresPlaybookAdapter(
+                dsn=postgres_dsn,
+                auth_provider=postgres_auth_provider,
+                tls_config=postgres_tls_config,
+            )
+        return cls(
+            registry_adapter=reg_adapter,
+            seed_store_adapter=os_adapter,
+            graph_adapter=neptune_adapter,
+            embedding_adapter=embedding_adapter,
+            extractor_adapter=extractor_adapter,
+            default_tenant_id=default_tenant_id,
+            sync_outbox_immediately=True,
+            default_extraction_mode=default_extraction_mode,
+            playbook_adapter=playbook_adapter,
+        )
+
+    from_aws_opensearch_neptune_stack = from_opensearch_neptune_stack
+
+    def _pg_lifecycle_store(self) -> Any:
+        """Returns the PostgreSQL pool-backed store (`seed_store` or `registry`), if configured."""
+        if hasattr(self.seed_store, "_get_pool"):
+            return self.seed_store
+        if hasattr(self.registry, "_get_pool"):
+            return self.registry
+        return None
+
     async def _extract_entities_and_edges(
         self,
         ctx: PlatformTenantContext,
@@ -962,9 +1120,27 @@ class CompositeMemoryService(BaseMemoryService):
                 revisions=revisions,
             )
             self.memory_revisions.extend(revisions)
+            if (
+                revisions
+                and not hasattr(self.seed_store, "_get_pool")
+                and self._pg_lifecycle_store() is not None
+            ):
+                for rev in revisions:
+                    await self._persist_pg_revision_only(rev)
         else:
             # Fallback for custom third-party adapters implementing only `commit_episodes_and_outbox`
             for patch in reconciliation_patches:
+                if hasattr(self.seed_store, "patch_episode_metadata"):
+                    fb_patch = dict(patch.get("metadata_patch") or {})
+                    if patch.get("status"):
+                        fb_patch.setdefault("reconciled_status", str(patch["status"]))
+                    if patch.get("expires_at"):
+                        fb_patch.setdefault("expires_at", str(patch["expires_at"]))
+                    await getattr(self.seed_store, "patch_episode_metadata")(
+                        ctx,
+                        str(patch["episode_id"]),
+                        fb_patch,
+                    )
                 if patch.get("unlink_cues") and hasattr(self.seed_store, "unlink_episodes_from_cues"):
                     await getattr(self.seed_store, "unlink_episodes_from_cues")(
                         ctx, [str(patch["episode_id"])]
@@ -1683,8 +1859,9 @@ class CompositeMemoryService(BaseMemoryService):
             pool = None
             acquired_pg_lock = False
             try:
-                if hasattr(self.seed_store, "_get_pool"):
-                    pool = await getattr(self.seed_store, "_get_pool")()
+                pg_lock_store = self._pg_lifecycle_store()
+                if pg_lock_store is not None:
+                    pool = await getattr(pg_lock_store, "_get_pool")()
                     pg_conn = await pool.acquire()
                     acquired_pg_lock = bool(
                         await pg_conn.fetchval(
@@ -1793,9 +1970,10 @@ class CompositeMemoryService(BaseMemoryService):
             if not (rev.tenant_id == ctx.tenant_id and rev.user_id == user_id)
         ]
         # Purge PostgreSQL Working Memory Blocks & Memory Revisions if backed by Postgres
-        if hasattr(self.seed_store, "_get_pool"):
+        pg_store = self._pg_lifecycle_store()
+        if pg_store is not None:
             await self._ensure_pg_lifecycle_tables()
-            pool = await getattr(self.seed_store, "_get_pool")()
+            pool = await getattr(pg_store, "_get_pool")()
             async with pool.acquire() as conn:
                 async with conn.transaction():
                     await conn.execute(
@@ -2344,70 +2522,88 @@ class CompositeMemoryService(BaseMemoryService):
         elif hasattr(self.seed_store, "_get_pool"):
             pool = await getattr(self.seed_store, "_get_pool")()
             async with pool.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT neptune_vertex_id, summary_text
-                    FROM graph_seed_index
-                    WHERE tenant_id = $1 AND namespace = $2 AND summary_text LIKE '[ProposedClass=%'
-                    """,
-                    tenant_id,
-                    ctx.app_private_namespace,
-                )
-                pg_matches: list[tuple[Any, str, str]] = []
-                for r in rows:
-                    m = re.search(
-                        r"\[ProposedClass=([^\]]+)\]\s*(.*)", r["summary_text"]
-                    )
-                    if m:
-                        cand_cls = PlatformOntologyRegistrar.canonicalize_class_name(
-                            m.group(1).strip()
-                        )
-                        clean_sum = m.group(2).strip()
-                        class_support[cand_cls] += 1
-                        pg_matches.append((r, cand_cls, clean_sum))
-
-                for r, cand_cls, clean_sum in pg_matches:
-                    if class_support[cand_cls] < min_support_count:
-                        continue
-                    if cand_cls not in tbox.classes:
-                        parent_upper = PlatformOntologyRegistrar.infer_upper_concept_parent(
-                            cand_cls
-                        )
-                        tbox.classes[cand_cls] = parent_upper
-                        promoted_classes[cand_cls] = parent_upper
-                        modifications.append(
-                            f"Promoted emergent class '{cand_cls}' -> '{parent_upper}' from PostgreSQL quarantined overflow (support={class_support[cand_cls]})"
-                        )
-                    upper_c = tbox.resolve_upper_class(cand_cls)
+                async with conn.transaction():
                     await conn.execute(
-                        """
-                        UPDATE graph_seed_index
-                        SET entity_class = $3, upper_class = $4, summary_text = $5, namespace = $6
-                        WHERE tenant_id = $1 AND neptune_vertex_id = $2
-                        """,
-                        tenant_id,
-                        r["neptune_vertex_id"],
-                        cand_cls,
-                        upper_c,
-                        clean_sum,
+                        "SELECT set_config('app.tenant_id', $1, true)", tenant_id
+                    )
+                    await conn.execute(
+                        "SELECT set_config('app.app_name', $1, true)", ctx.app_name
+                    )
+                    await conn.execute(
+                        "SELECT set_config('app.user_id', $1, true)", ctx.user_id
+                    )
+                    await conn.execute(
+                        "SELECT set_config('app.read_namespaces', $1, true)",
+                        ",".join(ctx.read_namespaces),
+                    )
+                    await conn.execute(
+                        "SELECT set_config('app.write_namespace', $1, true)",
                         ctx.write_namespace,
                     )
-                    if hasattr(self.graph, "_run_cypher"):
-                        await getattr(self.graph, "_run_cypher")(
-                            tenant_id,
-                            """
-                            MATCH (n:Entity {`~id`: $vid, tenant_id: $tenant_id})
-                            SET n.entity_class = $cls, n.upper_class = $ucls, n.summary = $sum, n.namespace = $ns
-                            """,
-                            {
-                                "vid": r["neptune_vertex_id"],
-                                "tenant_id": tenant_id,
-                                "cls": cand_cls,
-                                "ucls": upper_c,
-                                "sum": clean_sum,
-                                "ns": ctx.write_namespace,
-                            },
+                    rows = await conn.fetch(
+                        """
+                        SELECT neptune_vertex_id, summary_text
+                        FROM graph_seed_index
+                        WHERE tenant_id = $1 AND namespace = $2 AND summary_text LIKE '[ProposedClass=%'
+                        """,
+                        tenant_id,
+                        ctx.app_private_namespace,
+                    )
+                    pg_matches: list[tuple[Any, str, str]] = []
+                    for r in rows:
+                        m = re.search(
+                            r"\[ProposedClass=([^\]]+)\]\s*(.*)", r["summary_text"]
                         )
+                        if m:
+                            cand_cls = PlatformOntologyRegistrar.canonicalize_class_name(
+                                m.group(1).strip()
+                            )
+                            clean_sum = m.group(2).strip()
+                            class_support[cand_cls] += 1
+                            pg_matches.append((r, cand_cls, clean_sum))
+
+                    for r, cand_cls, clean_sum in pg_matches:
+                        if class_support[cand_cls] < min_support_count:
+                            continue
+                        if cand_cls not in tbox.classes:
+                            parent_upper = PlatformOntologyRegistrar.infer_upper_concept_parent(
+                                cand_cls
+                            )
+                            tbox.classes[cand_cls] = parent_upper
+                            promoted_classes[cand_cls] = parent_upper
+                            modifications.append(
+                                f"Promoted emergent class '{cand_cls}' -> '{parent_upper}' from PostgreSQL quarantined overflow (support={class_support[cand_cls]})"
+                            )
+                        upper_c = tbox.resolve_upper_class(cand_cls)
+                        await conn.execute(
+                            """
+                            UPDATE graph_seed_index
+                            SET entity_class = $3, upper_class = $4, summary_text = $5, namespace = $6
+                            WHERE tenant_id = $1 AND neptune_vertex_id = $2
+                            """,
+                            tenant_id,
+                            r["neptune_vertex_id"],
+                            cand_cls,
+                            upper_c,
+                            clean_sum,
+                            ctx.write_namespace,
+                        )
+                        if hasattr(self.graph, "_run_cypher"):
+                            await getattr(self.graph, "_run_cypher")(
+                                tenant_id,
+                                """
+                                MATCH (n:Entity {`~id`: $vid, tenant_id: $tenant_id})
+                                SET n.entity_class = $cls, n.upper_class = $ucls, n.summary = $sum, n.namespace = $ns
+                                """,
+                                {
+                                    "vid": r["neptune_vertex_id"],
+                                    "tenant_id": tenant_id,
+                                    "cls": cand_cls,
+                                    "ucls": upper_c,
+                                    "sum": clean_sum,
+                                    "ns": ctx.write_namespace,
+                                },
+                            )
 
         # 2. Inspect quarantined candidate edges (InMemory OR Neo4j Cypher)
         if hasattr(self.graph, "edges"):
@@ -3034,6 +3230,8 @@ class CompositeMemoryService(BaseMemoryService):
                     )
                 )
             return out
+        if hasattr(self.seed_store, "list_user_episodes"):
+            return await getattr(self.seed_store, "list_user_episodes")(ctx, limit=limit)
         return []
 
     async def _apply_reconciliation_to_target(
@@ -3084,6 +3282,13 @@ class CompositeMemoryService(BaseMemoryService):
                     )
                 if row:
                     prev_text = row["content_text"]
+        elif hasattr(self.seed_store, "patch_episode_metadata"):
+            patch_meta: dict[str, Any] = {"reconciled_status": status_val}
+            if action == "RESOLVE":
+                patch_meta["expires_at"] = exp_iso
+            prev_text = await getattr(self.seed_store, "patch_episode_metadata")(
+                ctx, target_episode_id, patch_meta
+            )
 
         if action == "UPDATE" and hasattr(self.seed_store, "unlink_episodes_from_cues"):
             await getattr(self.seed_store, "unlink_episodes_from_cues")(ctx, [target_episode_id])
@@ -3203,6 +3408,18 @@ class CompositeMemoryService(BaseMemoryService):
                             str(new_vec),
                         )
                         found = True
+        elif hasattr(self.seed_store, "update_user_episode"):
+            ctx_edit = await self.registry.resolve_context(tenant_id, clean_app, user_id)
+            prev_res = await getattr(self.seed_store, "update_user_episode")(
+                ctx_edit,
+                episode_id,
+                clean_new,
+                new_vec,
+                {"manually_edited": True},
+            )
+            if prev_res is not None:
+                prev_text = prev_res
+                found = True
 
         if not found:
             raise ValueError(f"Episode '{episode_id}' not found for user '{user_id}'")
@@ -3269,6 +3486,12 @@ class CompositeMemoryService(BaseMemoryService):
                 if row:
                     prev_text = row["content_text"]
                     found = True
+        elif hasattr(self.seed_store, "delete_user_episode"):
+            ctx_del = await self.registry.resolve_context(tenant_id, clean_app, user_id)
+            prev_res = await getattr(self.seed_store, "delete_user_episode")(ctx_del, episode_id)
+            if prev_res is not None:
+                prev_text = prev_res
+                found = True
 
         if not found:
             raise ValueError(f"Episode '{episode_id}' not found for user '{user_id}'")
@@ -3398,9 +3621,10 @@ class CompositeMemoryService(BaseMemoryService):
 
     async def _ensure_pg_lifecycle_tables(self) -> None:
         """Idempotently ensures durable `memory_revisions` and `working_memory_blocks` tables exist on Postgres."""
-        if self._pg_lifecycle_tables_ready or not hasattr(self.seed_store, "_get_pool"):
+        pg_store = self._pg_lifecycle_store()
+        if self._pg_lifecycle_tables_ready or pg_store is None:
             return
-        pool = await getattr(self.seed_store, "_get_pool")()
+        pool = await getattr(pg_store, "_get_pool")()
         try:
             async with pool.acquire() as conn:
                 await conn.execute(
@@ -3437,37 +3661,42 @@ class CompositeMemoryService(BaseMemoryService):
             pass
         self._pg_lifecycle_tables_ready = True
 
+    async def _persist_pg_revision_only(self, rev: MemoryRevisionRecord) -> None:
+        pg_store = self._pg_lifecycle_store()
+        if pg_store is None:
+            return
+        await self._ensure_pg_lifecycle_tables()
+        pool = await getattr(pg_store, "_get_pool")()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT set_config('app.tenant_id', $1, true)", rev.tenant_id
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO memory_revisions
+                        (revision_id, tenant_id, app_name, user_id, memory_id, action,
+                         previous_content, new_content, reason, actor, timestamp_iso)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                    ON CONFLICT (revision_id) DO NOTHING
+                    """,
+                    rev.revision_id,
+                    rev.tenant_id,
+                    rev.app_name,
+                    rev.user_id,
+                    rev.memory_id,
+                    rev.action,
+                    rev.previous_content,
+                    rev.new_content,
+                    rev.reason,
+                    rev.actor,
+                    rev.timestamp,
+                )
+
     async def _persist_revision(self, rev: MemoryRevisionRecord) -> None:
         """Appends a MemoryRevisionRecord in memory AND persists it to PostgreSQL when available."""
         self.memory_revisions.append(rev)
-        if hasattr(self.seed_store, "_get_pool"):
-            await self._ensure_pg_lifecycle_tables()
-            pool = await getattr(self.seed_store, "_get_pool")()
-            async with pool.acquire() as conn:
-                async with conn.transaction():
-                    await conn.execute(
-                        "SELECT set_config('app.tenant_id', $1, true)", rev.tenant_id
-                    )
-                    await conn.execute(
-                        """
-                        INSERT INTO memory_revisions
-                            (revision_id, tenant_id, app_name, user_id, memory_id, action,
-                             previous_content, new_content, reason, actor, timestamp_iso)
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                        ON CONFLICT (revision_id) DO NOTHING
-                        """,
-                        rev.revision_id,
-                        rev.tenant_id,
-                        rev.app_name,
-                        rev.user_id,
-                        rev.memory_id,
-                        rev.action,
-                        rev.previous_content,
-                        rev.new_content,
-                        rev.reason,
-                        rev.actor,
-                        rev.timestamp,
-                    )
+        await self._persist_pg_revision_only(rev)
 
     async def async_get_memory_revisions(
         self,
@@ -3476,7 +3705,8 @@ class CompositeMemoryService(BaseMemoryService):
         limit: int = 100,
     ) -> list[MemoryRevisionRecord]:
         """Reads durable memory revisions from PostgreSQL when available, else in-memory."""
-        if hasattr(self.seed_store, "_get_pool"):
+        pg_store = self._pg_lifecycle_store()
+        if pg_store is not None:
             await self._ensure_pg_lifecycle_tables()
             tenant_filter: str | None = None
             app_filter: str | None = None
@@ -3493,7 +3723,7 @@ class CompositeMemoryService(BaseMemoryService):
                         raise PermissionError(
                             f"User scope violation: principal '{principal.subject}' not allowed on user '{user_id}'"
                         )
-            pool = await getattr(self.seed_store, "_get_pool")()
+            pool = await getattr(pg_store, "_get_pool")()
             async with pool.acquire() as conn:
                 async with conn.transaction():
                     rls_tenant = tenant_filter if tenant_filter else "*"
@@ -3546,10 +3776,11 @@ class CompositeMemoryService(BaseMemoryService):
         self, app_name: str, user_id: str
     ) -> list[WorkingMemoryBlock]:
         """Reads durable Working Memory Blocks from PostgreSQL when available, else in-memory."""
-        if hasattr(self.seed_store, "_get_pool"):
+        pg_store = self._pg_lifecycle_store()
+        if pg_store is not None:
             await self._ensure_pg_lifecycle_tables()
             tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
-            pool = await getattr(self.seed_store, "_get_pool")()
+            pool = await getattr(pg_store, "_get_pool")()
             async with pool.acquire() as conn:
                 async with conn.transaction():
                     await conn.execute(
@@ -3604,9 +3835,10 @@ class CompositeMemoryService(BaseMemoryService):
             max_chars=max_chars,
             actor=actor,
         )
-        if hasattr(self.seed_store, "_get_pool"):
+        pg_store = self._pg_lifecycle_store()
+        if pg_store is not None:
             await self._ensure_pg_lifecycle_tables()
-            pool = await getattr(self.seed_store, "_get_pool")()
+            pool = await getattr(pg_store, "_get_pool")()
             async with pool.acquire() as conn:
                 async with conn.transaction():
                     await conn.execute(
@@ -3637,3 +3869,882 @@ class CompositeMemoryService(BaseMemoryService):
             if self.memory_revisions:
                 await self._persist_revision(self.memory_revisions[-1])
         return blk
+
+    # ========================================================================
+    # ENTERPRISE HUMAN-IN-THE-LOOP PLATFORM & GRAPH GOVERNANCE OPERATIONS
+    # ========================================================================
+    def get_platform_topology(
+        self,
+        registrar: PlatformOntologyRegistrar | None = None,
+        *,
+        auth_enabled: bool = False,
+    ) -> dict[str, Any]:
+        """Returns live adapter wiring per hexagonal storage port, worker status, and catalog summary."""
+        packs = (
+            sorted({p.pack_id for p in registrar._domain_packs.values()})
+            if registrar is not None
+            else []
+        )
+        return {
+            "adapters": {
+                "registry_adapter": type(self.registry).__name__,
+                "seed_store_adapter": type(self.seed_store).__name__,
+                "graph_adapter": type(self.graph).__name__,
+                "playbook_adapter": type(self.playbook_adapter).__name__,
+                "embedding_adapter": type(self.embedder).__name__,
+                "extractor_adapter": type(self.extractor).__name__,
+            },
+            "workers": {
+                "outbox_worker_running": bool(
+                    self._outbox_task is not None and not self._outbox_task.done()
+                ),
+                "maintenance_worker_running": self.maintenance_worker_running,
+                "sync_outbox_immediately": self.sync_outbox_immediately,
+            },
+            "security": {
+                "auth_enabled": auth_enabled,
+                "postgres_rls_backed": self._pg_lifecycle_store() is not None,
+            },
+            "circuit_breaker_state": self.circuit_breaker.state,
+            "default_extraction_mode": self.default_extraction_mode.value,
+            "registered_domain_packs": packs,
+        }
+
+    async def list_registered_apps(
+        self, tenant_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """
+        Lists onboarded agent applications (`AppMemoryManifest` / `CompiledTBox`) scoped strictly
+        to the authenticated caller's tenant (unless global `PLATFORM_ADMIN` with `tenant_id='*'`).
+        """
+        principal = get_current_principal()
+        effective_tenant = tenant_id
+        allowed_apps: set[str] | None = None
+        if principal is not None:
+            is_global_admin = (
+                principal.has_role(MemoryRole.PLATFORM_ADMIN) and principal.tenant_id == "*"
+            )
+            if not is_global_admin:
+                if tenant_id and tenant_id != principal.tenant_id:
+                    raise PermissionError(
+                        f"Tenant isolation violation: principal '{principal.subject}' cannot list apps for tenant '{tenant_id}'"
+                    )
+                effective_tenant = principal.tenant_id
+                if principal.allowed_apps is not None:
+                    allowed_apps = {a.split(":", 1)[-1] for a in principal.allowed_apps}
+
+        apps_out: list[dict[str, Any]] = []
+        if hasattr(self.registry, "registry") and isinstance(
+            getattr(self.registry, "registry"), dict
+        ):
+            reg_map: dict[tuple[str, str], tuple[list[str], str, CompiledTBox]] = getattr(
+                self.registry, "registry"
+            )
+            for (t_id, a_name), (read_ns, write_ns, tbox) in sorted(reg_map.items()):
+                if effective_tenant and t_id != effective_tenant:
+                    continue
+                if allowed_apps is not None and a_name not in allowed_apps:
+                    continue
+                apps_out.append(
+                    {
+                        "tenant_id": t_id,
+                        "app_name": a_name,
+                        "read_namespaces": list(read_ns),
+                        "write_namespace": write_ns,
+                        "tbox_version": tbox.version,
+                        "classes_count": len(tbox.classes),
+                        "relations_count": len(tbox.relations),
+                        "extraction_mode": tbox.extraction_mode.value,
+                    }
+                )
+            return apps_out
+
+        if hasattr(self.registry, "_get_pool"):
+            import json as _json
+
+            pool = await getattr(self.registry, "_get_pool")()
+            async with pool.acquire() as conn:
+                if effective_tenant:
+                    rows = await conn.fetch(
+                        """
+                        SELECT tenant_id, app_name, read_namespaces, write_namespace,
+                               ontology_schema, max_rpm, updated_at
+                        FROM platform_app_registry
+                        WHERE tenant_id = $1
+                        ORDER BY tenant_id ASC, app_name ASC
+                        """,
+                        effective_tenant,
+                    )
+                else:
+                    rows = await conn.fetch(
+                        """
+                        SELECT tenant_id, app_name, read_namespaces, write_namespace,
+                               ontology_schema, max_rpm, updated_at
+                        FROM platform_app_registry
+                        ORDER BY tenant_id ASC, app_name ASC
+                        """
+                    )
+            for r in rows:
+                a_name = str(r["app_name"])
+                if allowed_apps is not None and a_name not in allowed_apps:
+                    continue
+                raw_ont = r["ontology_schema"]
+                if isinstance(raw_ont, str):
+                    raw_ont = _json.loads(raw_ont)
+                tbox_dict = raw_ont if isinstance(raw_ont, dict) else {}
+                apps_out.append(
+                    {
+                        "tenant_id": str(r["tenant_id"]),
+                        "app_name": a_name,
+                        "read_namespaces": list(r["read_namespaces"] or []),
+                        "write_namespace": str(r["write_namespace"]),
+                        "tbox_version": str(tbox_dict.get("version", "1.0.0")),
+                        "classes_count": len(tbox_dict.get("classes") or {}),
+                        "relations_count": len(tbox_dict.get("relations") or {}),
+                        "extraction_mode": str(tbox_dict.get("extraction_mode", "hot")),
+                        "max_rpm": int(r["max_rpm"]),
+                        "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
+                    }
+                )
+            return apps_out
+
+        if hasattr(self.registry, "_get_redis"):
+            import json as _json
+
+            r_client = await getattr(self.registry, "_get_redis")()
+            prefix = getattr(self.registry, "key_prefix", "adk_memory")
+            pattern = (
+                f"{prefix}:registry:{effective_tenant}:*"
+                if effective_tenant
+                else f"{prefix}:registry:*"
+            )
+            keys = [k async for k in r_client.scan_iter(match=pattern)]
+            for k in sorted(keys):
+                raw_val = await r_client.get(k)
+                if not raw_val:
+                    continue
+                parsed = _json.loads(raw_val)
+                parts = str(k).split(":")
+                t_id = parts[-2] if len(parts) >= 2 else (effective_tenant or self.default_tenant_id)
+                a_name = parts[-1]
+                if allowed_apps is not None and a_name not in allowed_apps:
+                    continue
+                tbox_dict = parsed.get("tbox") or {}
+                apps_out.append(
+                    {
+                        "tenant_id": t_id,
+                        "app_name": a_name,
+                        "read_namespaces": list(parsed.get("read_namespaces") or []),
+                        "write_namespace": str(parsed.get("write_namespace", "")),
+                        "tbox_version": str(tbox_dict.get("version", "1.0.0")),
+                        "classes_count": len(tbox_dict.get("classes") or {}),
+                        "relations_count": len(tbox_dict.get("relations") or {}),
+                        "extraction_mode": str(tbox_dict.get("extraction_mode", "hot")),
+                    }
+                )
+        return apps_out
+
+    async def inspect_app_ontology_overflow(self, app_name: str) -> dict[str, Any]:
+        """
+        Human Steward Inspection Queue (`Bucket-2` Overflow):
+        Returns all quarantined novel candidate classes (`[ProposedClass=...]`) and predicates
+        (`[ProposedPredicate=...]`) in `app:{tenant}:{app}` before promoting via `evolve_app_ontology_from_overflow`.
+        """
+        from collections import defaultdict
+        import re
+
+        tenant_id, clean_app = self._split_tenant_app(app_name)
+        ctx = await self.registry.resolve_context(tenant_id, clean_app, "ontology_steward")
+
+        class_counts: dict[str, int] = defaultdict(int)
+        class_examples: dict[str, list[str]] = defaultdict(list)
+        pred_counts: dict[str, int] = defaultdict(int)
+        pred_meta: dict[str, dict[str, Any]] = {}
+
+        # 1. Inspect quarantined seed vertices across InMemory, PostgreSQL, or OpenSearch
+        seed_rows: list[tuple[str, str]] = []
+        if hasattr(self.seed_store, "seeds"):
+            seeds_dict: dict[tuple[str, str], GraphVertexUpsert] = getattr(
+                self.seed_store, "seeds"
+            )
+            for (t_id, _vid), seed in seeds_dict.items():
+                if t_id == tenant_id and seed.namespace == ctx.app_private_namespace:
+                    seed_rows.append((seed.canonical_name, seed.summary))
+        elif hasattr(self.seed_store, "_get_pool"):
+            pool = await getattr(self.seed_store, "_get_pool")()
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", tenant_id
+                    )
+                    await conn.execute(
+                        "SELECT set_config('app.read_namespaces', $1, true)",
+                        ",".join(ctx.read_namespaces),
+                    )
+                    rows = await conn.fetch(
+                        """
+                        SELECT canonical_name, summary_text
+                        FROM graph_seed_index
+                        WHERE tenant_id = $1 AND namespace = $2 AND summary_text LIKE '[ProposedClass=%'
+                        """,
+                        tenant_id,
+                        ctx.app_private_namespace,
+                    )
+                seed_rows = [(str(r["canonical_name"]), str(r["summary_text"])) for r in rows]
+        elif hasattr(self.seed_store, "_get_client") and hasattr(self.seed_store, "seed_index"):
+            client = getattr(self.seed_store, "_get_client")()
+            resp = await client.search(
+                index=getattr(self.seed_store, "seed_index"),
+                body={
+                    "size": 200,
+                    "query": {
+                        "bool": {
+                            "filter": [
+                                {"term": {"tenant_id": tenant_id}},
+                                {"term": {"namespace": ctx.app_private_namespace}},
+                            ]
+                        }
+                    },
+                },
+            )
+            for h in resp.get("hits", {}).get("hits", []):
+                src = h.get("_source", {})
+                seed_rows.append((str(src.get("canonical_name", "")), str(src.get("summary", ""))))
+
+        for cname, summary in seed_rows:
+            m = re.search(r"\[ProposedClass=([^\]]+)\]\s*(.*)", summary)
+            if m:
+                cand_cls = PlatformOntologyRegistrar.canonicalize_class_name(m.group(1).strip())
+                class_counts[cand_cls] += 1
+                if cname and cname not in class_examples[cand_cls] and len(class_examples[cand_cls]) < 5:
+                    class_examples[cand_cls].append(cname)
+
+        # 2. Inspect quarantined overflow edges across InMemory, Neo4j/Neptune openCypher, or PostgresGraphAdapter
+        edge_rows: list[tuple[str, float, str]] = []
+        if hasattr(self.graph, "edges"):
+            for edge in getattr(self.graph, "edges"):
+                if (
+                    edge.get("tenant_id") == tenant_id
+                    and edge.get("namespace") == ctx.app_private_namespace
+                    and edge.get("t_invalid") == "ACTIVE"
+                ):
+                    edge_rows.append(
+                        (
+                            str(edge.get("fact_summary", "")),
+                            float(edge.get("confidence", 1.0)),
+                            str(edge.get("source_episode_id", "")),
+                        )
+                    )
+        elif hasattr(self.graph, "_run_cypher"):
+            c_rows = await getattr(self.graph, "_run_cypher")(
+                tenant_id,
+                """
+                MATCH (s:Entity)-[r:RELATES {tenant_id: $tid, namespace: $ns, t_invalid: 'ACTIVE'}]->(t:Entity)
+                WHERE r.fact_summary STARTS WITH '[ProposedPredicate='
+                RETURN r.fact_summary AS summary,
+                       coalesce(r.confidence, 1.0) AS conf,
+                       coalesce(r.source_episode_id, '') AS ep_id
+                LIMIT 200
+                """,
+                {"tid": tenant_id, "ns": ctx.app_private_namespace},
+            )
+            edge_rows = [
+                (str(r["summary"]), float(r.get("conf", 1.0)), str(r.get("ep_id", "")))
+                for r in c_rows
+            ]
+        elif hasattr(self.graph, "_get_pool"):
+            pool = await getattr(self.graph, "_get_pool")()
+            async with pool.acquire() as conn:
+                p_rows = await conn.fetch(
+                    """
+                    SELECT fact_summary, confidence, source_episode_id
+                    FROM platform_graph_edges
+                    WHERE tenant_id = $1 AND namespace = $2 AND t_invalid = 'ACTIVE'
+                      AND fact_summary LIKE '[ProposedPredicate=%'
+                    LIMIT 200
+                    """,
+                    tenant_id,
+                    ctx.app_private_namespace,
+                )
+            edge_rows = [
+                (str(r["fact_summary"]), float(r["confidence"]), str(r["source_episode_id"]))
+                for r in p_rows
+            ]
+
+        for f_sum, conf, ep_id in edge_rows:
+            me = re.search(
+                r"\[ProposedPredicate=([^\]|]+)\|([^\->]+)->([^\]]+)\]\s*(.*)",
+                f_sum,
+            )
+            if me:
+                p_norm = PlatformOntologyRegistrar.canonicalize_predicate_name(me.group(1))
+                d_cls = PlatformOntologyRegistrar.canonicalize_class_name(me.group(2))
+                r_cls = PlatformOntologyRegistrar.canonicalize_class_name(me.group(3))
+                clean_fact = me.group(4).strip()
+                pred_counts[p_norm] += 1
+                entry = pred_meta.setdefault(
+                    p_norm,
+                    {
+                        "proposed_predicate": p_norm,
+                        "proposed_domain": d_cls,
+                        "proposed_range": r_cls,
+                        "max_confidence": conf,
+                        "sample_facts": [],
+                        "source_episode_ids": [],
+                    },
+                )
+                entry["max_confidence"] = max(float(entry["max_confidence"]), conf)
+                if clean_fact and clean_fact not in entry["sample_facts"] and len(entry["sample_facts"]) < 5:
+                    entry["sample_facts"].append(clean_fact)
+                if ep_id and ep_id not in entry["source_episode_ids"]:
+                    entry["source_episode_ids"].append(ep_id)
+
+        candidate_classes = [
+            {
+                "proposed_class": cls_name,
+                "inferred_upper_class": PlatformOntologyRegistrar.infer_upper_concept_parent(cls_name),
+                "already_in_tbox": cls_name in ctx.tbox.classes,
+                "support_count": count,
+                "sample_entities": class_examples[cls_name],
+            }
+            for cls_name, count in sorted(class_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        candidate_relations = [
+            {
+                **pred_meta[p_name],
+                "already_in_tbox": p_name in ctx.tbox.relations,
+                "support_count": count,
+            }
+            for p_name, count in sorted(pred_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        return {
+            "tenant_id": tenant_id,
+            "app_name": clean_app,
+            "quarantine_namespace": ctx.app_private_namespace,
+            "target_governed_namespace": ctx.write_namespace,
+            "candidate_classes_count": len(candidate_classes),
+            "candidate_relations_count": len(candidate_relations),
+            "candidate_classes": candidate_classes,
+            "candidate_relations": candidate_relations,
+        }
+
+    async def query_graph_facts(
+        self,
+        app_name: str,
+        user_id: str = "inspector",
+        *,
+        query: str = "",
+        as_of_iso: str | None = None,
+        max_hops: int = 2,
+        limit: int = 50,
+        include_historical: bool = False,
+    ) -> list[GraphFactReadResult]:
+        """
+        Queries structured Tier-2 Bi-Temporal Knowledge Graph facts (`GraphFactReadResult`)
+        for human stewards, debugging, and audit UIs (supports semantic `query`, unfiltered
+        namespace listing, `as_of_iso` time-travel, or `include_historical=True`).
+        """
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
+
+        if query.strip() and not include_historical:
+            q_vec = await self.embedder.embed(query)
+            seeds = await self.seed_store.hybrid_seed_search(ctx, query, q_vec, limit=8)
+            seed_ids = [s.vertex_id for s in seeds]
+            if seed_ids:
+                return await self.graph.expand_active_subgraph(
+                    ctx,
+                    seed_ids,
+                    as_of_iso=as_of_iso,
+                    max_hops=max_hops,
+                    limit=limit,
+                )
+
+        # Direct namespace-scoped graph inspection (active, point-in-time `as_of_iso`, or full bi-temporal history)
+        out: list[GraphFactReadResult] = []
+        q_low = query.strip().lower()
+        if hasattr(self.graph, "edges") and hasattr(self.seed_store, "seeds"):
+            seeds_dict: dict[tuple[str, str], GraphVertexUpsert] = getattr(
+                self.seed_store, "seeds"
+            )
+            for r in getattr(self.graph, "edges"):
+                if r.get("tenant_id") != tenant_id or r.get("namespace") not in ctx.read_namespaces:
+                    continue
+                t_val = str(r.get("t_valid", ""))
+                t_inv = str(r.get("t_invalid", "ACTIVE"))
+                if not include_historical:
+                    if as_of_iso is None:
+                        if t_inv != "ACTIVE":
+                            continue
+                    elif not (t_val <= as_of_iso and (t_inv == "ACTIVE" or t_inv > as_of_iso)):
+                        continue
+                s_seed = seeds_dict.get((tenant_id, str(r.get("source_vertex_id", ""))))
+                t_seed = seeds_dict.get((tenant_id, str(r.get("target_vertex_id", ""))))
+                s_name = s_seed.canonical_name if s_seed else str(r.get("source_vertex_id", ""))
+                t_name = t_seed.canonical_name if t_seed else str(r.get("target_vertex_id", ""))
+                f_sum = str(r.get("fact_summary", ""))
+                pred = str(r.get("predicate", ""))
+                if q_low and not any(
+                    q_low in fld.lower() for fld in (s_name, t_name, pred, f_sum)
+                ):
+                    continue
+                out.append(
+                    GraphFactReadResult(
+                        source_name=s_name,
+                        source_class=s_seed.entity_class if s_seed else "p:Concept",
+                        predicate=pred,
+                        target_name=t_name,
+                        target_class=t_seed.entity_class if t_seed else "p:Concept",
+                        fact_summary=f_sum,
+                        t_valid=t_val,
+                        t_invalid=t_inv,
+                        namespace=str(r.get("namespace", "")),
+                        source_episode_id=str(r.get("source_episode_id", "")),
+                        confidence=float(r.get("confidence", 1.0)),
+                    )
+                )
+                if len(out) >= limit:
+                    break
+            return out
+
+        if hasattr(self.graph, "_run_cypher"):
+            if include_historical:
+                temp_clause = "true"
+            elif as_of_iso is None:
+                temp_clause = "r.t_invalid = 'ACTIVE'"
+            else:
+                temp_clause = "r.t_valid <= $as_of AND (r.t_invalid = 'ACTIVE' OR r.t_invalid > $as_of)"
+            rows = await getattr(self.graph, "_run_cypher")(
+                tenant_id,
+                f"""
+                MATCH (s:Entity)-[r:RELATES]->(t:Entity)
+                WHERE s.tenant_id = $tid
+                  AND t.tenant_id = $tid
+                  AND r.namespace IN $read_ns
+                  AND {temp_clause}
+                RETURN s.canonical_name AS src,
+                       coalesce(s.entity_class, 'p:Concept') AS src_cls,
+                       r.predicate AS pred,
+                       t.canonical_name AS tgt,
+                       coalesce(t.entity_class, 'p:Concept') AS tgt_cls,
+                       r.fact_summary AS summary,
+                       r.t_valid AS t_valid,
+                       r.t_invalid AS t_invalid,
+                       r.namespace AS ns,
+                       coalesce(r.source_episode_id, '') AS ep_id,
+                       coalesce(r.confidence, 1.0) AS conf
+                ORDER BY r.t_valid DESC
+                LIMIT $limit
+                """,
+                {
+                    "tid": tenant_id,
+                    "read_ns": ctx.read_namespaces,
+                    "as_of": as_of_iso or "",
+                    "limit": limit * 2 if q_low else limit,
+                },
+            )
+            for r in rows:
+                if q_low and not any(
+                    q_low in str(r.get(k, "")).lower()
+                    for k in ("src", "tgt", "pred", "summary")
+                ):
+                    continue
+                out.append(
+                    GraphFactReadResult(
+                        source_name=str(r["src"]),
+                        source_class=str(r.get("src_cls", "p:Concept")),
+                        predicate=str(r["pred"]),
+                        target_name=str(r["tgt"]),
+                        target_class=str(r.get("tgt_cls", "p:Concept")),
+                        fact_summary=str(r["summary"]),
+                        t_valid=str(r["t_valid"]),
+                        t_invalid=str(r["t_invalid"]),
+                        namespace=str(r["ns"]),
+                        source_episode_id=str(r.get("ep_id", "")),
+                        confidence=float(r.get("conf", 1.0)),
+                    )
+                )
+                if len(out) >= limit:
+                    break
+            return out
+
+        if hasattr(self.graph, "_get_pool"):
+            pool = await getattr(self.graph, "_get_pool")()
+            async with pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT sv.canonical_name AS src, sv.entity_class AS src_cls,
+                           e.predicate AS pred, tv.canonical_name AS tgt, tv.entity_class AS tgt_cls,
+                           e.fact_summary AS summary, e.t_valid, e.t_invalid, e.namespace AS ns,
+                           e.source_episode_id AS ep_id, e.confidence AS conf
+                    FROM platform_graph_edges e
+                    JOIN platform_graph_vertices sv
+                      ON sv.tenant_id = e.tenant_id AND sv.vertex_id = e.source_vertex_id
+                    JOIN platform_graph_vertices tv
+                      ON tv.tenant_id = e.tenant_id AND tv.vertex_id = e.target_vertex_id
+                    WHERE e.tenant_id = $1 AND e.namespace = ANY($2::text[])
+                    ORDER BY e.t_valid DESC
+                    LIMIT $3
+                    """,
+                    tenant_id,
+                    ctx.read_namespaces,
+                    limit * 3,
+                )
+            for r in rows:
+                t_val = str(r["t_valid"])
+                t_inv = str(r["t_invalid"])
+                if not include_historical:
+                    if as_of_iso is None and t_inv != "ACTIVE":
+                        continue
+                    if as_of_iso is not None and not (
+                        t_val <= as_of_iso and (t_inv == "ACTIVE" or t_inv > as_of_iso)
+                    ):
+                        continue
+                if q_low and not any(
+                    q_low in str(r[k]).lower() for k in ("src", "tgt", "pred", "summary")
+                ):
+                    continue
+                out.append(
+                    GraphFactReadResult(
+                        source_name=str(r["src"]),
+                        source_class=str(r["src_cls"]),
+                        predicate=str(r["pred"]),
+                        target_name=str(r["tgt"]),
+                        target_class=str(r["tgt_cls"]),
+                        fact_summary=str(r["summary"]),
+                        t_valid=t_val,
+                        t_invalid=t_inv,
+                        namespace=str(r["ns"]),
+                        source_episode_id=str(r["ep_id"] or ""),
+                        confidence=float(r["conf"]),
+                    )
+                )
+                if len(out) >= limit:
+                    break
+        return out
+
+    async def invalidate_graph_fact(
+        self,
+        *,
+        app_name: str,
+        source_name: str,
+        predicate: str,
+        target_name: str,
+        user_id: str = "steward",
+        invalidated_at_iso: str | None = None,
+        actor: str = "ontology_steward",
+        reason: str = "Manual human steward invalidation",
+    ) -> dict[str, Any]:
+        """
+        Human-in-the-Loop Graph Correction:
+        Closes `t_invalid` on matching active `(source_name, predicate, target_name)` edge(s)
+        within the app's readable namespaces across InMemory, Neo4j, Amazon Neptune, or PostgreSQL,
+        and logs an immutable `MemoryRevisionRecord(action='GRAPH_FACT_INVALIDATE')`.
+        """
+        principal = get_current_principal()
+        if principal is not None and not (
+            principal.has_role(MemoryRole.ONTOLOGY_STEWARD)
+            or principal.has_role(MemoryRole.COMPLIANCE_ADMIN)
+        ):
+            raise PermissionError(
+                f"Forbidden: manual graph fact invalidation requires ONTOLOGY_STEWARD or COMPLIANCE_ADMIN (caller '{principal.subject}')"
+            )
+
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
+        inv_ts = invalidated_at_iso or datetime.now(timezone.utc).isoformat()
+        s_norm = source_name.strip().lower()
+        p_norm = predicate.strip().upper()
+        t_norm = target_name.strip().lower()
+        invalidated_count = 0
+
+        if hasattr(self.graph, "edges") and hasattr(self.seed_store, "seeds"):
+            seeds_dict: dict[tuple[str, str], GraphVertexUpsert] = getattr(
+                self.seed_store, "seeds"
+            )
+            for edge in getattr(self.graph, "edges"):
+                if (
+                    edge.get("tenant_id") != tenant_id
+                    or edge.get("namespace") not in ctx.read_namespaces
+                    or edge.get("t_invalid") != "ACTIVE"
+                    or str(edge.get("predicate", "")).upper() != p_norm
+                ):
+                    continue
+                s_seed = seeds_dict.get((tenant_id, str(edge.get("source_vertex_id", ""))))
+                t_seed = seeds_dict.get((tenant_id, str(edge.get("target_vertex_id", ""))))
+                if (
+                    s_seed
+                    and t_seed
+                    and s_seed.canonical_name.strip().lower() == s_norm
+                    and t_seed.canonical_name.strip().lower() == t_norm
+                ):
+                    edge["t_invalid"] = inv_ts
+                    invalidated_count += 1
+        elif hasattr(self.graph, "_run_cypher"):
+            rows = await getattr(self.graph, "_run_cypher")(
+                tenant_id,
+                """
+                MATCH (s:Entity {tenant_id: $tid})-[r:RELATES {t_invalid: 'ACTIVE'}]->(t:Entity {tenant_id: $tid})
+                WHERE r.namespace IN $read_ns
+                  AND toLower(s.canonical_name) = $src
+                  AND toUpper(r.predicate) = $pred
+                  AND toLower(t.canonical_name) = $tgt
+                SET r.t_invalid = $inv_ts
+                RETURN count(r) AS cnt
+                """,
+                {
+                    "tid": tenant_id,
+                    "read_ns": ctx.read_namespaces,
+                    "src": s_norm,
+                    "pred": p_norm,
+                    "tgt": t_norm,
+                    "inv_ts": inv_ts,
+                },
+            )
+            if rows:
+                invalidated_count = int(rows[0].get("cnt", 0))
+        elif hasattr(self.graph, "_get_pool"):
+            pool = await getattr(self.graph, "_get_pool")()
+            async with pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    UPDATE platform_graph_edges e
+                    SET t_invalid = $6
+                    FROM platform_graph_vertices sv, platform_graph_vertices tv
+                    WHERE e.tenant_id = $1
+                      AND sv.tenant_id = $1 AND sv.vertex_id = e.source_vertex_id
+                      AND tv.tenant_id = $1 AND tv.vertex_id = e.target_vertex_id
+                      AND e.namespace = ANY($2::text[])
+                      AND e.t_invalid = 'ACTIVE'
+                      AND LOWER(sv.canonical_name) = $3
+                      AND UPPER(e.predicate) = $4
+                      AND LOWER(tv.canonical_name) = $5
+                    RETURNING e.edge_id
+                    """,
+                    tenant_id,
+                    ctx.read_namespaces,
+                    s_norm,
+                    p_norm,
+                    t_norm,
+                    inv_ts,
+                )
+                invalidated_count = len(rows)
+
+        if invalidated_count == 0:
+            raise ValueError(
+                f"No active graph fact matching ({source_name})-[:{p_norm}]->({target_name}) found in tenant '{tenant_id}'."
+            )
+
+        rev = MemoryRevisionRecord(
+            tenant_id=tenant_id,
+            app_name=clean_app,
+            user_id=user_id,
+            memory_id=f"graph:{source_name.strip()}:{p_norm}:{target_name.strip()}",
+            action="GRAPH_FACT_INVALIDATE",
+            previous_content=f"({source_name.strip()})-[:{p_norm} {{t_invalid='ACTIVE'}}]->({target_name.strip()})",
+            new_content=f"t_invalid={inv_ts}",
+            reason=reason,
+            actor=actor,
+        )
+        await self._persist_revision(rev)
+        return {
+            "status": "invalidated",
+            "invalidated_count": invalidated_count,
+            "invalidated_at_iso": inv_ts,
+            "revision": rev.model_dump(),
+        }
+
+    async def list_playbooks(
+        self, app_name: str, user_id: str = "inspector"
+    ) -> list[PlaybookRecord]:
+        """Lists active Tier-3 Procedural Playbooks visible to `app_name` across InMemory, Redis, or Postgres."""
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
+
+        if hasattr(self.playbook_adapter, "playbooks") and isinstance(
+            getattr(self.playbook_adapter, "playbooks"), dict
+        ):
+            pb_map: dict[tuple[str, str], PlaybookRecord] = getattr(
+                self.playbook_adapter, "playbooks"
+            )
+            return [
+                pb
+                for (t_id, _pid), pb in pb_map.items()
+                if t_id == tenant_id and pb.namespace in ctx.read_namespaces
+            ]
+
+        if hasattr(self.playbook_adapter, "_get_redis"):
+            r_client = await getattr(self.playbook_adapter, "_get_redis")()
+            if r_client is not None:
+                rkey = f"{getattr(self.playbook_adapter, 'key_prefix')}:{tenant_id}"
+                raw_map = await r_client.hgetall(rkey)
+                out_pbs: list[PlaybookRecord] = []
+                for raw_json in raw_map.values():
+                    pb = PlaybookRecord.model_validate_json(raw_json)
+                    if pb.namespace in ctx.read_namespaces:
+                        out_pbs.append(pb)
+                return sorted(out_pbs, key=lambda p: (-p.success_count, p.playbook_id))
+            local_pbs: dict[tuple[str, str], PlaybookRecord] = getattr(
+                self.playbook_adapter, "_local_playbooks", {}
+            )
+            return [
+                pb
+                for (t_id, _pid), pb in local_pbs.items()
+                if t_id == tenant_id and pb.namespace in ctx.read_namespaces
+            ]
+
+        if hasattr(self.playbook_adapter, "_get_pool"):
+            import json as _json
+
+            pool = await getattr(self.playbook_adapter, "_get_pool")()
+            async with pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT playbook_id, namespace, app_name, trigger_intent,
+                           workflow_steps, resolution_summary, success_count
+                    FROM platform_playbooks
+                    WHERE tenant_id = $1 AND namespace = ANY($2::text[])
+                    ORDER BY success_count DESC, updated_at DESC
+                    """,
+                    tenant_id,
+                    ctx.read_namespaces,
+                )
+            return [
+                PlaybookRecord(
+                    playbook_id=str(r["playbook_id"]),
+                    tenant_id=tenant_id,
+                    namespace=str(r["namespace"]),
+                    app_name=str(r["app_name"]),
+                    trigger_intent=str(r["trigger_intent"]),
+                    workflow_steps=_json.loads(r["workflow_steps"])
+                    if isinstance(r["workflow_steps"], str)
+                    else list(r["workflow_steps"]),
+                    resolution_summary=str(r["resolution_summary"]),
+                    success_count=int(r["success_count"]),
+                )
+                for r in rows
+            ]
+        return []
+
+    async def delete_playbook(
+        self,
+        app_name: str,
+        playbook_id: str,
+        *,
+        user_id: str = "steward",
+        actor: str = "ontology_steward",
+        reason: str = "Manual playbook retirement",
+    ) -> dict[str, Any]:
+        """Retires/deletes a Tier-3 Procedural Playbook after verifying tenant & namespace visibility."""
+        principal = get_current_principal()
+        if principal is not None and not (
+            principal.has_role(MemoryRole.ONTOLOGY_STEWARD)
+            or principal.has_role(MemoryRole.COMPLIANCE_ADMIN)
+        ):
+            raise PermissionError(
+                f"Forbidden: playbook deletion requires ONTOLOGY_STEWARD or COMPLIANCE_ADMIN (caller '{principal.subject}')"
+            )
+
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
+        prev_intent: str | None = None
+
+        if hasattr(self.playbook_adapter, "playbooks") and isinstance(
+            getattr(self.playbook_adapter, "playbooks"), dict
+        ):
+            pb_map: dict[tuple[str, str], PlaybookRecord] = getattr(
+                self.playbook_adapter, "playbooks"
+            )
+            target = pb_map.get((tenant_id, playbook_id))
+            if target and target.namespace in ctx.read_namespaces:
+                prev_intent = target.trigger_intent
+                del pb_map[(tenant_id, playbook_id)]
+        elif hasattr(self.playbook_adapter, "_get_redis"):
+            r_client = await getattr(self.playbook_adapter, "_get_redis")()
+            if r_client is not None:
+                rkey = f"{getattr(self.playbook_adapter, 'key_prefix')}:{tenant_id}"
+                raw_json = await r_client.hget(rkey, playbook_id)
+                if raw_json:
+                    cand = PlaybookRecord.model_validate_json(raw_json)
+                    if cand.namespace in ctx.read_namespaces:
+                        prev_intent = cand.trigger_intent
+                        await r_client.hdel(rkey, playbook_id)
+            else:
+                local_pbs: dict[tuple[str, str], PlaybookRecord] = getattr(
+                    self.playbook_adapter, "_local_playbooks", {}
+                )
+                target = local_pbs.get((tenant_id, playbook_id))
+                if target and target.namespace in ctx.read_namespaces:
+                    prev_intent = target.trigger_intent
+                    del local_pbs[(tenant_id, playbook_id)]
+        elif hasattr(self.playbook_adapter, "_get_pool"):
+            pool = await getattr(self.playbook_adapter, "_get_pool")()
+            async with pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    """
+                    DELETE FROM platform_playbooks
+                    WHERE tenant_id = $1 AND playbook_id = $2 AND namespace = ANY($3::text[])
+                    RETURNING trigger_intent
+                    """,
+                    tenant_id,
+                    playbook_id,
+                    ctx.read_namespaces,
+                )
+                if row:
+                    prev_intent = str(row["trigger_intent"])
+
+        if prev_intent is None:
+            raise ValueError(
+                f"Playbook '{playbook_id}' not found in tenant '{tenant_id}' for app '{clean_app}'."
+            )
+
+        rev = MemoryRevisionRecord(
+            tenant_id=tenant_id,
+            app_name=clean_app,
+            user_id=user_id,
+            memory_id=f"playbook:{playbook_id}",
+            action="PLAYBOOK_DELETE",
+            previous_content=prev_intent,
+            reason=reason,
+            actor=actor,
+        )
+        await self._persist_revision(rev)
+        return {"status": "deleted", "playbook_id": playbook_id, "revision": rev.model_dump()}
+
+    async def get_outbox_status(self, batch_size: int = 50) -> dict[str, Any]:
+        """Inspects transactional outbox counts and pending graph relay items (requires global PLATFORM_ADMIN)."""
+        principal = get_current_principal()
+        if principal is not None and not (
+            principal.has_role(MemoryRole.PLATFORM_ADMIN) and principal.tenant_id == "*"
+        ):
+            raise PermissionError(
+                "Forbidden: global transactional outbox status requires PLATFORM_ADMIN with tenant_id='*'"
+            )
+
+        pending_ops = await self.seed_store.fetch_pending_outbox(batch_size=batch_size)
+        counts_by_status: dict[str, int] = {"PENDING_OR_RETRY": len(pending_ops)}
+        if hasattr(self.seed_store, "_get_pool"):
+            pool = await getattr(self.seed_store, "_get_pool")()
+            async with pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT status, COUNT(*)::int AS cnt
+                    FROM graph_transactional_outbox
+                    GROUP BY status
+                    """
+                )
+            counts_by_status = {str(r["status"]): int(r["cnt"]) for r in rows}
+
+        return {
+            "counts_by_status": counts_by_status,
+            "pending_preview_count": len(pending_ops),
+            "pending_preview": [
+                {
+                    "outbox_id": op.outbox_id,
+                    "tenant_id": op.tenant_id,
+                    "operation_type": op.operation_type,
+                    "attempts": op.attempts,
+                }
+                for op in pending_ops
+            ],
+        }

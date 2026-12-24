@@ -3,11 +3,13 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Sequence
 
+from ..auth import AwsIamDatabaseAuthProvider
 from ..governance import EntityResolutionGuard
 from ..models import (
     EpisodicRecord,
     GraphVertexUpsert,
     HarmonicCueAnchorRecord,
+    MemoryRevisionRecord,
     OutboxOperation,
     PlatformTenantContext,
 )
@@ -31,7 +33,12 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         cue_index_name: str = "platform_harmonic_cues",
         outbox_index_name: str = "platform_graph_outbox",
         use_ssl: bool = True,
+        aws_auth_provider: AwsIamDatabaseAuthProvider | None = None,
+        aws_region: str = "us-east-1",
+        aws_service: str = "es",
     ):
+        if not hosts:
+            raise ValueError("OpenSearchSeedAdapter requires at least one host in `hosts`.")
         self.hosts = hosts
         self.http_auth = http_auth
         self.seed_index = seed_index_name
@@ -39,19 +46,127 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         self.cue_index = cue_index_name
         self.outbox_index = outbox_index_name
         self.use_ssl = use_ssl
+        self.aws_auth_provider = aws_auth_provider
+        self.aws_region = aws_region
+        self.aws_service = aws_service
         self._client: Any = None
 
     def _get_client(self):
         if self._client is None:
             from opensearchpy import AsyncOpenSearch
 
+            resolved_auth = self.http_auth
+            if resolved_auth is None and self.aws_auth_provider is not None:
+                from opensearchpy import AWSV4SignerAsyncAuth
+
+                session = self.aws_auth_provider.get_boto3_session()
+                creds = session.get_credentials()
+                if creds is None:
+                    raise RuntimeError(
+                        "AwsIamDatabaseAuthProvider returned no AWS credentials for OpenSearch SigV4 signing."
+                    )
+                resolved_auth = AWSV4SignerAsyncAuth(
+                    creds, self.aws_region, self.aws_service
+                )
+
             self._client = AsyncOpenSearch(
                 hosts=self.hosts,
-                http_auth=self.http_auth,
+                http_auth=resolved_auth,
                 use_ssl=self.use_ssl,
                 verify_certs=self.use_ssl,
             )
         return self._client
+
+    async def ensure_indices(self, embedding_dim: int = 1536) -> None:
+        """Idempotently creates OpenSearch k-NN + keyword indices for episodes, seeds, cues, and outbox."""
+        client = self._get_client()
+        knn_vec_field = {
+            "type": "knn_vector",
+            "dimension": embedding_dim,
+            "method": {
+                "name": "hnsw",
+                "space_type": "cosinesimil",
+                "engine": "lucene",
+            },
+        }
+        index_specs: dict[str, dict[str, Any]] = {
+            self.episodic_index: {
+                "settings": {"index": {"knn": True}},
+                "mappings": {
+                    "properties": {
+                        "episode_id": {"type": "keyword"},
+                        "tenant_id": {"type": "keyword"},
+                        "app_name": {"type": "keyword"},
+                        "user_id": {"type": "keyword"},
+                        "session_id": {"type": "keyword"},
+                        "namespace": {"type": "keyword"},
+                        "author": {"type": "keyword"},
+                        "content_text": {"type": "text"},
+                        "primary_abstraction": {"type": "text"},
+                        "cue_anchors": {"type": "text"},
+                        "embedding": knn_vec_field,
+                        "created_at": {"type": "date"},
+                        "expires_at": {"type": "keyword"},
+                        "metadata": {"type": "object", "enabled": True},
+                    }
+                },
+            },
+            self.seed_index: {
+                "settings": {"index": {"knn": True}},
+                "mappings": {
+                    "properties": {
+                        "vertex_id": {"type": "keyword"},
+                        "tenant_id": {"type": "keyword"},
+                        "namespace": {"type": "keyword"},
+                        "entity_class": {"type": "keyword"},
+                        "upper_class": {"type": "keyword"},
+                        "canonical_name": {
+                            "type": "text",
+                            "fields": {"keyword": {"type": "keyword"}},
+                        },
+                        "summary": {"type": "text"},
+                        "embedding": knn_vec_field,
+                    }
+                },
+            },
+            self.cue_index: {
+                "settings": {"index": {"knn": True}},
+                "mappings": {
+                    "properties": {
+                        "cue_id": {"type": "keyword"},
+                        "tenant_id": {"type": "keyword"},
+                        "app_name": {"type": "keyword"},
+                        "user_id": {"type": "keyword"},
+                        "namespace": {"type": "keyword"},
+                        "cue_text": {"type": "text"},
+                        "linked_episode_ids": {"type": "keyword"},
+                        "embedding": knn_vec_field,
+                    }
+                },
+            },
+            self.outbox_index: {
+                "mappings": {
+                    "properties": {
+                        "outbox_id": {"type": "keyword"},
+                        "tenant_id": {"type": "keyword"},
+                        "operation_type": {"type": "keyword"},
+                        "status": {"type": "keyword"},
+                        "attempts": {"type": "integer"},
+                        "created_at": {"type": "date"},
+                        "processed_at": {"type": "date"},
+                    }
+                }
+            },
+        }
+        for idx_name, body in index_specs.items():
+            exists = await client.indices.exists(index=idx_name)
+            if not exists:
+                await client.indices.create(index=idx_name, body=body)
+
+    @staticmethod
+    def _assert_bulk_succeeded(resp: dict[str, Any] | None, context: str) -> None:
+        if isinstance(resp, dict) and resp.get("errors"):
+            raise RuntimeError(f"OpenSearch bulk write reported item errors during {context}: {resp}")
 
     async def close(self) -> None:
         if self._client is not None:
@@ -132,6 +247,7 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                     "cue_anchors": ep.cue_anchors,
                     "embedding": ep.embedding,
                     "created_at": ep.created_at.isoformat(),
+                    "expires_at": ep.expires_at,
                     "metadata": ep.metadata,
                 }
             )
@@ -158,7 +274,8 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
             )
 
         if bulk_ops:
-            await client.bulk(body=bulk_ops, refresh="wait_for")
+            resp = await client.bulk(body=bulk_ops, refresh="wait_for")
+            self._assert_bulk_succeeded(resp, "commit_episodes_and_outbox")
 
     async def hybrid_seed_search(
         self,
@@ -261,18 +378,161 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                 raise PermissionError("OpenSearch cue write tenant/app isolation error")
             doc_id = f"{cue.tenant_id}:{cue.cue_id}"
             merged_ids = list(cue.linked_episode_ids)
-            try:
+            if await client.exists(index=self.cue_index, id=doc_id):
                 existing = await client.get(index=self.cue_index, id=doc_id)
                 prev_ids = existing.get("_source", {}).get("linked_episode_ids", [])
                 merged_ids = list(dict.fromkeys([*prev_ids, *merged_ids]))
-            except Exception:
-                pass
             bulk_ops.append({"index": {"_index": self.cue_index, "_id": doc_id}})
             bulk_ops.append(
                 cue.model_copy(update={"linked_episode_ids": merged_ids}).model_dump()
             )
         if bulk_ops:
-            await client.bulk(body=bulk_ops, refresh="wait_for")
+            resp = await client.bulk(body=bulk_ops, refresh="wait_for")
+            self._assert_bulk_succeeded(resp, "upsert_cue_anchors")
+
+    async def commit_ingestion_batch(
+        self,
+        ctx: PlatformTenantContext,
+        *,
+        episodes: Sequence[EpisodicRecord],
+        vertex_upserts: Sequence[GraphVertexUpsert],
+        outbox_op: OutboxOperation | None,
+        cue_anchors: Sequence[HarmonicCueAnchorRecord] = (),
+        reconciliation_patches: Sequence[dict[str, Any]] = (),
+        revisions: Sequence[MemoryRevisionRecord] = (),
+    ) -> None:
+        """
+        Commits reconciliation metadata updates, cue unlinks, episodes, seed vertices,
+        outbox entries, and cue anchors to OpenSearch with strict tenant checks and
+        bulk error verification.
+        """
+        _ = revisions
+        unlink_ids: list[str] = []
+        for patch in reconciliation_patches:
+            ep_id = str(patch["episode_id"])
+            meta_patch = dict(patch.get("metadata_patch") or {})
+            if patch.get("status"):
+                meta_patch.setdefault("reconciled_status", str(patch["status"]))
+            if patch.get("expires_at"):
+                meta_patch.setdefault("expires_at", str(patch["expires_at"]))
+            await self.patch_episode_metadata(ctx, ep_id, meta_patch)
+            if patch.get("unlink_cues"):
+                unlink_ids.append(ep_id)
+        if unlink_ids:
+            await self.unlink_episodes_from_cues(ctx, unlink_ids)
+        await self.commit_episodes_and_outbox(ctx, episodes, vertex_upserts, outbox_op)
+        if cue_anchors:
+            await self.upsert_cue_anchors(ctx, cue_anchors)
+
+    async def list_user_episodes(
+        self, ctx: PlatformTenantContext, limit: int = 50
+    ) -> list[EpisodicRecord]:
+        """Fetches recent user episodes for batch cognitive reconciliation and Memory Inspector."""
+        client = self._get_client()
+        body = {
+            "size": limit,
+            "sort": [{"created_at": {"order": "desc"}}],
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"term": {"tenant_id": ctx.tenant_id}},
+                        {"term": {"app_name": ctx.app_name}},
+                        {"term": {"user_id": ctx.user_id}},
+                    ]
+                }
+            },
+            "_source": {"excludes": ["embedding"]},
+        }
+        resp = await client.search(index=self.episodic_index, body=body)
+        hits = resp.get("hits", {}).get("hits", [])
+        out: list[EpisodicRecord] = []
+        for h in hits:
+            src = dict(h["_source"])
+            meta = dict(src.get("metadata") or {})
+            out.append(
+                EpisodicRecord(
+                    **{
+                        **src,
+                        "embedding": [],
+                        "expires_at": src.get("expires_at") or meta.get("expires_at"),
+                        "metadata": meta,
+                    }
+                )
+            )
+        return out
+
+    async def patch_episode_metadata(
+        self,
+        ctx: PlatformTenantContext,
+        episode_id: str,
+        metadata_patch: dict[str, Any],
+    ) -> str | None:
+        """Merges `metadata_patch` onto an existing user episode after verifying tenant ownership."""
+        client = self._get_client()
+        if not await client.exists(index=self.episodic_index, id=episode_id):
+            return None
+        existing = await client.get(index=self.episodic_index, id=episode_id)
+        src = existing.get("_source", {})
+        if src.get("tenant_id") != ctx.tenant_id or src.get("user_id") != ctx.user_id:
+            raise PermissionError("OpenSearch episode patch tenant/user isolation error")
+        merged_meta = {**dict(src.get("metadata") or {}), **metadata_patch}
+        doc_update: dict[str, Any] = {"metadata": merged_meta}
+        if "expires_at" in metadata_patch:
+            doc_update["expires_at"] = metadata_patch["expires_at"]
+        await client.update(
+            index=self.episodic_index,
+            id=episode_id,
+            body={"doc": doc_update},
+            refresh="wait_for",
+        )
+        return str(src.get("content_text") or "")
+
+    async def update_user_episode(
+        self,
+        ctx: PlatformTenantContext,
+        episode_id: str,
+        content_text: str,
+        embedding: list[float],
+        metadata_patch: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Updates a user episode's text, embedding, and metadata after verifying tenant/user ownership."""
+        client = self._get_client()
+        if not await client.exists(index=self.episodic_index, id=episode_id):
+            return None
+        existing = await client.get(index=self.episodic_index, id=episode_id)
+        src = existing.get("_source", {})
+        if src.get("tenant_id") != ctx.tenant_id or src.get("user_id") != ctx.user_id:
+            return None
+        prev_text = str(src.get("content_text") or "")
+        merged_meta = {**dict(src.get("metadata") or {}), **(metadata_patch or {})}
+        await client.update(
+            index=self.episodic_index,
+            id=episode_id,
+            body={
+                "doc": {
+                    "content_text": content_text,
+                    "embedding": embedding,
+                    "metadata": merged_meta,
+                }
+            },
+            refresh="wait_for",
+        )
+        return prev_text
+
+    async def delete_user_episode(
+        self, ctx: PlatformTenantContext, episode_id: str
+    ) -> str | None:
+        """Deletes a single user episode after verifying tenant/user ownership and returns prior text."""
+        client = self._get_client()
+        if not await client.exists(index=self.episodic_index, id=episode_id):
+            return None
+        existing = await client.get(index=self.episodic_index, id=episode_id)
+        src = existing.get("_source", {})
+        if src.get("tenant_id") != ctx.tenant_id or src.get("user_id") != ctx.user_id:
+            return None
+        prev_text = str(src.get("content_text") or "")
+        await client.delete(index=self.episodic_index, id=episode_id, refresh="wait_for")
+        return prev_text
 
     async def search_cue_anchors(
         self,
@@ -532,10 +792,20 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         if episode_ids:
             await client.delete_by_query(
                 index=self.episodic_index,
-                body={"query": {"terms": {"episode_id": episode_ids}}},
+                body={
+                    "query": {
+                        "bool": {
+                            "filter": [
+                                {"term": {"tenant_id": ctx.tenant_id}},
+                                {"term": {"user_id": ctx.user_id}},
+                                {"terms": {"episode_id": episode_ids}},
+                            ]
+                        }
+                    }
+                },
                 refresh=True,
             )
-        try:
+        if await client.indices.exists(index=self.cue_index):
             await client.delete_by_query(
                 index=self.cue_index,
                 body={
@@ -550,6 +820,4 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                 },
                 refresh=True,
             )
-        except Exception:
-            pass
         return episode_ids

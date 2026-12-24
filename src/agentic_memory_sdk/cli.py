@@ -19,11 +19,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_api.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_api.add_argument("--port", type=int, default=8095, help="Bind port (default: 8095)")
+    _backend_choices = [
+        "docker",
+        "postgres_neptune",
+        "aws_neptune",
+        "opensearch_neptune",
+        "aws_opensearch_neptune",
+        "postgres_only",
+        "redis_only",
+        "memory",
+    ]
     p_api.add_argument(
         "--backend",
-        choices=["docker", "memory"],
+        choices=_backend_choices,
         default=None,
-        help="Override MEMORY_BACKEND ('docker' for Postgres+Neo4j, 'memory' for InMemory)",
+        help=(
+            "Override MEMORY_BACKEND ('docker', 'postgres_neptune'/'aws_neptune', "
+            "'opensearch_neptune', 'postgres_only', 'redis_only', or 'memory')"
+        ),
     )
     p_api.add_argument(
         "--enable-maintenance-worker",
@@ -60,9 +73,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_mcp.add_argument(
         "--backend",
-        choices=["docker", "memory"],
+        choices=_backend_choices,
         default=None,
-        help="Override MEMORY_BACKEND ('docker' or 'memory')",
+        help="Override MEMORY_BACKEND preset",
     )
 
     # 3. init-db / migrate-db: Initialize or idempotently upgrade PostgreSQL + pgvector RLS schema

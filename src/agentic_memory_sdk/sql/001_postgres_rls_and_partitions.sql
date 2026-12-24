@@ -289,17 +289,29 @@ CREATE POLICY graph_seed_read_policy ON graph_seed_index
         AND namespace = ANY (string_to_array(current_setting('app.read_namespaces', true), ','))
     );
 
--- Graph Seed Write Policy: Write only to permitted write_namespace (or app private overflow)
+-- Graph Seed Write Policy: Write only to permitted write_namespace, app-private Bucket-2 overflow, or user preference namespace
 DROP POLICY IF EXISTS graph_seed_write_policy ON graph_seed_index;
 CREATE POLICY graph_seed_write_policy ON graph_seed_index
     FOR INSERT WITH CHECK (
         tenant_id = current_setting('app.tenant_id', true)
-        AND namespace = current_setting('app.write_namespace', true)
+        AND namespace IN (
+            current_setting('app.write_namespace', true),
+            'app:' || current_setting('app.tenant_id', true) || ':' || current_setting('app.app_name', true),
+            'user:' || current_setting('app.tenant_id', true) || ':' || current_setting('app.user_id', true)
+        )
     );
 
 DROP POLICY IF EXISTS graph_seed_update_policy ON graph_seed_index;
 CREATE POLICY graph_seed_update_policy ON graph_seed_index
     FOR UPDATE USING (
         tenant_id = current_setting('app.tenant_id', true)
-        AND namespace = current_setting('app.write_namespace', true)
+        AND namespace = ANY (string_to_array(current_setting('app.read_namespaces', true), ','))
+    )
+    WITH CHECK (
+        tenant_id = current_setting('app.tenant_id', true)
+        AND namespace IN (
+            current_setting('app.write_namespace', true),
+            'app:' || current_setting('app.tenant_id', true) || ':' || current_setting('app.app_name', true),
+            'user:' || current_setting('app.tenant_id', true) || ':' || current_setting('app.user_id', true)
+        )
     );

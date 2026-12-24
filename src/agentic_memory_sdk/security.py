@@ -305,7 +305,11 @@ class AuthPolicyConfig:
     def is_global_admin_route(path: str) -> bool:
         """Routes that operate across ALL tenants require a global PLATFORM_ADMIN (`tenant_id == '*'`)."""
         p = path.lower().rstrip("/")
-        return p.endswith("/v1/maintenance/run") or p.endswith("/v1/outbox/flush")
+        return (
+            p.endswith("/v1/maintenance/run")
+            or p.endswith("/v1/outbox/flush")
+            or p.endswith("/v1/outbox/status")
+        )
 
     @staticmethod
     def is_global_admin_mcp_tool(tool_name: str) -> bool:
@@ -353,19 +357,28 @@ class AuthPolicyConfig:
         m = method.upper()
         p = path.lower().rstrip("/")
         # Global cross-tenant operations require PLATFORM_ADMIN (with tenant_id == '*')
-        if p.endswith("/v1/maintenance/run") or p.endswith("/v1/outbox/flush"):
+        if (
+            p.endswith("/v1/maintenance/run")
+            or p.endswith("/v1/outbox/flush")
+            or p.endswith("/v1/outbox/status")
+        ):
             return MemoryRole.PLATFORM_ADMIN
         # Compliance & destructive lifecycle routes
         if p.endswith("/v1/lineage/purge") or p.endswith("/v1/memory/purge"):
             return MemoryRole.COMPLIANCE_ADMIN
         if "/v1/memory/items" in p and m in ("PUT", "PATCH", "DELETE"):
             return MemoryRole.COMPLIANCE_ADMIN
+        # Human-in-the-Loop Graph & Playbook Curation routes
+        if p.endswith("/v1/graph/facts/invalidate"):
+            return MemoryRole.ONTOLOGY_STEWARD
+        if p.startswith("/v1/playbooks/") and m == "DELETE":
+            return MemoryRole.ONTOLOGY_STEWARD
         # Ontology & App Control Plane routes
         if any(
             seg in p
             for seg in (
                 "/v1/domains/",
-                "/v1/ontology/evolve",
+                "/v1/ontology/",
                 "/v1/apps/register",
                 "/v1/apps/onboard",
             )

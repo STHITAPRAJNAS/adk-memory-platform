@@ -67,6 +67,29 @@ class GovernanceTier(str, Enum):
     TIER2_DOMAIN_SHARED = "tier2_domain_shared"  # Shared domain pack + app overflow
     TIER3_ENTERPRISE_CORE = "tier3_enterprise_core"  # Read-only reference data for agents
 
+    @classmethod
+    def _missing_(cls, value: object) -> "GovernanceTier | None":
+        if not isinstance(value, str):
+            return None
+        norm = value.strip().lower()
+        aliases = {
+            "auto": cls.TIER0_AUTO,
+            "tier0": cls.TIER0_AUTO,
+            "tier0_auto": cls.TIER0_AUTO,
+            "app_private": cls.TIER1_APP_TYPED,
+            "app_typed": cls.TIER1_APP_TYPED,
+            "tier1": cls.TIER1_APP_TYPED,
+            "tier1_app_typed": cls.TIER1_APP_TYPED,
+            "domain_shared": cls.TIER2_DOMAIN_SHARED,
+            "tier2": cls.TIER2_DOMAIN_SHARED,
+            "tier2_domain_shared": cls.TIER2_DOMAIN_SHARED,
+            "enterprise_core": cls.TIER3_ENTERPRISE_CORE,
+            "global_core": cls.TIER3_ENTERPRISE_CORE,
+            "tier3": cls.TIER3_ENTERPRISE_CORE,
+            "tier3_enterprise_core": cls.TIER3_ENTERPRISE_CORE,
+        }
+        return aliases.get(norm)
+
 
 class ExtractionMode(str, Enum):
     """
@@ -700,7 +723,17 @@ class MemoryRevisionRecord(BaseModel):
     app_name: str
     user_id: str
     memory_id: str
-    action: Literal["ADD", "UPDATE", "RESOLVE", "DELETE", "EXPIRE", "MANUAL_EDIT", "PROMOTE_HYPOTHESIS"]
+    action: Literal[
+        "ADD",
+        "UPDATE",
+        "RESOLVE",
+        "DELETE",
+        "EXPIRE",
+        "MANUAL_EDIT",
+        "PROMOTE_HYPOTHESIS",
+        "GRAPH_FACT_INVALIDATE",
+        "PLAYBOOK_DELETE",
+    ]
     previous_content: str | None = None
     new_content: str | None = None
     reason: str = ""

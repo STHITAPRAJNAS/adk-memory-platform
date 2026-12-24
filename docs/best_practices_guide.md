@@ -24,9 +24,11 @@ Because every storage port (`RegistryStoreAdapter`, `EpisodicAndSeedStoreAdapter
 
 | Topology | Factory / Adapters | Recommended Workload |
 | :--- | :--- | :--- |
-| **Single-Stack PostgreSQL** | `CompositeMemoryService.from_postgres_stack(...)` | Teams standardizing on **Cloud SQL / RDS / Aurora PostgreSQL (`pgvector`)**. Handles RRF hybrid search, recursive CTE 2-hop graph traversal, playbooks, and RLS tenant isolation in one ACID database. |
-| **Single-Stack Redis** | `CompositeMemoryService.from_redis_stack(...)` | Ultra-low-latency (`<5ms`) real-time voice or trading agents using **Redis Stack / ElastiCache / MemoryDB**. |
-| **Polyglot Enterprise Stack** | `PostgresPgVectorAdapter` + `Neo4jGraphAdapter` (or `NeptuneOpenCypherAdapter`) + `RedisPlaybookAndWorkingAdapter` | Large multi-hop enterprise knowledge graphs (`10M+` edges) requiring native Cypher traversal, `pgvector` HNSW + BM25 RRF episodic search, and `<5ms` Redis playbook caching. |
+| **Single-Stack PostgreSQL** | `CompositeMemoryService.from_postgres_stack(...)` / `MEMORY_BACKEND=postgres_only` | Teams standardizing on **Cloud SQL / RDS / Aurora PostgreSQL (`pgvector`)**. Handles RRF hybrid search, recursive CTE 2-hop graph traversal, playbooks, and RLS tenant isolation in one ACID database. |
+| **Single-Stack Redis** | `CompositeMemoryService.from_redis_stack(...)` / `MEMORY_BACKEND=redis_only` | Ultra-low-latency (`<5ms`) real-time voice or trading agents using **Redis Stack / ElastiCache / MemoryDB**. |
+| **PostgreSQL + `pgvector` + Amazon Neptune** | `CompositeMemoryService.from_postgres_neptune_stack(...)` / `MEMORY_BACKEND=postgres_neptune` (`aws_neptune`) | AWS enterprise teams running **Aurora/RDS PostgreSQL (`pgvector` + RLS)** for semantic/episodic + cue anchors + revisions + outbox and **Amazon Neptune (openCypher + IAM SigV4)** for multi-hop bi-temporal graphs (uses Postgres or optional ElastiCache Redis for playbooks). |
+| **PostgreSQL + OpenSearch + Amazon Neptune** | `CompositeMemoryService.from_opensearch_neptune_stack(...)` / `MEMORY_BACKEND=opensearch_neptune` | High-volume AWS fleets pairing **Amazon OpenSearch** k-NN/BM25 semantic seeding (`ADK_SEED_BACKEND=opensearch`) with **Amazon Neptune** (`ADK_GRAPH_BACKEND=neptune`) and **PostgreSQL** tenant registry/revisions. |
+| **Polyglot Docker / Neo4j Stack** | `MEMORY_BACKEND=docker` (`PostgresPgVectorAdapter` + `Neo4jGraphAdapter` + `RedisPlaybookAndWorkingAdapter`) | Large multi-hop enterprise knowledge graphs (`10M+` edges) requiring native Neo4j Cypher traversal, `pgvector` HNSW + BM25 RRF episodic search, and `<5ms` Redis playbook caching. |
 
 ### Database Indexing & Connection Pool Checklist
 1. **PostgreSQL (`pgvector` + GIN + Fail-Closed RLS)**:

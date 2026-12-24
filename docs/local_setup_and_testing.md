@@ -27,15 +27,15 @@ docker compose ps
 
 ## 2. Running the Test Suites (Unit + Live Docker Multi-Agent A2A)
 
-### A. Standalone Unit & Statistical Suite (27 Tests, No Docker Required)
+### A. Standalone Unit & Statistical Suite (28 Tests, No Docker Required)
 Tests all ontology formats (JSON, Pydantic, OWL/SHACL `.ttl`, SQL DDL, Apache Ossie YAML), bi-temporal conflict invalidation, point-in-time historical queries (`as_of_iso`), Two-Bucket overflow quarantine, bottom-up schema evolution, PII/Bearer scrubbing, circuit-breaker degradation, GDPR purge, FastAPI + MCP `2026-07-28` co-hosting, Cloud Auth providers, LLM/Embedding adapters (`qwen3:8b` `<think>` JSON parsing), BYOA/RBAC security hardening, Dual-Fidelity Cue-Anchored Representation & Iterative Policy Retrieval, atomic write rollback + single-fetch batch reconciliation, minimal zero-extra base imports (`pydantic` + `httpx` only), and Wilson/McNemar statistical helpers:
 
 ```bash
 uv run --extra dev pytest tests/test_composite_memory_platform.py tests/test_benchmark_stats.py -v
 ```
 
-### B. Live Docker + Multi-Agent Google ADK A2A + Ollama `qwen3:8b` End-to-End Suite (5 Tests)
-Spins up live `adk-memory-postgres`, `adk-memory-neo4j`, and `adk-memory-redis` connections alongside 3 live Google ADK A2A agents (`platform_concierge`, `sre_specialist`, `crm_specialist`), single-stack Postgres/Redis parity, the 5-agent enterprise maturity benchmark, **Test #4 (`test_live_docker_postgres_rls_neo4j_redis_with_ollama_qwen3`)**, and **Test #5 (`test_live_docker_postgres_atomic_rollback_and_single_fetch_batch_reconciliation`)** verifying PostgreSQL `conn.transaction()` ACID rollback under `platform_app_user` (`NOBYPASSRLS`), once-per-batch reconciliation reads, and >50-character colliding-prefix tenant partition provisioning:
+### B. Live Docker + Multi-Domain Connected Agents + OpenAPI/Human Governance + Ollama `qwen3:8b` End-to-End Suite (6 Tests)
+Spins up live `adk-memory-postgres` (`platform_app_user`, `NOBYPASSRLS` + `FORCE ROW LEVEL SECURITY`), `adk-memory-neo4j`, and `adk-memory-redis` connections alongside 3 live Google ADK A2A agents (`platform_concierge`, `sre_specialist`, `crm_specialist`), single-stack Postgres/Redis parity, the 5-agent enterprise maturity benchmark, **Test #4 (`test_live_docker_postgres_rls_neo4j_redis_with_ollama_qwen3`)**, **Test #5 (`test_live_docker_postgres_atomic_rollback_and_single_fetch_batch_reconciliation`)**, and **Test #6 (`test_live_docker_enterprise_multi_domain_connected_agents_human_governance_and_openapi`)** testing 6 connected agents across 3 distinct domains (Retail Omnichannel, SQL-DDL-induced SRE Cloud Ops, and Zero-Ontology Cold-Start HR/Compliance), OpenAPI 3.1 validation, complete Human-in-the-Loop Steward/Compliance/Admin governance (`GET /v1/platform/topology`, `GET /v1/apps`, `GET /v1/ontology/overflow`, `POST /v1/ontology/evolve`, `GET /v1/graph/facts`, `POST /v1/graph/facts/invalidate`, `GET/DELETE /v1/playbooks`, `GET /v1/outbox/status`, `POST /v1/lineage/purge`), and hostile rival-tenant zero-leakage:
 
 ```bash
 ollama pull nomic-embed-text

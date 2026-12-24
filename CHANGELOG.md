@@ -5,6 +5,20 @@ All notable changes to `agentic-composite-memory` will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **First-Class OpenSearch & Amazon Neptune Core Wiring & Readymade Stack Presets (`service.py`, `server/main.py`, `cli.py`, `opensearch_seed.py`, `neptune_cypher.py`)**:
+  - Added readymade stack factories `CompositeMemoryService.from_postgres_neptune_stack(...)` (alias `from_aws_neptune_stack`) and `CompositeMemoryService.from_opensearch_neptune_stack(...)` (alias `from_aws_opensearch_neptune_stack`), defaulting to `PostgresPlaybookAdapter` when `redis_url` is omitted and switching to `RedisPlaybookAndWorkingAdapter` when `redis_url` is provided.
+  - Wired `MEMORY_BACKEND=postgres_neptune|aws_neptune|opensearch_neptune|aws_opensearch_neptune`, CLI `--backend` choices on `serve-api` / `serve-mcp`, and per-port `ADK_SEED_BACKEND=opensearch` (`OPENSEARCH_HOSTS`, `OPENSEARCH_AWS_IAM_AUTH`, `OPENSEARCH_AWS_SERVICE`) + `ADK_GRAPH_BACKEND=neptune` (`NEPTUNE_ENDPOINT`, `NEPTUNE_ENDPOINTS_JSON`, `NEPTUNE_AWS_IAM_AUTH`) with fail-loud validation when required endpoints are missing.
+  - Hardened `OpenSearchSeedAdapter` with `ensure_indices`, AWS SigV4 `AWSV4SignerAsyncAuth` integration, `commit_ingestion_batch`, `list_user_episodes` (enabling single-fetch batch cognitive reconciliation and Memory Inspector), `patch_episode_metadata`, `update_user_episode`, `delete_user_episode`, bulk-error propagation, and `_pg_lifecycle_store` delegation so mixed `Postgres Registry + OpenSearch Seed + Neptune Graph` deployments retain durable PostgreSQL `memory_revisions`, `working_memory_blocks`, and advisory locks.
+  - Added string-or-dict endpoint normalization and orphaned user-vertex GDPR cleanup on `NeptuneOpenCypherAdapter`, backed by end-to-end adversarial unit test #28 (`34/34` total tests).
+- **Enterprise Human-in-the-Loop Graph Governance API Surface, Clean OpenAPI 3.1 Spec & Multi-Domain Rollout Guide (`server/api.py`, `service.py`, `security.py`, `server/ui_console.py`, `adk_integration.py`, `docs/enterprise_adoption_and_rollout_guide.md`)**:
+  - Added 8 new RBAC- and RLS-enforced management endpoints across InMemory, PostgreSQL, Neo4j, Amazon Neptune, OpenSearch, and Redis: `GET /v1/platform/topology`, `GET /v1/apps`, `GET /v1/ontology/overflow`, `GET /v1/graph/facts` (`as_of_iso` + `include_historical`), `POST /v1/graph/facts/invalidate` (closes `t_invalid` + logs `GRAPH_FACT_INVALIDATE` revision), `GET /v1/playbooks`, `DELETE /v1/playbooks/{playbook_id}` (logs `PLAYBOOK_DELETE` revision), and `GET /v1/outbox/status` (`PLATFORM_ADMIN` global `tenant_id="*"`).
+  - Upgraded `/openapi.json`, `/docs`, and `/redoc` with 9 structured OpenAPI 3.1 tag groups, typed Pydantic response models, `BearerAuth` (JWT) + `ApiKeyAuth` (`X-API-Key`) `components.securitySchemes`, and matching Console UI (`/ui`) tabs (*Graph & Playbooks*, *Overflow Quarantine Queue*, *Storage Topology*) plus matching `RemoteCompositeMemoryService` client methods.
+  - Hardened `graph_seed_write_policy` and `graph_seed_update_policy` in `001_postgres_rls_and_partitions.sql` so `platform_app_user` (`NOBYPASSRLS` + `FORCE ROW LEVEL SECURITY`) can insert and promote `Bucket-2` overflow (`app:{tenant}:{app}`) and cross-app `user:{tenant}:{user}` vertices.
+  - Added [`docs/enterprise_adoption_and_rollout_guide.md`](docs/enterprise_adoption_and_rollout_guide.md) and live Docker E2E Test #6 (`test_live_docker_enterprise_multi_domain_connected_agents_human_governance_and_openapi`, **`34/34` passing tests**: `28` unit/stat + `6` live Docker E2E).
+
 ## [0.6.0] - 2026-12-23
 
 ### Added

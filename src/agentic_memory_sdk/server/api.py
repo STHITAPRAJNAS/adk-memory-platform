@@ -7,6 +7,7 @@ from typing import Any
 
 try:
     from fastapi import FastAPI, HTTPException, Request
+    from fastapi.openapi.utils import get_openapi
     from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
     HAS_FASTAPI = True
@@ -15,6 +16,7 @@ except ImportError:
     FastAPI = Any  # type: ignore[misc,assignment]
     HTTPException = Exception  # type: ignore[misc,assignment]
     Request = Any  # type: ignore[misc,assignment]
+    get_openapi = Any  # type: ignore[misc,assignment]
     HTMLResponse = Any  # type: ignore[misc,assignment]
     JSONResponse = Any  # type: ignore[misc,assignment]
     PlainTextResponse = Any  # type: ignore[misc,assignment]
@@ -24,6 +26,7 @@ from ..governance import PlatformOntologyRegistrar
 from ..models import (
     AppMemoryManifest,
     DomainPackSpec,
+    GraphFactReadResult,
     ReasoningTraceStep,
 )
 from ..ontology_loader import DomainPackLoader
@@ -166,13 +169,229 @@ class EditMemoryRequest(BaseModel):
 
 
 class UpsertWorkingBlockRequest(BaseModel):
+    app_name: str = Field(..., description="Target `tenant:app_name` or `app_name`.")
+    user_id: str = Field(..., description="User identifier owning this working block.")
+    label: str = Field(..., description="Named block slot (e.g. `customer_profile`, `escalation_state`).")
+    value: str = Field(..., description="Block text content (automatically PII-scrubbed and bounded).")
+    mode: str = Field("replace", description="`replace` to overwrite or `append` to concatenate.")
+    max_chars: int = Field(2000, ge=64, le=32000, description="Maximum character budget for this block.")
+    actor: str = Field("agent", description="Actor recording the modification (`agent` or `operator`).")
+
+
+class InvalidateGraphFactRequest(BaseModel):
+    app_name: str = Field(..., description="Target `tenant:app_name` or `app_name` owning/reading the graph namespace.")
+    user_id: str = Field("steward", description="Steward/operator user context.")
+    source_name: str = Field(..., description="Canonical source entity name (case-insensitive match).")
+    predicate: str = Field(..., description="Relationship predicate name (e.g. `FULFILLED_BY`, `DEPLOYED_IN`).")
+    target_name: str = Field(..., description="Canonical target entity name (case-insensitive match).")
+    invalidated_at_iso: str | None = Field(
+        None,
+        description="Optional ISO-8601 invalidation timestamp (`t_invalid`); defaults to current UTC time.",
+    )
+    actor: str = Field("ontology_steward", description="Human steward or compliance officer identifier.")
+    reason: str = Field("Manual human steward invalidation", description="Audit reason recorded in `memory_revisions`.")
+
+
+# ---------------------------------------------------------------------------
+# Typed OpenAPI 3.1 Response Schemas for Enterprise SDK / Client Codegen
+# ---------------------------------------------------------------------------
+class PlatformHealthResponse(BaseModel):
+    status: str
+    circuit_breaker_state: str
+    maintenance_worker_running: bool
+    maintenance_last_stats: dict[str, Any] | None = None
+    registered_domain_packs: list[str]
+
+
+class PlatformTopologyResponse(BaseModel):
+    adapters: dict[str, str]
+    workers: dict[str, bool]
+    security: dict[str, bool]
+    circuit_breaker_state: str
+    default_extraction_mode: str
+    registered_domain_packs: list[str]
+
+
+class DomainPackListResponse(BaseModel):
+    count: int
+    packs: dict[str, dict[str, Any]]
+
+
+class RegisteredAppSummary(BaseModel):
+    tenant_id: str
     app_name: str
+    read_namespaces: list[str]
+    write_namespace: str
+    tbox_version: str
+    classes_count: int
+    relations_count: int
+    extraction_mode: str
+    max_rpm: int | None = None
+    updated_at: str | None = None
+
+
+class RegisteredAppsListResponse(BaseModel):
+    count: int
+    apps: list[RegisteredAppSummary]
+
+
+class AppGovernanceResponse(BaseModel):
+    tenant_id: str
+    app_name: str
+    read_namespaces: list[str]
+    write_namespace: str
+    tbox: dict[str, Any]
+
+
+class CandidateClassOverflowItem(BaseModel):
+    proposed_class: str
+    inferred_upper_class: str
+    already_in_tbox: bool
+    support_count: int
+    sample_entities: list[str]
+
+
+class CandidateRelationOverflowItem(BaseModel):
+    proposed_predicate: str
+    proposed_domain: str
+    proposed_range: str
+    already_in_tbox: bool
+    support_count: int
+    max_confidence: float
+    sample_facts: list[str]
+    source_episode_ids: list[str]
+
+
+class OverflowQueueResponse(BaseModel):
+    tenant_id: str
+    app_name: str
+    quarantine_namespace: str
+    target_governed_namespace: str
+    candidate_classes_count: int
+    candidate_relations_count: int
+    candidate_classes: list[CandidateClassOverflowItem]
+    candidate_relations: list[CandidateRelationOverflowItem]
+
+
+class GraphFactsListResponse(BaseModel):
+    count: int
+    facts: list[GraphFactReadResult]
+
+
+class InvalidateGraphFactResponse(BaseModel):
+    status: str
+    invalidated_count: int
+    invalidated_at_iso: str
+    revision: dict[str, Any]
+
+
+class PlaybookSummaryItem(BaseModel):
+    playbook_id: str
+    tenant_id: str
+    namespace: str
+    app_name: str
+    trigger_intent: str
+    workflow_steps: list[str]
+    resolution_summary: str
+    success_count: int
+
+
+class PlaybookListResponse(BaseModel):
+    count: int
+    playbooks: list[PlaybookSummaryItem]
+
+
+class DeletePlaybookResponse(BaseModel):
+    status: str
+    playbook_id: str
+    revision: dict[str, Any]
+
+
+class OutboxPreviewItem(BaseModel):
+    outbox_id: str
+    tenant_id: str
+    operation_type: str
+    attempts: int
+
+
+class OutboxStatusResponse(BaseModel):
+    counts_by_status: dict[str, int]
+    pending_preview_count: int
+    pending_preview: list[OutboxPreviewItem]
+
+
+class SerializedMemoryItem(BaseModel):
+    author: str
+    timestamp: str | None = None
+    text: str
+
+
+class SearchMemoryRestResponse(BaseModel):
+    memories: list[SerializedMemoryItem]
+    query_mode: str
+    retrieval_strategy: str
+    retrieval_trace: list[dict[str, Any]]
+
+
+class MemoryItemsListResponse(BaseModel):
+    count: int
+    memories: list[dict[str, Any]]
+
+
+class MemoryRevisionsListResponse(BaseModel):
+    count: int
+    revisions: list[dict[str, Any]]
+
+
+class WorkingBlocksListResponse(BaseModel):
+    count: int
+    blocks: list[dict[str, Any]]
+
+
+class PurgeLineageResponse(BaseModel):
+    status: str
     user_id: str
-    label: str
-    value: str
-    mode: str = "replace"
-    max_chars: int = 2000
-    actor: str = "agent"
+    purged_episode_ids: list[str]
+
+
+OPENAPI_TAGS: list[dict[str, str]] = [
+    {
+        "name": "Platform & Health",
+        "description": "Liveness/readiness probes, live hexagonal storage topology inspection, and Prometheus/JSON metrics.",
+    },
+    {
+        "name": "Ontology Catalog & Steward",
+        "description": "Register, review, induce (cold-start from transcripts/SQL/OWL/Ossie), certify, and audit Layer-1 Domain Packs.",
+    },
+    {
+        "name": "Application Lifecycle",
+        "description": "Onboard multi-tenant agent applications (`AppMemoryManifest`), list registered apps, and inspect compiled TBox governance.",
+    },
+    {
+        "name": "Human-in-the-Loop Graph & Overflow Governance",
+        "description": "Inspect quarantined Bucket-2 candidate concepts (`GET /v1/ontology/overflow`), promote recurring schemas (`POST /v1/ontology/evolve`), query structured bi-temporal graph facts (`GET /v1/graph/facts`), and manually invalidate erroneous graph edges (`POST /v1/graph/facts/invalidate`).",
+    },
+    {
+        "name": "Agent Memory Data Plane",
+        "description": "Ingest conversational turns and multi-format documents/runbooks, run pre-flight `check-answerable` gates, and execute 3-tier Dual-Fidelity + Bi-Temporal Graph recall.",
+    },
+    {
+        "name": "Human-in-the-Loop Memory Curation & Working Blocks",
+        "description": "Inspect, manually edit, or delete user memories, audit immutable `MemoryRevisionRecord`s, and manage Letta-style Core Working Memory Blocks.",
+    },
+    {
+        "name": "Procedural Playbooks & Traces",
+        "description": "Record Tier-3 agent tool-call trajectories and register, list, or retire reusable Procedural Playbook SOPs.",
+    },
+    {
+        "name": "Graph Outbox, Maintenance & GDPR Compliance",
+        "description": "Inspect/flush the ACID graph transactional outbox, trigger Sleep-Time maintenance/compaction, and execute cascading GDPR Right-to-be-Forgotten lineage purges.",
+    },
+    {
+        "name": "MCP Protocol & Governance UI",
+        "description": "Co-hosted MCP `2026-07-28` / `2025-11-25` tool discovery, stateless RPC bridge, and Visual Governance Console (`GET /ui`).",
+    },
+]
 
 
 def create_memory_platform_app(
@@ -265,14 +484,67 @@ def create_memory_platform_app(
         title="ADK Enterprise Composite Memory Platform API",
         version=_api_version,
         description=(
-            "Domain-Agnostic Multi-Tenant Memory Service combining Episodic Memory, "
-            "Stratified Ontology (TBox), Bi-Temporal Graph KB (ABox), and Reasoning Traces."
+            "Enterprise Multi-Tenant Ontology-Grounded Memory Platform combining Dual-Fidelity "
+            "Episodic & Cue-Anchored Memory (Tier 1), Stratified Ontology (TBox) & Bi-Temporal "
+            "Knowledge Graph (Tier 2), Procedural Playbooks & Working Memory Blocks (Tier 3), "
+            "Human-in-the-Loop Governance APIs, and Co-Hosted MCP `2026-07-28`."
         ),
+        openapi_tags=OPENAPI_TAGS,
+        contact={"name": "Agentic Composite Memory Platform", "url": "https://github.com/sthitaprajnas/adk-memory-platform"},
+        license_info={"name": "Apache-2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0.html"},
         lifespan=lifespan,
     )
 
-    @app.get("/health")
-    @app.get("/healthz")
+    def _custom_openapi() -> dict[str, Any]:
+        if app.openapi_schema:
+            return app.openapi_schema
+        schema = get_openapi(
+            title=app.title,
+            version=app.version,
+            description=app.description,
+            routes=app.routes,
+            tags=OPENAPI_TAGS,
+            contact=app.contact,
+            license_info=app.license_info,
+        )
+        components = schema.setdefault("components", {})
+        sec_schemes = components.setdefault("securitySchemes", {})
+        sec_schemes["BearerAuth"] = {
+            "type": "http",
+            "scheme": "bearer",
+            "bearerFormat": "JWT",
+            "description": "Enterprise OIDC/HS256 Bearer JWT carrying `sub`, `tenant_id`, `roles`, and optional `allowed_apps` / `allowed_users`.",
+        }
+        sec_schemes["ApiKeyAuth"] = {
+            "type": "apiKey",
+            "in": "header",
+            "name": "X-API-Key",
+            "description": "Scoped service or steward API key configured via `MEMORY_ADMIN_API_KEY`, `MEMORY_AGENT_API_KEY`, or `MEMORY_API_KEYS_JSON`.",
+        }
+        public_set = set(auth_policy.public_paths) if auth_policy is not None else {"/health", "/healthz", "/ui"}
+        for route_path, path_item in schema.get("paths", {}).items():
+            if route_path in public_set or not isinstance(path_item, dict):
+                continue
+            for method_key, op_obj in path_item.items():
+                if method_key.lower() in ("get", "post", "put", "patch", "delete") and isinstance(op_obj, dict):
+                    op_obj.setdefault("security", [{"BearerAuth": []}, {"ApiKeyAuth": []}])
+        app.openapi_schema = schema
+        return app.openapi_schema
+
+    app.openapi = _custom_openapi  # type: ignore[method-assign]
+
+    @app.get(
+        "/health",
+        response_model=PlatformHealthResponse,
+        tags=["Platform & Health"],
+        summary="Platform liveness and circuit-breaker health check",
+    )
+    @app.get(
+        "/healthz",
+        response_model=PlatformHealthResponse,
+        tags=["Platform & Health"],
+        summary="Kubernetes liveness/readiness probe",
+    )
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
@@ -284,10 +556,28 @@ def create_memory_platform_app(
             ),
         }
 
+    @app.get(
+        "/v1/platform/topology",
+        response_model=PlatformTopologyResponse,
+        tags=["Platform & Health"],
+        summary="Inspect active storage adapters per layer, background workers, and security posture",
+    )
+    async def inspect_platform_topology() -> dict[str, Any]:
+        """Returns the active adapter bound to each hexagonal port (`Registry`, `Seed`, `Graph`, `Playbook`, `Embedder`, `Extractor`)."""
+        return service.get_platform_topology(
+            registrar=ont_registrar,
+            auth_enabled=bool(auth_policy is not None and auth_policy.enabled),
+        )
+
     # ------------------------------------------------------------------------
     # CONTROL PLANE: Domain Pack Catalog & ADK App Registration
     # ------------------------------------------------------------------------
-    @app.get("/v1/domains/packs")
+    @app.get(
+        "/v1/domains/packs",
+        response_model=DomainPackListResponse,
+        tags=["Ontology Catalog & Steward"],
+        summary="List all registered Layer-1 Federated Domain Packs",
+    )
     async def list_domain_packs() -> dict[str, Any]:
         """Lists all registered Layer 1 Federated Domain Packs in the catalog."""
         unique_packs = {
@@ -295,8 +585,12 @@ def create_memory_platform_app(
         }
         return {"count": len(unique_packs), "packs": unique_packs}
 
-    @app.post("/v1/domains/packs")
-    @app.post("/v1/domains/register")
+    @app.post(
+        "/v1/domains/packs",
+        tags=["Ontology Catalog & Steward"],
+        summary="Register a Layer-1 Federated Domain Pack (JSON)",
+    )
+    @app.post("/v1/domains/register", include_in_schema=False)
     async def register_domain_pack(pack: DomainPackSpec) -> dict[str, Any]:
         """Registers a plug-and-play Layer 1 Federated Domain Pack (JSON/Pydantic)."""
         ont_registrar.register_domain_pack(pack)
@@ -308,7 +602,11 @@ def create_memory_platform_app(
             "relations_count": len(pack.relations),
         }
 
-    @app.post("/v1/domains/packs/review")
+    @app.post(
+        "/v1/domains/packs/review",
+        tags=["Ontology Catalog & Steward"],
+        summary="Review and refine a proposed Domain Pack via Ontology Intelligence Steward",
+    )
     async def review_and_refine_domain_pack(
         pack: DomainPackSpec, auto_register: bool = True
     ) -> dict[str, Any]:
@@ -326,7 +624,11 @@ def create_memory_platform_app(
             "audit_entry": audit.model_dump(),
         }
 
-    @app.post("/v1/domains/packs/induce")
+    @app.post(
+        "/v1/domains/packs/induce",
+        tags=["Ontology Catalog & Steward"],
+        summary="Cold-start autonomous Domain Pack induction from transcripts or app episodes",
+    )
     async def induce_domain_pack(req: InduceDomainPackRequest) -> dict[str, Any]:
         """
         Cold-Start Autonomous Ontology Induction: synthesizes a Layer-1 `DomainPackSpec`
@@ -349,7 +651,11 @@ def create_memory_platform_app(
             "stats": stats,
         }
 
-    @app.post("/v1/domains/evolve/{app_name}")
+    @app.post(
+        "/v1/domains/evolve/{app_name}",
+        tags=["Human-in-the-Loop Graph & Overflow Governance"],
+        summary="Promote recurring quarantined overflow concepts into governed TBox (path variant)",
+    )
     async def evolve_app_ontology(
         app_name: str,
         min_confidence: float = 0.75,
@@ -368,7 +674,11 @@ def create_memory_platform_app(
         )
         return {"status": "evolved", "audit_entry": audit.model_dump()}
 
-    @app.get("/v1/audit/ontology")
+    @app.get(
+        "/v1/audit/ontology",
+        tags=["Ontology Catalog & Steward"],
+        summary="List immutable ontology steward review, certification, and evolution audit entries",
+    )
     async def get_ontology_audit_log() -> dict[str, Any]:
         """Returns the immutable schema provenance audit log."""
         return {
@@ -376,7 +686,11 @@ def create_memory_platform_app(
             "entries": [e.model_dump() for e in ont_registrar.audit_log],
         }
 
-    @app.post("/v1/domains/packs/turtle")
+    @app.post(
+        "/v1/domains/packs/turtle",
+        tags=["Ontology Catalog & Steward"],
+        summary="Compile and register a W3C OWL 2 / SHACL Turtle (.ttl) Domain Pack",
+    )
     async def register_domain_pack_from_turtle(
         req: TurtleDomainPackRequest,
     ) -> dict[str, Any]:
@@ -391,7 +705,11 @@ def create_memory_platform_app(
             "relations": {k: v.model_dump() for k, v in pack.relations.items()},
         }
 
-    @app.post("/v1/domains/packs/sql-ddl")
+    @app.post(
+        "/v1/domains/packs/sql-ddl",
+        tags=["Ontology Catalog & Steward"],
+        summary="Compile and register a relational SQL DDL schema as a Domain Pack",
+    )
     async def register_domain_pack_from_sql_ddl(
         req: SqlDdlDomainPackRequest,
     ) -> dict[str, Any]:
@@ -420,7 +738,11 @@ def create_memory_platform_app(
             "synonyms": pack.synonyms,
         }
 
-    @app.post("/v1/domains/packs/ossie")
+    @app.post(
+        "/v1/domains/packs/ossie",
+        tags=["Ontology Catalog & Steward"],
+        summary="Compile and register an Apache Ossie / BI semantic model as a Domain Pack",
+    )
     async def register_domain_pack_from_ossie(
         req: OssieDomainPackRequest,
     ) -> dict[str, Any]:
@@ -451,7 +773,11 @@ def create_memory_platform_app(
             "certified": pack.certified,
         }
 
-    @app.post("/v1/domains/packs/certify")
+    @app.post(
+        "/v1/domains/packs/certify",
+        tags=["Ontology Catalog & Steward"],
+        summary="Mark a registered or induced Domain Pack as human-steward certified",
+    )
     async def certify_domain_pack(
         req: CertifyDomainPackRequest,
     ) -> dict[str, Any]:
@@ -470,8 +796,23 @@ def create_memory_platform_app(
             "audit_entry": audit.model_dump(),
         }
 
-    @app.post("/v1/apps/register")
-    @app.post("/v1/apps/onboard")
+    @app.get(
+        "/v1/apps",
+        response_model=RegisteredAppsListResponse,
+        tags=["Application Lifecycle"],
+        summary="List onboarded agent applications scoped to the caller's tenant",
+    )
+    async def list_registered_apps(tenant_id: str | None = None) -> dict[str, Any]:
+        """Lists registered agent applications (`AppMemoryManifest`) visible to the authenticated caller."""
+        apps_list = await service.list_registered_apps(tenant_id=tenant_id)
+        return {"count": len(apps_list), "apps": apps_list}
+
+    @app.post(
+        "/v1/apps/register",
+        tags=["Application Lifecycle"],
+        summary="Onboard an agent application manifest, Domain Pack subscriptions, and retention policy",
+    )
+    @app.post("/v1/apps/onboard", include_in_schema=False)
     async def register_adk_app(manifest: AppMemoryManifest) -> dict[str, Any]:
         """Registers an ADK agent app's Governance Tier, Domain Pack subscriptions, and custom types."""
         compiled_tbox = await ont_registrar.register_adk_app(manifest)
@@ -484,7 +825,12 @@ def create_memory_platform_app(
             "compiled_predicates": list(compiled_tbox.relations.keys()),
         }
 
-    @app.get("/v1/apps/{tenant_id}/{app_name}")
+    @app.get(
+        "/v1/apps/{tenant_id}/{app_name}",
+        response_model=AppGovernanceResponse,
+        tags=["Application Lifecycle"],
+        summary="Inspect an onboarded application's compiled TBox and active read/write namespaces",
+    )
     async def inspect_app_governance(tenant_id: str, app_name: str) -> dict[str, Any]:
         """Inspects an ADK app's compiled TBox, governance tier, and active read/write namespaces."""
         ctx = await service.registry.resolve_context(tenant_id, app_name, "inspector")
@@ -497,9 +843,77 @@ def create_memory_platform_app(
         }
 
     # ------------------------------------------------------------------------
+    # HUMAN-IN-THE-LOOP GRAPH & OVERFLOW GOVERNANCE
+    # ------------------------------------------------------------------------
+    @app.get(
+        "/v1/ontology/overflow",
+        response_model=OverflowQueueResponse,
+        tags=["Human-in-the-Loop Graph & Overflow Governance"],
+        summary="Inspect quarantined Bucket-2 candidate classes and predicates awaiting steward review",
+    )
+    async def inspect_ontology_overflow(app_name: str) -> dict[str, Any]:
+        """Lists novel candidate entity classes and relationships quarantined in `app:{tenant}:{app}`."""
+        return await service.inspect_app_ontology_overflow(app_name=app_name)
+
+    @app.get(
+        "/v1/graph/facts",
+        response_model=GraphFactsListResponse,
+        tags=["Human-in-the-Loop Graph & Overflow Governance"],
+        summary="Query or list structured Tier-2 Bi-Temporal Knowledge Graph facts (active or historical)",
+    )
+    async def list_graph_facts(
+        app_name: str,
+        user_id: str = "inspector",
+        query: str = "",
+        as_of_iso: str | None = None,
+        max_hops: int = 2,
+        limit: int = 50,
+        include_historical: bool = False,
+    ) -> dict[str, Any]:
+        """Returns structured `GraphFactReadResult` records across the app's readable graph namespaces."""
+        facts = await service.query_graph_facts(
+            app_name=app_name,
+            user_id=user_id,
+            query=query,
+            as_of_iso=as_of_iso,
+            max_hops=max_hops,
+            limit=limit,
+            include_historical=include_historical,
+        )
+        return {"count": len(facts), "facts": [f.model_dump() for f in facts]}
+
+    @app.post(
+        "/v1/graph/facts/invalidate",
+        response_model=InvalidateGraphFactResponse,
+        tags=["Human-in-the-Loop Graph & Overflow Governance"],
+        summary="Manually close (t_invalid) an erroneous or revoked active graph relationship",
+    )
+    async def invalidate_graph_fact_endpoint(
+        req: InvalidateGraphFactRequest,
+    ) -> dict[str, Any]:
+        """Human Steward / Compliance correction: marks an active bi-temporal graph edge invalid and logs a revision."""
+        try:
+            return await service.invalidate_graph_fact(
+                app_name=req.app_name,
+                user_id=req.user_id,
+                source_name=req.source_name,
+                predicate=req.predicate,
+                target_name=req.target_name,
+                invalidated_at_iso=req.invalidated_at_iso,
+                actor=req.actor,
+                reason=req.reason,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------------------
     # DATA PLANE: Write, Read, Trace, Outbox & Lineage Purge
     # ------------------------------------------------------------------------
-    @app.post("/v1/memory/events")
+    @app.post(
+        "/v1/memory/events",
+        tags=["Agent Memory Data Plane"],
+        summary="Ingest conversation turns with PII scrubbing, reconciliation, segmentation, and graph extraction",
+    )
     async def ingest_events(req: IngestEventsRequest) -> dict[str, Any]:
         adk_events = [
             Event(
@@ -532,7 +946,11 @@ def create_memory_platform_app(
             "extract_atomic_facts": req.extract_atomic_facts,
         }
 
-    @app.post("/v1/memory/documents")
+    @app.post(
+        "/v1/memory/documents",
+        tags=["Agent Memory Data Plane"],
+        summary="Ingest multi-format documents and operational runbooks into hierarchical memory, graph, and playbooks",
+    )
     async def ingest_document_endpoint(req: IngestDocumentRequest) -> dict[str, Any]:
         """
         Ingests a structured document or operational runbook (Markdown, Text, HTML, CSV, JSON,
@@ -559,7 +977,12 @@ def create_memory_platform_app(
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         return {"status": "ingested", **report.model_dump()}
 
-    @app.post("/v1/memory/search")
+    @app.post(
+        "/v1/memory/search",
+        response_model=SearchMemoryRestResponse,
+        tags=["Agent Memory Data Plane"],
+        summary="Execute 3-tier Dual-Fidelity + Bi-Temporal Graph + Procedural Playbook recall",
+    )
     async def search_memory(req: SearchMemoryRequest) -> dict[str, Any]:
         resp, trace = await service.search_memory_with_trace(
             app_name=req.app_name,
@@ -595,7 +1018,11 @@ def create_memory_platform_app(
             "retrieval_trace": [s.model_dump() for s in trace],
         }
 
-    @app.post("/v1/memory/check-answerable")
+    @app.post(
+        "/v1/memory/check-answerable",
+        tags=["Agent Memory Data Plane"],
+        summary="Pre-flight hallucination gate checking ontology & 3-tier memory coverage",
+    )
     async def check_answerable(req: CheckAnswerableRequest) -> dict[str, Any]:
         """
         Pre-flight Ontology & 3-Tier Memory Answerability / Coverage Check:
@@ -610,8 +1037,12 @@ def create_memory_platform_app(
             registrar=ont_registrar,
         )
 
-    @app.post("/v1/traces")
-    @app.post("/v1/traces/record")
+    @app.post(
+        "/v1/traces",
+        tags=["Procedural Playbooks & Traces"],
+        summary="Record a Tier-3 agent tool-call reasoning trace linked to graph entities",
+    )
+    @app.post("/v1/traces/record", include_in_schema=False)
     async def record_trace(req: RecordTraceRequest) -> dict[str, Any]:
         await service.record_decision_trace(
             app_name=req.app_name,
@@ -622,7 +1053,26 @@ def create_memory_platform_app(
         )
         return {"status": "recorded", "run_id": req.run_id, "steps": len(req.steps)}
 
-    @app.post("/v1/playbooks/register")
+    @app.get(
+        "/v1/playbooks",
+        response_model=PlaybookListResponse,
+        tags=["Procedural Playbooks & Traces"],
+        summary="List active Tier-3 Procedural Playbook SOPs visible to an application",
+    )
+    async def list_playbooks_endpoint(
+        app_name: str, user_id: str = "inspector"
+    ) -> dict[str, Any]:
+        pbs = await service.list_playbooks(app_name=app_name, user_id=user_id)
+        return {
+            "count": len(pbs),
+            "playbooks": [pb.model_dump(exclude={"embedding"}) for pb in pbs],
+        }
+
+    @app.post(
+        "/v1/playbooks/register",
+        tags=["Procedural Playbooks & Traces"],
+        summary="Register or reinforce a reusable Tier-3 Procedural Playbook SOP",
+    )
     async def register_playbook(req: RegisterPlaybookRequest) -> dict[str, Any]:
         pb = await service.register_playbook(
             app_name=req.app_name,
@@ -639,7 +1089,35 @@ def create_memory_platform_app(
             "namespace": pb.namespace,
         }
 
-    @app.post("/v1/ontology/evolve")
+    @app.delete(
+        "/v1/playbooks/{playbook_id}",
+        response_model=DeletePlaybookResponse,
+        tags=["Procedural Playbooks & Traces"],
+        summary="Retire/delete an outdated Tier-3 Procedural Playbook SOP",
+    )
+    async def delete_playbook_endpoint(
+        playbook_id: str,
+        app_name: str,
+        user_id: str = "steward",
+        actor: str = "ontology_steward",
+        reason: str = "Manual playbook retirement",
+    ) -> dict[str, Any]:
+        try:
+            return await service.delete_playbook(
+                app_name=app_name,
+                playbook_id=playbook_id,
+                user_id=user_id,
+                actor=actor,
+                reason=reason,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post(
+        "/v1/ontology/evolve",
+        tags=["Human-in-the-Loop Graph & Overflow Governance"],
+        summary="Promote recurring quarantined Bucket-2 concepts into the governed ontology and graph",
+    )
     async def evolve_ontology(req: EvolveOntologyRequest) -> dict[str, Any]:
         audit = await service.evolve_app_ontology_from_overflow(
             req.app_name,
@@ -649,12 +1127,30 @@ def create_memory_platform_app(
         )
         return {"status": "evolved", **audit.model_dump()}
 
-    @app.post("/v1/outbox/flush")
+    @app.get(
+        "/v1/outbox/status",
+        response_model=OutboxStatusResponse,
+        tags=["Graph Outbox, Maintenance & GDPR Compliance"],
+        summary="Inspect pending/retry/dead-letter ACID graph transactional outbox counts (Global Admin)",
+    )
+    async def inspect_outbox_status(batch_size: int = 50) -> dict[str, Any]:
+        return await service.get_outbox_status(batch_size=batch_size)
+
+    @app.post(
+        "/v1/outbox/flush",
+        tags=["Graph Outbox, Maintenance & GDPR Compliance"],
+        summary="Flush pending graph mutations from the transactional outbox to Neo4j/Neptune (Global Admin)",
+    )
     async def flush_outbox(batch_size: int = 25) -> dict[str, Any]:
         processed = await service.process_outbox_batch(batch_size=batch_size)
         return {"status": "flushed", "processed_count": processed}
 
-    @app.post("/v1/lineage/purge")
+    @app.post(
+        "/v1/lineage/purge",
+        response_model=PurgeLineageResponse,
+        tags=["Graph Outbox, Maintenance & GDPR Compliance"],
+        summary="Execute cascading GDPR Right-to-be-Forgotten user lineage deletion across all tiers",
+    )
     async def purge_lineage(req: PurgeLineageRequest) -> dict[str, Any]:
         purged_ids = await service.purge_user_lineage(
             app_name=req.app_name, user_id=req.user_id
@@ -665,7 +1161,11 @@ def create_memory_platform_app(
             "purged_episode_ids": purged_ids,
         }
 
-    @app.post("/v1/maintenance/run")
+    @app.post(
+        "/v1/maintenance/run",
+        tags=["Graph Outbox, Maintenance & GDPR Compliance"],
+        summary="Trigger Sleep-Time batch extraction, TTL expiration, session compaction, and entity dossiers",
+    )
     async def run_maintenance(
         min_episodes_to_compact: int = 4,
         min_overflow_confidence: float = 0.55,
@@ -874,12 +1374,22 @@ def create_memory_platform_app(
     # ------------------------------------------------------------------------
     # MEMORY INSPECTOR, REVISIONS, WORKING BLOCKS, OBSERVABILITY & CONSOLE UI
     # ------------------------------------------------------------------------
-    @app.get("/ui", response_class=HTMLResponse)
+    @app.get(
+        "/ui",
+        response_class=HTMLResponse,
+        tags=["MCP Protocol & Governance UI"],
+        summary="Visual Memory & Ontology Governance Console UI",
+    )
     async def governance_console_ui() -> HTMLResponse:
         """Serves the bundled Visual Memory & Ontology Governance Console UI."""
         return HTMLResponse(content=CONSOLE_HTML.replace("{{VERSION}}", _api_version))
 
-    @app.get("/v1/memory/items")
+    @app.get(
+        "/v1/memory/items",
+        response_model=MemoryItemsListResponse,
+        tags=["Human-in-the-Loop Memory Curation & Working Blocks"],
+        summary="List stored episodic and cognitive memories for human inspection or editing",
+    )
     async def list_memory_items(
         app_name: str,
         user_id: str,
@@ -892,7 +1402,11 @@ def create_memory_platform_app(
         )
         return {"count": len(items), "memories": items}
 
-    @app.put("/v1/memory/items/{episode_id}")
+    @app.put(
+        "/v1/memory/items/{episode_id}",
+        tags=["Human-in-the-Loop Memory Curation & Working Blocks"],
+        summary="Manually edit a user memory, re-embed it, and record an immutable MANUAL_EDIT revision",
+    )
     async def edit_memory_item(episode_id: str, req: EditMemoryRequest) -> dict[str, Any]:
         """Manually edits a memory, re-embeds it, and records an immutable revision."""
         try:
@@ -907,7 +1421,11 @@ def create_memory_platform_app(
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @app.delete("/v1/memory/items/{episode_id}")
+    @app.delete(
+        "/v1/memory/items/{episode_id}",
+        tags=["Human-in-the-Loop Memory Curation & Working Blocks"],
+        summary="Manually delete a single memory item and record an immutable DELETE revision",
+    )
     async def delete_memory_item(
         episode_id: str,
         app_name: str,
@@ -927,25 +1445,39 @@ def create_memory_platform_app(
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @app.get("/v1/memory/revisions")
+    @app.get(
+        "/v1/memory/revisions",
+        response_model=MemoryRevisionsListResponse,
+        tags=["Human-in-the-Loop Memory Curation & Working Blocks"],
+        summary="List immutable memory and graph revision audit records",
+    )
     async def list_memory_revisions(
         app_name: str | None = None,
         user_id: str | None = None,
         limit: int = 100,
     ) -> dict[str, Any]:
-        """Lists immutable memory revision history (ADD/UPDATE/RESOLVE/EXPIRE/DELETE/MANUAL_EDIT)."""
+        """Lists immutable memory revision history (ADD/UPDATE/RESOLVE/EXPIRE/DELETE/MANUAL_EDIT/GRAPH_FACT_INVALIDATE)."""
         revs = await service.async_get_memory_revisions(
             app_name=app_name, user_id=user_id, limit=limit
         )
         return {"count": len(revs), "revisions": [r.model_dump() for r in revs]}
 
-    @app.get("/v1/memory/blocks")
+    @app.get(
+        "/v1/memory/blocks",
+        response_model=WorkingBlocksListResponse,
+        tags=["Human-in-the-Loop Memory Curation & Working Blocks"],
+        summary="List Letta-style Core Working Memory Blocks for a user and application",
+    )
     async def list_working_blocks(app_name: str, user_id: str) -> dict[str, Any]:
         """Lists Letta-style self-editable Core Working Memory Blocks for a user/app."""
         blocks = await service.async_get_working_memory_blocks(app_name, user_id)
         return {"count": len(blocks), "blocks": [b.model_dump() for b in blocks]}
 
-    @app.post("/v1/memory/blocks")
+    @app.post(
+        "/v1/memory/blocks",
+        tags=["Human-in-the-Loop Memory Curation & Working Blocks"],
+        summary="Create, replace, or append to a Core Working Memory Block",
+    )
     async def upsert_working_block(req: UpsertWorkingBlockRequest) -> dict[str, Any]:
         """Creates, replaces, or appends to a Letta-style Core Working Memory Block."""
         blk = await service.async_upsert_working_memory_block(
@@ -959,12 +1491,21 @@ def create_memory_platform_app(
         )
         return {"status": "saved", "block": blk.model_dump()}
 
-    @app.get("/v1/metrics")
+    @app.get(
+        "/v1/metrics",
+        tags=["Platform & Health"],
+        summary="OpenTelemetry-compatible JSON counters and latency percentiles",
+    )
     async def get_metrics_json() -> dict[str, Any]:
         """Returns OpenTelemetry-compatible observability counters & latency percentiles."""
         return service.observability.snapshot()
 
-    @app.get("/metrics", response_class=PlainTextResponse)
+    @app.get(
+        "/metrics",
+        response_class=PlainTextResponse,
+        tags=["Platform & Health"],
+        summary="Prometheus text-format telemetry endpoint",
+    )
     async def get_metrics_prometheus() -> PlainTextResponse:
         """Returns Prometheus text-format metrics for scraping."""
         return PlainTextResponse(content=service.observability.to_prometheus_text())
@@ -974,7 +1515,11 @@ def create_memory_platform_app(
     # ------------------------------------------------------------------------
     if mount_mcp and mcp_tools is not None and mcp_server is not None:
 
-        @app.get("/v1/mcp/tools")
+        @app.get(
+            "/v1/mcp/tools",
+            tags=["MCP Protocol & Governance UI"],
+            summary="Discover co-hosted MCP protocol versions, tools, resources, and prompts",
+        )
         async def list_mcp_tools() -> dict[str, Any]:
             """Lists all MCP tools, resources, prompts, and protocol versions exposed by this pod."""
             return {
@@ -996,7 +1541,11 @@ def create_memory_platform_app(
                 "prompts": MemoryMcpServerTools.PROMPT_NAMES,
             }
 
-        @app.post("/v1/mcp/call")
+        @app.post(
+            "/v1/mcp/call",
+            tags=["MCP Protocol & Governance UI"],
+            summary="Invoke any of the 18 MCP memory tools over stateless HTTP JSON",
+        )
         async def call_mcp_tool(req: McpToolCallRequest) -> dict[str, Any]:
             """Stateless Kubernetes-friendly HTTP endpoint to invoke any MCP memory tool."""
             fn = getattr(mcp_tools, req.tool_name, None)

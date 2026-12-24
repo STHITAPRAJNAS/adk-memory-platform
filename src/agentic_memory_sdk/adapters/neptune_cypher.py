@@ -26,11 +26,25 @@ class NeptuneOpenCypherAdapter(GraphStoreAdapter):
 
     def __init__(
         self,
-        endpoint_by_tenant: dict[str, str],
+        endpoint_by_tenant: dict[str, str] | str,
         region: str = "us-east-1",
         aws_auth_provider: AwsIamDatabaseAuthProvider | None = None,
     ):
-        self.endpoints = endpoint_by_tenant
+        if isinstance(endpoint_by_tenant, str):
+            clean_ep = endpoint_by_tenant.strip()
+            if not clean_ep:
+                raise ValueError("NeptuneOpenCypherAdapter endpoint must not be empty.")
+            self.endpoints: dict[str, str] = {"default": clean_ep}
+        elif isinstance(endpoint_by_tenant, dict) and endpoint_by_tenant:
+            self.endpoints = {
+                k: v.strip() for k, v in endpoint_by_tenant.items() if str(v).strip()
+            }
+            if not self.endpoints:
+                raise ValueError("NeptuneOpenCypherAdapter `endpoint_by_tenant` has no valid endpoints.")
+        else:
+            raise ValueError(
+                "NeptuneOpenCypherAdapter requires a non-empty endpoint URL or `endpoint_by_tenant` dict."
+            )
         self.region = region
         self.aws_auth_provider = aws_auth_provider
         self._clients: dict[str, Any] = {}
@@ -38,7 +52,11 @@ class NeptuneOpenCypherAdapter(GraphStoreAdapter):
     def _client(self, tenant_id: str):
         import boto3
 
-        ep = self.endpoints.get(tenant_id) or self.endpoints["default"]
+        ep = self.endpoints.get(tenant_id) or self.endpoints.get("default")
+        if not ep:
+            raise ValueError(
+                f"No Amazon Neptune endpoint configured for tenant '{tenant_id}' (and no 'default' endpoint set)."
+            )
         if ep not in self._clients:
             endpoint_url = ep if ep.startswith("http") else f"https://{ep}:8182"
             session = (
@@ -297,4 +315,13 @@ class NeptuneOpenCypherAdapter(GraphStoreAdapter):
             DELETE r
             """,
             {"tenant_id": tenant_id, "ep_ids": list(episode_ids), "uid": user_id},
+        )
+        await self._run_cypher(
+            tenant_id,
+            """
+            MATCH (n:Entity {tenant_id: $tenant_id, namespace: $user_ns})
+            WHERE NOT (n)--()
+            DETACH DELETE n
+            """,
+            {"tenant_id": tenant_id, "user_ns": f"user:{tenant_id}:{user_id}"},
         )

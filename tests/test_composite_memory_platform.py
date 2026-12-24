@@ -3562,9 +3562,24 @@ Trigger this SOP whenever `pay-gw-eu-01` error rate exceeds 3% for 5 consecutive
     assert fmt_pdf == "pdf" and "24 hours" in entries_pdf[0].content_text
 
     # 5. OpenSearchSeedAdapter Harmonic Cue-Anchor Parity Verification
+    class _MockOpenSearchIndices:
+        def __init__(self):
+            self.created: dict[str, dict] = {}
+
+        async def exists(self, index: str) -> bool:
+            return index in self.created
+
+        async def create(self, index: str, body: dict):
+            self.created[index] = body
+            return {"acknowledged": True}
+
     class _MockOpenSearchClient:
         def __init__(self):
             self.docs: dict[tuple[str, str], dict] = {}
+            self.indices = _MockOpenSearchIndices()
+
+        async def exists(self, index: str, id: str) -> bool:
+            return (index, id) in self.docs
 
         async def get(self, index: str, id: str):
             if (index, id) not in self.docs:
@@ -3575,6 +3590,7 @@ Trigger this SOP whenever `pay-gw-eu-01` error rate exceeds 3% for 5 consecutive
             for i in range(0, len(body), 2):
                 meta = body[i]["index"]
                 self.docs[(meta["_index"], meta["_id"])] = body[i + 1]
+            return {"errors": False}
 
         async def search(self, index: str, body: dict):
             tid = None
@@ -3972,6 +3988,532 @@ async def test_dual_layer_atomic_fact_distiller_parent_segment_clustering_and_ap
         for e in eps
     ]
     assert kinds.index("parent") < kinds.index("fact")
+
+
+@pytest.mark.asyncio
+async def test_opensearch_and_neptune_core_wiring_stack_presets_lifecycle_and_env_config(monkeypatch):
+    """
+    Verifies first-class core wiring for `OpenSearchSeedAdapter` and `NeptuneOpenCypherAdapter`:
+      1. Stack factories `CompositeMemoryService.from_postgres_neptune_stack` (`from_aws_neptune_stack`)
+         and `CompositeMemoryService.from_opensearch_neptune_stack` (`from_aws_opensearch_neptune_stack`),
+         defaulting to `PostgresPlaybookAdapter` when `redis_url` is omitted and switching to
+         `RedisPlaybookAndWorkingAdapter` when `redis_url` is provided.
+      2. Zero-code environment / CLI configuration (`build_platform_service_from_env`) for
+         `MEMORY_BACKEND=postgres_neptune`, `MEMORY_BACKEND=aws_neptune`,
+         `MEMORY_BACKEND=opensearch_neptune`, and per-port `ADK_SEED_BACKEND=opensearch` +
+         `ADK_GRAPH_BACKEND=neptune`, plus fail-loud `ValueError` validation when required endpoints
+         are missing or unknown backend names are supplied.
+      3. End-to-end `CompositeMemoryService` data-plane execution over `OpenSearchSeedAdapter` +
+         `NeptuneOpenCypherAdapter`: `ensure_indices`, ingestion + outbox relay -> Neptune openCypher
+         bi-temporal functional edge invalidation (`t_invalid`) + point-in-time `as_of_iso` recall,
+         single-fetch batch cognitive reconciliation (`list_user_episodes` + `patch_episode_metadata` +
+         cue unlinking), `list_user_memories`, `edit_user_memory`, `delete_user_memory`,
+         `purge_user_lineage`, cross-tenant `PermissionError` guards, and OpenSearch bulk error propagation.
+    """
+    from agentic_memory_sdk.adapters import (
+        NeptuneOpenCypherAdapter,
+        OpenSearchSeedAdapter,
+        PostgresPgVectorAdapter,
+        PostgresPlaybookAdapter,
+        RedisPlaybookAndWorkingAdapter,
+    )
+    from agentic_memory_sdk.models import (
+        AppMemoryManifest,
+        DomainPackSpec,
+        ExtractedEntity,
+        ExtractedFact,
+        ExtractionPayload,
+        GovernanceTier,
+        PlatformTenantContext,
+        CompiledTBox,
+        RelationRule,
+    )
+    from agentic_memory_sdk.governance import PlatformOntologyRegistrar
+    from agentic_memory_sdk.server.main import build_platform_service_from_env
+
+    embedder = DeterministicHashEmbeddingAdapter(dim=64)
+    extractor = RuleBasedMockExtractorAdapter()
+
+    # 1. Stack factory wiring: `Postgres + pgvector + Neptune` & `Postgres + OpenSearch + Neptune`
+    svc_pg_neptune = CompositeMemoryService.from_postgres_neptune_stack(
+        dsn="postgresql://platform_app_user:secret@pg.internal:5432/memory",
+        neptune_endpoint="https://neptune-prod.cluster-abc.us-east-1.neptune.amazonaws.com:8182",
+        embedding_adapter=embedder,
+        extractor_adapter=extractor,
+    )
+    assert isinstance(svc_pg_neptune.registry, PostgresPgVectorAdapter)
+    assert isinstance(svc_pg_neptune.seed_store, PostgresPgVectorAdapter)
+    assert isinstance(svc_pg_neptune.graph, NeptuneOpenCypherAdapter)
+    assert isinstance(svc_pg_neptune.playbook_adapter, PostgresPlaybookAdapter)
+
+    svc_pg_neptune_redis = CompositeMemoryService.from_aws_neptune_stack(
+        dsn="postgresql://platform_app_user:secret@pg.internal:5432/memory",
+        neptune_endpoint={"t_aws": "neptune-t-aws.cluster-abc.us-east-1.neptune.amazonaws.com"},
+        redis_url="redis://elasticache.internal:6379/0",
+        embedding_adapter=embedder,
+        extractor_adapter=extractor,
+    )
+    assert isinstance(svc_pg_neptune_redis.playbook_adapter, RedisPlaybookAndWorkingAdapter)
+    assert svc_pg_neptune_redis.graph.endpoints["t_aws"].startswith("neptune-t-aws")
+
+    svc_os_neptune = CompositeMemoryService.from_opensearch_neptune_stack(
+        postgres_dsn="postgresql://platform_app_user:secret@pg.internal:5432/memory",
+        opensearch_hosts=["https://search-mem.us-east-1.es.amazonaws.com:443"],
+        neptune_endpoint="https://neptune-prod.cluster-abc.us-east-1.neptune.amazonaws.com:8182",
+        embedding_adapter=embedder,
+        extractor_adapter=extractor,
+    )
+    assert isinstance(svc_os_neptune.registry, PostgresPgVectorAdapter)
+    assert isinstance(svc_os_neptune.seed_store, OpenSearchSeedAdapter)
+    assert isinstance(svc_os_neptune.graph, NeptuneOpenCypherAdapter)
+    assert svc_os_neptune._pg_lifecycle_store() is svc_os_neptune.registry
+
+    # Fail-loud constructor validation
+    with pytest.raises(ValueError, match="endpoint"):
+        NeptuneOpenCypherAdapter("")
+    with pytest.raises(ValueError, match="hosts"):
+        OpenSearchSeedAdapter([])
+
+    # 2. Zero-code `build_platform_service_from_env` presets & per-port overrides + fail-loud checks
+    for key in (
+        "MEMORY_BACKEND",
+        "ADK_REGISTRY_BACKEND",
+        "ADK_SEED_BACKEND",
+        "ADK_GRAPH_BACKEND",
+        "ADK_PLAYBOOK_BACKEND",
+        "NEPTUNE_ENDPOINT",
+        "NEPTUNE_ENDPOINTS_JSON",
+        "OPENSEARCH_HOSTS",
+        "REDIS_URL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    monkeypatch.setenv("MEMORY_BACKEND", "postgres_neptune")
+    with pytest.raises(ValueError, match="NEPTUNE_ENDPOINT"):
+        build_platform_service_from_env()
+
+    monkeypatch.setenv("NEPTUNE_ENDPOINT", "https://neptune.internal:8182")
+    env_svc_1, _ = build_platform_service_from_env()
+    assert isinstance(env_svc_1.seed_store, PostgresPgVectorAdapter)
+    assert isinstance(env_svc_1.graph, NeptuneOpenCypherAdapter)
+    assert isinstance(env_svc_1.playbook_adapter, PostgresPlaybookAdapter)
+
+    monkeypatch.setenv("MEMORY_BACKEND", "opensearch_neptune")
+    with pytest.raises(ValueError, match="OPENSEARCH_HOSTS"):
+        build_platform_service_from_env()
+
+    monkeypatch.setenv("OPENSEARCH_HOSTS", "https://os1.internal:9200,https://os2.internal:9200")
+    monkeypatch.setenv("REDIS_URL", "redis://cache.internal:6379/0")
+    env_svc_2, _ = build_platform_service_from_env()
+    assert isinstance(env_svc_2.seed_store, OpenSearchSeedAdapter)
+    assert env_svc_2.seed_store.hosts == ["https://os1.internal:9200", "https://os2.internal:9200"]
+    assert isinstance(env_svc_2.graph, NeptuneOpenCypherAdapter)
+    assert isinstance(env_svc_2.playbook_adapter, RedisPlaybookAndWorkingAdapter)
+
+    # Per-port override: ADK_SEED_BACKEND=opensearch + ADK_GRAPH_BACKEND=neptune
+    monkeypatch.delenv("MEMORY_BACKEND", raising=False)
+    monkeypatch.setenv("ADK_REGISTRY_BACKEND", "memory")
+    monkeypatch.setenv("ADK_SEED_BACKEND", "opensearch")
+    monkeypatch.setenv("ADK_GRAPH_BACKEND", "neptune")
+    monkeypatch.setenv("ADK_PLAYBOOK_BACKEND", "memory")
+    env_svc_3, _ = build_platform_service_from_env()
+    assert isinstance(env_svc_3.seed_store, OpenSearchSeedAdapter)
+    assert isinstance(env_svc_3.graph, NeptuneOpenCypherAdapter)
+
+    monkeypatch.setenv("ADK_GRAPH_BACKEND", "unknown_graph_db")
+    with pytest.raises(ValueError, match="Unsupported ADK_GRAPH_BACKEND"):
+        build_platform_service_from_env()
+
+    # 3. Full End-to-End Service Execution over OpenSearchSeedAdapter + NeptuneOpenCypherAdapter
+    class _StatefulOpenSearchIndices:
+        def __init__(self):
+            self.schemas: dict[str, dict] = {}
+
+        async def exists(self, index: str) -> bool:
+            return index in self.schemas
+
+        async def create(self, index: str, body: dict):
+            self.schemas[index] = body
+            return {"acknowledged": True}
+
+    class _StatefulOpenSearchClient:
+        def __init__(self):
+            self.docs: dict[tuple[str, str], dict] = {}
+            self.indices = _StatefulOpenSearchIndices()
+            self.fail_next_bulk = False
+
+        async def exists(self, index: str, id: str) -> bool:
+            return (index, id) in self.docs
+
+        async def get(self, index: str, id: str):
+            return {"_id": id, "_source": dict(self.docs[(index, id)])}
+
+        async def bulk(self, body: list[dict], refresh: str = "wait_for"):
+            if self.fail_next_bulk:
+                self.fail_next_bulk = False
+                return {"errors": True, "items": [{"index": {"error": "circuit_breaking_exception"}}]}
+            for i in range(0, len(body), 2):
+                meta = body[i]["index"]
+                self.docs[(meta["_index"], meta["_id"])] = dict(body[i + 1])
+            return {"errors": False}
+
+        async def update(self, index: str, id: str, body: dict, refresh: str = "wait_for"):
+            rec = self.docs[(index, id)]
+            if "doc" in body:
+                rec.update(body["doc"])
+            elif "script" in body:
+                rec["attempts"] = int(rec.get("attempts", 0)) + 1
+                rec["status"] = "DEAD_LETTER" if rec["attempts"] >= 5 else "RETRY"
+
+        async def delete(self, index: str, id: str, refresh: str = "wait_for"):
+            self.docs.pop((index, id), None)
+
+        async def search(self, index: str, body: dict):
+            filters = body.get("query", {}).get("bool", {}).get("filter", [])
+            matched: list[tuple[str, dict]] = []
+            for (idx, doc_id), src in self.docs.items():
+                if idx != index:
+                    continue
+                ok = True
+                for flt in filters:
+                    if "term" in flt:
+                        k, v = next(iter(flt["term"].items()))
+                        if src.get(k) != v:
+                            ok = False
+                            break
+                    elif "terms" in flt:
+                        k, vals = next(iter(flt["terms"].items()))
+                        field_val = src.get(k)
+                        if isinstance(field_val, list):
+                            if not (set(field_val) & set(vals)):
+                                ok = False
+                                break
+                        elif field_val not in vals:
+                            ok = False
+                            break
+                if ok:
+                    matched.append((doc_id, dict(src)))
+            if body.get("sort"):
+                matched.sort(key=lambda pair: str(pair[1].get("created_at", "")), reverse=True)
+            size = int(body.get("size", 25))
+            return {
+                "hits": {
+                    "hits": [
+                        {"_id": doc_id, "_score": 0.94, "_source": src}
+                        for doc_id, src in matched[:size]
+                    ]
+                }
+            }
+
+        async def delete_by_query(self, index: str, body: dict, refresh: bool = True):
+            res = await self.search(index, {**body, "size": 5000})
+            for h in res["hits"]["hits"]:
+                self.docs.pop((index, h["_id"]), None)
+
+    class _StatefulNeptuneBackend:
+        """Executes NeptuneOpenCypherAdapter's parameterized openCypher queries against in-memory vertices/edges."""
+
+        def __init__(self):
+            self.vertices: dict[tuple[str, str], dict] = {}
+            self.edges: list[dict] = []
+            self.traces: list[dict] = []
+
+        async def run_cypher(self, tenant_id: str, query: str, params: dict):
+            q = " ".join(query.split())
+            if "UNWIND $vertices AS v MERGE (n:Entity" in q:
+                for v in params["vertices"]:
+                    key = (v["tenant_id"], v["vertex_id"])
+                    if key not in self.vertices:
+                        self.vertices[key] = dict(v)
+                    else:
+                        self.vertices[key]["summary"] = v["summary"]
+                        self.vertices[key]["updated_at"] = v["updated_at"]
+                return []
+            if "UNWIND $func_edges AS fe" in q:
+                for fe in params["func_edges"]:
+                    for r in self.edges:
+                        if (
+                            r["tenant_id"] == params["tenant_id"]
+                            and r["source_vertex_id"] == fe["source_vertex_id"]
+                            and r["predicate"] == fe["predicate"]
+                            and r["namespace"] == fe["namespace"]
+                            and r["t_invalid"] == "ACTIVE"
+                            and r["target_vertex_id"] != fe["target_vertex_id"]
+                        ):
+                            r["t_invalid"] = fe["t_valid"]
+                return []
+            if "UNWIND $edges AS e" in q:
+                for e in params["edges"]:
+                    existing = next(
+                        (
+                            r
+                            for r in self.edges
+                            if r["tenant_id"] == params["tenant_id"]
+                            and r["source_vertex_id"] == e["source_vertex_id"]
+                            and r["target_vertex_id"] == e["target_vertex_id"]
+                            and r["predicate"] == e["predicate"]
+                            and r["namespace"] == e["namespace"]
+                            and r["t_invalid"] == "ACTIVE"
+                        ),
+                        None,
+                    )
+                    if existing is None:
+                        self.edges.append({**e, "tenant_id": params["tenant_id"], "t_invalid": "ACTIVE"})
+                    else:
+                        existing["fact_summary"] = e["fact_summary"]
+                return []
+            if "RETURN s.`~id` AS src_id" in q:
+                seed_ids = set(params["seed_ids"])
+                read_ns = set(params["read_ns"])
+                as_of = params["as_of"]
+                rows = []
+                for r in self.edges:
+                    if r["tenant_id"] != params["tenant_id"] or r["namespace"] not in read_ns:
+                        continue
+                    s_v = self.vertices.get((params["tenant_id"], r["source_vertex_id"]))
+                    t_v = self.vertices.get((params["tenant_id"], r["target_vertex_id"]))
+                    if not s_v or not t_v:
+                        continue
+                    if s_v["namespace"] not in read_ns or t_v["namespace"] not in read_ns:
+                        continue
+                    if r["source_vertex_id"] not in seed_ids and r["target_vertex_id"] not in seed_ids:
+                        continue
+                    if not as_of:
+                        if r["t_invalid"] != "ACTIVE":
+                            continue
+                    else:
+                        if not (r["t_valid"] <= as_of and (r["t_invalid"] == "ACTIVE" or r["t_invalid"] > as_of)):
+                            continue
+                    rows.append(
+                        {
+                            "src_id": r["source_vertex_id"],
+                            "src": s_v["canonical_name"],
+                            "src_cls": s_v.get("entity_class", "p:Concept"),
+                            "pred": r["predicate"],
+                            "tgt_id": r["target_vertex_id"],
+                            "tgt": t_v["canonical_name"],
+                            "tgt_cls": t_v.get("entity_class", "p:Concept"),
+                            "summary": r["fact_summary"],
+                            "t_valid": r["t_valid"],
+                            "t_invalid": r["t_invalid"],
+                            "ns": r["namespace"],
+                            "ep_id": r.get("source_episode_id", ""),
+                            "conf": r.get("confidence", 1.0),
+                        }
+                    )
+                return rows[: int(params["limit"])]
+            if "MERGE (run:AgentRun" in q:
+                self.traces.append(dict(params))
+                return []
+            if "DELETE r" in q:
+                ep_ids = set(params["ep_ids"])
+                uid = params["uid"]
+                self.edges = [
+                    r
+                    for r in self.edges
+                    if not (
+                        r["tenant_id"] == params["tenant_id"]
+                        and (r.get("source_episode_id") in ep_ids or r.get("user_id") == uid)
+                    )
+                ]
+                return []
+            if "DETACH DELETE n" in q:
+                connected = {r["source_vertex_id"] for r in self.edges} | {r["target_vertex_id"] for r in self.edges}
+                self.vertices = {
+                    k: v
+                    for k, v in self.vertices.items()
+                    if not (
+                        v["tenant_id"] == params["tenant_id"]
+                        and v["namespace"] == params["user_ns"]
+                        and v["vertex_id"] not in connected
+                    )
+                }
+                return []
+            return []
+
+    reg_mem = InMemoryUnifiedAdapter()
+    os_seed = OpenSearchSeedAdapter(hosts=["https://os.internal:9200"])
+    fake_os_client = _StatefulOpenSearchClient()
+    os_seed._client = fake_os_client
+    await os_seed.ensure_indices(embedding_dim=64)
+    assert set(fake_os_client.indices.schemas.keys()) == {
+        "platform_episodic_memories",
+        "platform_graph_seeds",
+        "platform_harmonic_cues",
+        "platform_graph_outbox",
+    }
+
+    neptune_graph = NeptuneOpenCypherAdapter("https://neptune.internal:8182")
+    fake_neptune = _StatefulNeptuneBackend()
+    neptune_graph._run_cypher = fake_neptune.run_cypher  # type: ignore[method-assign]
+
+    os_extractor = RuleBasedMockExtractorAdapter()
+    os_extractor.add_keyword_rule(
+        "ord-7710 shipped from fc-seattle-01",
+        ExtractionPayload(
+            entities=[
+                ExtractedEntity(canonical_name="ORD-7710", entity_class="CustomerOrder", summary="Order ORD-7710"),
+                ExtractedEntity(canonical_name="FC-Seattle-01", entity_class="FulfillmentCenter", summary="Seattle FC"),
+            ],
+            facts=[
+                ExtractedFact(
+                    source_entity="ORD-7710",
+                    source_class="CustomerOrder",
+                    predicate="FULFILLED_BY",
+                    target_entity="FC-Seattle-01",
+                    target_class="FulfillmentCenter",
+                    fact_summary="ORD-7710 fulfilled by FC-Seattle-01",
+                    valid_from="2026-04-01T00:00:00Z",
+                )
+            ],
+        ),
+    )
+    os_extractor.add_keyword_rule(
+        "ord-7710 rerouted to fc-dallas-03",
+        ExtractionPayload(
+            entities=[
+                ExtractedEntity(canonical_name="ORD-7710", entity_class="CustomerOrder", summary="Order ORD-7710"),
+                ExtractedEntity(canonical_name="FC-Dallas-03", entity_class="FulfillmentCenter", summary="Dallas FC"),
+            ],
+            facts=[
+                ExtractedFact(
+                    source_entity="ORD-7710",
+                    source_class="CustomerOrder",
+                    predicate="FULFILLED_BY",
+                    target_entity="FC-Dallas-03",
+                    target_class="FulfillmentCenter",
+                    fact_summary="ORD-7710 rerouted to FC-Dallas-03",
+                    valid_from="2026-05-01T00:00:00Z",
+                )
+            ],
+        ),
+    )
+
+    aws_service = CompositeMemoryService(
+        registry_adapter=reg_mem,
+        seed_store_adapter=os_seed,
+        graph_adapter=neptune_graph,
+        playbook_adapter=reg_mem,
+        embedding_adapter=embedder,
+        extractor_adapter=os_extractor,
+        sync_outbox_immediately=True,
+    )
+    registrar = PlatformOntologyRegistrar(reg_mem)
+    registrar.register_domain_pack(
+        DomainPackSpec(
+            pack_id="retail_aws@1.0.0",
+            domain_name="retail_aws",
+            version="1.0.0",
+            classes={"CustomerOrder": "Order", "FulfillmentCenter": "Warehouse"},
+            relations={
+                "FULFILLED_BY": RelationRule(
+                    predicate="FULFILLED_BY",
+                    domain="CustomerOrder",
+                    range="FulfillmentCenter",
+                    is_functional=True,
+                )
+            },
+        )
+    )
+    await registrar.register_adk_app(
+        AppMemoryManifest(
+            tenant_id="t_aws",
+            app_name="retail_concierge",
+            governance_tier=GovernanceTier.TIER2_DOMAIN_SHARED,
+            subscribed_domain_packs=["retail_aws@1.0.0"],
+        )
+    )
+
+    def _ev(txt: str) -> Event:
+        return Event(author="user", content=types.Content(role="user", parts=[types.Part.from_text(text=txt)]))
+
+    # Ingest initial order routing + preference into OpenSearch -> Outbox -> Neptune
+    await aws_service.add_events_to_memory(
+        app_name="t_aws:retail_concierge",
+        user_id="maya",
+        events=[
+            _ev("ORD-7710 shipped from FC-Seattle-01."),
+            _ev("I prefer morning delivery windows for grocery orders."),
+        ],
+    )
+    # Ingest functional reroute + preference update (tests OpenSearch batch reconciliation + Neptune t_invalid!)
+    await aws_service.add_events_to_memory(
+        app_name="t_aws:retail_concierge",
+        user_id="maya",
+        events=[
+            _ev("ORD-7710 rerouted to FC-Dallas-03."),
+            _ev("Actually, I no longer want morning delivery windows; I prefer evening delivery windows for grocery orders."),
+        ],
+    )
+
+    # Verify Neptune closed FC-Seattle-01 (`t_invalid = 2026-05-01...`) and activated FC-Dallas-03
+    live_recall = await aws_service.search_memory(
+        app_name="t_aws:retail_concierge",
+        user_id="maya",
+        query="Where is ORD-7710 fulfilled?",
+    )
+    live_text = "\n".join(m.content.parts[0].text for m in live_recall.memories)
+    assert "FC-Dallas-03" in live_text
+    assert "FC-Seattle-01" not in live_text.split("[ACTIVE_ONTOLOGY_GRAPH_FACTS]")[-1].split("\n\n")[0]
+
+    # Historical point-in-time Neptune query (`as_of_iso`) returns FC-Seattle-01
+    hist_recall = await aws_service.search_memory(
+        app_name="t_aws:retail_concierge",
+        user_id="maya",
+        query="Where was ORD-7710 fulfilled?",
+        as_of_iso="2026-04-15T00:00:00Z",
+    )
+    hist_text = "\n".join(m.content.parts[0].text for m in hist_recall.memories)
+    assert "FC-Seattle-01" in hist_text
+
+    # Verify OpenSearch Memory Inspector + Reconciliation (`SUPERSEDED` set on morning preference) + Manual Edit/Delete
+    listed = await aws_service.list_user_memories("t_aws:retail_concierge", "maya")
+    assert len(listed) == 4
+    morning_item = [
+        m
+        for m in listed
+        if m["content_text"] == "I prefer morning delivery windows for grocery orders."
+    ][0]
+    assert morning_item["metadata"].get("reconciled_status") == "SUPERSEDED"
+
+    evening_id = [m for m in listed if "evening delivery" in m["content_text"]][0]["episode_id"]
+    edited = await aws_service.edit_user_memory(
+        "t_aws:retail_concierge",
+        "maya",
+        evening_id,
+        "I prefer Saturday afternoon delivery windows for grocery orders.",
+    )
+    assert edited["status"] == "updated"
+
+    # Cross-tenant isolation check on OpenSearch patch & bulk error propagation
+    rival_ctx = PlatformTenantContext(
+        tenant_id="t_rival",
+        app_name="retail_concierge",
+        user_id="maya",
+        app_private_namespace="app:t_rival:retail_concierge",
+        write_namespace="app:t_rival:retail_concierge",
+        read_namespaces=["app:t_rival:retail_concierge"],
+        tbox=CompiledTBox(),
+    )
+    with pytest.raises(PermissionError):
+        await os_seed.patch_episode_metadata(rival_ctx, evening_id, {"tampered": True})
+
+    fake_os_client.fail_next_bulk = True
+    with pytest.raises(RuntimeError, match="OpenSearch bulk write reported item errors"):
+        await aws_service.add_events_to_memory(
+            app_name="t_aws:retail_concierge",
+            user_id="maya",
+            events=[_ev("Warehouse dock 9 scheduled for maintenance.")],
+        )
+
+    deleted = await aws_service.delete_user_memory("t_aws:retail_concierge", "maya", evening_id)
+    assert deleted["status"] == "deleted"
+
+    purged_ids = await aws_service.purge_user_lineage("t_aws:retail_concierge", "maya")
+    assert len(purged_ids) == 3
+    assert await aws_service.list_user_memories("t_aws:retail_concierge", "maya") == []
+    assert fake_neptune.edges == []
+
 
 
 

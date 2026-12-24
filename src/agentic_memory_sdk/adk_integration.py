@@ -66,6 +66,104 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         """Inspects an ADK app's active TBox and read/write namespaces from the remote Memory Platform."""
         return await self._request("GET", f"/v1/apps/{tenant_id}/{app_name}")
 
+    async def get_platform_topology(self) -> dict[str, Any]:
+        """Inspects active storage adapters per layer, workers, and registered domain packs (`GET /v1/platform/topology`)."""
+        return await self._request("GET", "/v1/platform/topology")
+
+    async def list_registered_apps(self, tenant_id: str | None = None) -> dict[str, Any]:
+        """Lists onboarded agent applications visible to the caller (`GET /v1/apps`)."""
+        qs = f"?tenant_id={tenant_id}" if tenant_id else ""
+        return await self._request("GET", f"/v1/apps{qs}")
+
+    async def inspect_ontology_overflow(self, app_name: str) -> dict[str, Any]:
+        """Inspects the human-review quarantine queue (`Bucket-2`) of novel candidate classes/predicates (`GET /v1/ontology/overflow`)."""
+        from urllib.parse import urlencode
+
+        return await self._request("GET", f"/v1/ontology/overflow?{urlencode({'app_name': app_name})}")
+
+    async def list_graph_facts(
+        self,
+        *,
+        app_name: str,
+        user_id: str = "inspector",
+        query: str = "",
+        as_of_iso: str | None = None,
+        max_hops: int = 2,
+        limit: int = 50,
+        include_historical: bool = False,
+    ) -> dict[str, Any]:
+        """Queries structured Tier-2 Bi-Temporal Knowledge Graph facts (`GET /v1/graph/facts`)."""
+        from urllib.parse import urlencode
+
+        params: dict[str, Any] = {
+            "app_name": app_name,
+            "user_id": user_id,
+            "query": query,
+            "max_hops": max_hops,
+            "limit": limit,
+            "include_historical": str(include_historical).lower(),
+        }
+        if as_of_iso:
+            params["as_of_iso"] = as_of_iso
+        return await self._request("GET", f"/v1/graph/facts?{urlencode(params)}")
+
+    async def invalidate_graph_fact(
+        self,
+        *,
+        app_name: str,
+        source_name: str,
+        predicate: str,
+        target_name: str,
+        user_id: str = "steward",
+        invalidated_at_iso: str | None = None,
+        actor: str = "ontology_steward",
+        reason: str = "Manual steward invalidation",
+    ) -> dict[str, Any]:
+        """Manually closes `t_invalid` on an erroneous or revoked active graph relationship (`POST /v1/graph/facts/invalidate`)."""
+        return await self._request(
+            "POST",
+            "/v1/graph/facts/invalidate",
+            {
+                "app_name": app_name,
+                "user_id": user_id,
+                "source_name": source_name,
+                "predicate": predicate,
+                "target_name": target_name,
+                "invalidated_at_iso": invalidated_at_iso,
+                "actor": actor,
+                "reason": reason,
+            },
+        )
+
+    async def list_playbooks(self, app_name: str, user_id: str = "inspector") -> dict[str, Any]:
+        """Lists active Tier-3 Procedural Playbooks visible to an application (`GET /v1/playbooks`)."""
+        from urllib.parse import urlencode
+
+        return await self._request(
+            "GET", f"/v1/playbooks?{urlencode({'app_name': app_name, 'user_id': user_id})}"
+        )
+
+    async def delete_playbook(
+        self,
+        app_name: str,
+        playbook_id: str,
+        *,
+        user_id: str = "steward",
+        actor: str = "ontology_steward",
+        reason: str = "Manual playbook retirement",
+    ) -> dict[str, Any]:
+        """Retires/deletes a Tier-3 Procedural Playbook (`DELETE /v1/playbooks/{playbook_id}`)."""
+        from urllib.parse import urlencode
+
+        qs = urlencode(
+            {"app_name": app_name, "user_id": user_id, "actor": actor, "reason": reason}
+        )
+        return await self._request("DELETE", f"/v1/playbooks/{playbook_id}?{qs}")
+
+    async def get_outbox_status(self, batch_size: int = 50) -> dict[str, Any]:
+        """Inspects transactional graph outbox status (`GET /v1/outbox/status`, requires global PLATFORM_ADMIN)."""
+        return await self._request("GET", f"/v1/outbox/status?batch_size={batch_size}")
+
     async def add_session_to_memory(self, session: Session) -> None:
         await self.add_events_to_memory(
             app_name=session.app_name,

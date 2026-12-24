@@ -61,7 +61,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
   <header>
     <div>
       <h1>Agentic Composite Memory Console <span class="badge b-blue">v{{VERSION}}</span></h1>
-      <div class="muted">3-Tier Ontology-Grounded Memory Inspector · Revisions · Working Blocks · Governance Steward</div>
+      <div class="muted">3-Tier Ontology-Grounded Memory Inspector · Bi-Temporal Graph · Overflow Queue · Playbooks · <a href="/docs" target="_blank" style="color:var(--accent);">OpenAPI /docs</a></div>
     </div>
     <div class="controls">
       <input id="appName" placeholder="tenant:app_name" value="t1:default_app" />
@@ -73,11 +73,12 @@ CONSOLE_HTML = """<!DOCTYPE html>
 
   <nav>
     <button class="active" onclick="showTab('memories', this)">Memory Inspector</button>
+    <button onclick="showTab('graph', this)">Graph &amp; Playbooks</button>
     <button onclick="showTab('blocks', this)">Working Blocks</button>
     <button onclick="showTab('revisions', this)">Memory Revisions</button>
     <button onclick="showTab('ontology', this)">Ontology Steward</button>
     <button onclick="showTab('documents', this)">Documents &amp; Runbooks</button>
-    <button onclick="showTab('metrics', this)">Metrics &amp; Health</button>
+    <button onclick="showTab('metrics', this)">Metrics &amp; Topology</button>
   </nav>
 
   <main>
@@ -119,19 +120,42 @@ CONSOLE_HTML = """<!DOCTYPE html>
       <div id="revisionsList"></div>
     </section>
 
+    <section id="tab-graph" class="tab">
+      <div class="card row">
+        <div>
+          <strong>Tier-2 Bi-Temporal Knowledge Graph Facts</strong>
+          <div class="muted">Inspect active or historical ontology graph edges and manually invalidate erroneous facts.</div>
+        </div>
+        <div class="controls">
+          <input id="graphQuery" placeholder="Optional entity/fact filter..." />
+          <button onclick="loadGraphAndPlaybooks()">Reload Graph &amp; Playbooks</button>
+        </div>
+      </div>
+      <div id="graphFactsList"></div>
+      <div class="card row" style="margin-top:16px;">
+        <div>
+          <strong>Tier-3 Procedural Playbooks &amp; Registered Apps</strong>
+          <div class="muted">Inspect or retire active SOP playbooks and view onboarded tenant applications.</div>
+        </div>
+      </div>
+      <div id="playbooksList"></div>
+      <div class="card"><strong>Registered Tenant Applications (/v1/apps)</strong><pre id="appsList">[]</pre></div>
+    </section>
+
     <section id="tab-ontology" class="tab">
       <div class="card row">
         <div>
-          <strong>Layer-1 Federated Domain Packs &amp; Overflow Evolution</strong>
-          <div class="muted">Certify Domain Packs or trigger bottom-up ontology evolution from quarantined overflow.</div>
+          <strong>Layer-1 Federated Domain Packs &amp; Overflow Quarantine Queue</strong>
+          <div class="muted">Review quarantined Bucket-2 candidate classes/relations, certify Domain Packs, or promote overflow schemas.</div>
         </div>
         <div class="controls">
-          <button class="sec" onclick="evolveOntology()">Evolve App Ontology</button>
-          <button onclick="loadOntology()">Reload Packs &amp; Audit</button>
+          <button class="sec" onclick="evolveOntology()">Promote Overflow (/v1/ontology/evolve)</button>
+          <button onclick="loadOntology()">Reload Packs, Overflow &amp; Audit</button>
         </div>
       </div>
+      <div class="card"><strong>Quarantined Overflow Queue (/v1/ontology/overflow)</strong><pre id="overflowQueue">{}</pre></div>
       <div id="packsList"></div>
-      <div class="card"><strong>Ontology Audit Log</strong><pre id="auditLog">[]</pre></div>
+      <div class="card"><strong>Ontology Audit Log (/v1/audit/ontology)</strong><pre id="auditLog">[]</pre></div>
     </section>
 
     <section id="tab-documents" class="tab">
@@ -150,6 +174,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
 
     <section id="tab-metrics" class="tab">
       <div class="grid" id="metricsCards"></div>
+      <div class="card" style="margin-top:14px;"><strong>Platform Storage Topology (/v1/platform/topology)</strong><pre id="topologyRaw">{}</pre></div>
       <div class="card" style="margin-top:14px;"><strong>Raw Telemetry (/v1/metrics)</strong><pre id="metricsRaw">{}</pre></div>
     </section>
   </main>
@@ -258,17 +283,58 @@ CONSOLE_HTML = """<!DOCTYPE html>
         : '<div class="card muted">No memory revisions recorded yet.</div>';
     }
     async function loadOntology() {
-      const [pRes, aRes] = await Promise.all([
+      const c = ctx();
+      const [pRes, oRes, aRes] = await Promise.all([
         fetch("/v1/domains/packs", { headers: headers() }),
-        fetch("/v1/ontology/audit", { headers: headers() }),
+        fetch(`/v1/ontology/overflow?app_name=${c.app}`, { headers: headers() }),
+        fetch("/v1/audit/ontology", { headers: headers() }),
       ]);
       const pData = await pRes.json();
+      const oData = await oRes.json();
       const aData = await aRes.json();
       const packs = Object.values(pData.packs || {});
+      document.getElementById("overflowQueue").textContent = JSON.stringify(oData, null, 2);
       document.getElementById("packsList").innerHTML = packs.length
         ? packs.map(p => `<div class="card row"><div><strong>${escapeHtml(p.pack_id)}</strong> ${p.certified ? '<span class="badge b-green">CERTIFIED</span>' : '<span class="badge b-amber">DRAFT</span>'}<div class="muted">Classes: ${Object.keys(p.classes||{}).length} · Relations: ${Object.keys(p.relations||{}).length}</div></div>${!p.certified ? `<button onclick="certifyPack('${p.pack_id}')">Certify Pack</button>` : ''}</div>`).join("")
         : '<div class="card muted">No Domain Packs registered.</div>';
       document.getElementById("auditLog").textContent = JSON.stringify(aData.entries || [], null, 2);
+    }
+    async function loadGraphAndPlaybooks() {
+      const c = ctx();
+      const q = encodeURIComponent((document.getElementById("graphQuery")?.value || "").trim());
+      const [gRes, pbRes, appRes] = await Promise.all([
+        fetch(`/v1/graph/facts?app_name=${c.app}&user_id=${c.user}&query=${q}`, { headers: headers() }),
+        fetch(`/v1/playbooks?app_name=${c.app}&user_id=${c.user}`, { headers: headers() }),
+        fetch("/v1/apps", { headers: headers() }),
+      ]);
+      const gData = await gRes.json();
+      const pbData = await pbRes.json();
+      const appData = await appRes.json();
+      const facts = gData.facts || [];
+      document.getElementById("graphFactsList").innerHTML = facts.length
+        ? facts.map(f => `<div class="card row"><div><span class="badge b-blue">${escapeHtml(f.source_class)}</span> <strong>${escapeHtml(f.source_name)}</strong> &rarr; <span class="badge b-purple">${escapeHtml(f.predicate)}</span> &rarr; <strong>${escapeHtml(f.target_name)}</strong> <span class="badge b-green">${escapeHtml(f.t_invalid)}</span><div class="muted">${escapeHtml(f.fact_summary)} · valid_from=${f.t_valid} · ns=${f.namespace}</div></div>${f.t_invalid === 'ACTIVE' ? `<button class="danger" onclick="invalidateFact(${JSON.stringify(f.source_name)}, ${JSON.stringify(f.predicate)}, ${JSON.stringify(f.target_name)})">Invalidate Fact</button>` : ''}</div>`).join("")
+        : '<div class="card muted">No active graph facts found for this app.</div>';
+      const pbs = pbData.playbooks || [];
+      document.getElementById("playbooksList").innerHTML = pbs.length
+        ? pbs.map(pb => `<div class="card row"><div><strong>${escapeHtml(pb.trigger_intent)}</strong> <span class="badge b-green">uses: ${pb.success_count}</span><div class="muted">${escapeHtml(pb.resolution_summary)} · ns=${pb.namespace}</div></div><button class="danger" onclick="retirePlaybook('${pb.playbook_id}')">Retire SOP</button></div>`).join("")
+        : '<div class="card muted">No procedural playbooks registered for this app.</div>';
+      document.getElementById("appsList").textContent = JSON.stringify(appData.apps || [], null, 2);
+    }
+    async function invalidateFact(src, pred, tgt) {
+      const reason = prompt(`Invalidate active graph fact (${src})-[:${pred}]->(${tgt})? Reason:`, "Manual human steward correction");
+      if (!reason) return;
+      const c = ctx();
+      await fetch("/v1/graph/facts/invalidate", {
+        method: "POST", headers: headers(),
+        body: JSON.stringify({ app_name: c.rawApp, user_id: c.rawUser, source_name: src, predicate: pred, target_name: tgt, actor: "console_steward", reason })
+      });
+      loadGraphAndPlaybooks(); loadRevisions();
+    }
+    async function retirePlaybook(pbId) {
+      if (!confirm("Retire/delete this procedural playbook?")) return;
+      const c = ctx();
+      await fetch(`/v1/playbooks/${pbId}?app_name=${c.app}&user_id=${c.user}&actor=console_steward`, { method: "DELETE", headers: headers() });
+      loadGraphAndPlaybooks(); loadRevisions();
     }
     async function certifyPack(packId) {
       await fetch("/v1/domains/packs/certify", {
@@ -286,12 +352,17 @@ CONSOLE_HTML = """<!DOCTYPE html>
       loadOntology();
     }
     async function loadMetrics() {
-      const res = await fetch("/v1/metrics", { headers: headers() });
-      const data = await res.json();
+      const [mRes, tRes] = await Promise.all([
+        fetch("/v1/metrics", { headers: headers() }),
+        fetch("/v1/platform/topology", { headers: headers() }),
+      ]);
+      const data = await mRes.json();
+      const topo = await tRes.json();
       const counters = data.counters || {};
       document.getElementById("metricsCards").innerHTML = Object.entries(counters).map(([k, v]) =>
         `<div class="card"><div class="muted">${k}</div><div class="kpi">${v}</div></div>`
       ).join("") || '<div class="card muted">No metrics recorded yet.</div>';
+      document.getElementById("topologyRaw").textContent = JSON.stringify(topo, null, 2);
       document.getElementById("metricsRaw").textContent = JSON.stringify(data, null, 2);
     }
     async function ingestDoc() {
@@ -313,7 +384,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
     function escapeHtml(str) {
       return String(str).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
     }
-    function refreshAll() { loadMemories(); loadBlocks(); loadRevisions(); loadOntology(); loadMetrics(); }
+    function refreshAll() { loadMemories(); loadGraphAndPlaybooks(); loadBlocks(); loadRevisions(); loadOntology(); loadMetrics(); }
     refreshAll();
   </script>
 </body>

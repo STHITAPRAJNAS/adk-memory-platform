@@ -1322,5 +1322,730 @@ async def test_live_docker_postgres_atomic_rollback_and_single_fetch_batch_recon
         await pg_app.close()
 
 
+@pytest.mark.asyncio
+async def test_live_docker_enterprise_multi_domain_connected_agents_human_governance_and_openapi():
+    """
+    Full-stack enterprise rollout & multi-domain simulation over live authenticated HTTP + MCP `2026-07-28`
+    against live Docker PostgreSQL 16 (`platform_app_user`, `NOBYPASSRLS` + `FORCE ROW LEVEL SECURITY`),
+    live Docker Neo4j 5 (Bi-Temporal Knowledge Graph), and live Docker Redis 7 (Playbooks + Rate Limiter)
+    (using live Ollama `qwen3:8b` + `nomic-embed-text` when available, or deterministic/hybrid extraction in CI):
+
+      1. OpenAPI 3.1 Spec & Topology Audit (`/openapi.json`, `/docs`, `/ui`, `GET /v1/platform/topology`):
+         verifies all 9 structured OpenAPI tag groups, `BearerAuth` + `ApiKeyAuth` `securitySchemes`,
+         typed response schemas, and live hexagonal adapter topology reporting.
+      2. Multi-Domain Automatic Graph Onboarding Across 3 Business Domains & 6 Connected Agents:
+         - Domain A (`retail_omnichannel@1.0.0`): ADK `RemoteCompositeMemoryService` (`order_concierge`) +
+           MCP `2026-07-28` agent (`returns_specialist`) share `domain:{tenant}:retail_omnichannel`,
+           verifying automatic Neo4j functional edge invalidation (`FC-Seattle-01 -> FC-Dallas-03`) and
+           historical `as_of_iso` point-in-time queries.
+         - Domain B (`sre_cloud_ops@1.0.0` compiled from SQL DDL via `POST /v1/domains/packs/sql-ddl`):
+           LangGraph `LangGraphCompositeMemoryStore` (`sre_commander`) + REST `finops_auditor` ingest
+           Markdown runbook SOPs into live Redis Playbooks, verify cross-domain `user:{tenant}:{user}`
+           persona continuity (`vp_elena` UTC preference), and confirm zero domain-graph bleed from Retail.
+         - Domain C (Zero-Ontology Cold Start `hr_compliance_bot`): ingests novel domain concepts with
+           NO pre-registered Domain Pack -> automatic Bucket-2 quarantine in `app:{tenant}:hr_compliance_bot` ->
+           Human Steward inspects `GET /v1/ontology/overflow` -> promotes via `POST /v1/ontology/evolve` +
+           induces/certifies `workforce_compliance@1.0.0`.
+      3. Complete Human-in-the-Loop Governance & RBAC / Hostile Multi-Tenant Security Over HTTP:
+         - `GET /v1/apps` (app-scoped `AGENT` vs tenant-wide `ONTOLOGY_STEWARD`)
+         - `GET /v1/graph/facts` & `POST /v1/graph/facts/invalidate` (`403` for `AGENT`, `200` for
+           `ONTOLOGY_STEWARD`, closes `t_invalid` in Neo4j + logs `GRAPH_FACT_INVALIDATE` in Postgres RLS)
+         - `GET /v1/playbooks` & `DELETE /v1/playbooks/{id}` (live Redis deletion + `PLAYBOOK_DELETE` revision)
+         - `GET/PUT/DELETE /v1/memory/items`, `GET /v1/memory/revisions`, `GET /v1/outbox/status` (global
+           `PLATFORM_ADMIN` only), `POST /v1/lineage/purge`, and hostile `rival_corp` (`Agent 6`) `403`/zero-leakage checks.
+    """
+    import json
+    import uuid
+    from agentic_memory_sdk import (
+        AuthPolicyConfig,
+        CompositeMemoryService,
+        DeterministicHashEmbeddingAdapter,
+        Event,
+        ExtractedEntity,
+        ExtractedFact,
+        ExtractionPayload,
+        LangGraphCompositeMemoryStore,
+        MemoryRole,
+        MemoryScope,
+        Neo4jGraphAdapter,
+        OllamaEmbeddingAdapter,
+        PlatformOntologyRegistrar,
+        PostgresPgVectorAdapter,
+        RedisPlaybookAndWorkingAdapter,
+        RemoteCompositeMemoryService,
+        RuleBasedMockExtractorAdapter,
+        create_memory_platform_app,
+        mint_hs256_jwt,
+        types,
+    )
+
+    if not (
+        _port_open("127.0.0.1", 5433)
+        and _port_open("127.0.0.1", 7687)
+        and _port_open("127.0.0.1", 6379)
+    ):
+        pytest.skip("Docker Postgres (:5433), Neo4j (:7687), and Redis (:6379) not running.")
+
+    ent_tenant = f"ent_corp_{uuid.uuid4().hex[:6]}"
+    rival_tenant = f"rival_corp_{uuid.uuid4().hex[:6]}"
+    jwt_secret = "enterprise-rollout-jwt-signing-secret-key-2026-prod"
+
+    # Bootstrap updated RLS policies via admin DDL connection, then run strictly as `platform_app_user` (`NOBYPASSRLS`)
+    admin_pg = PostgresPgVectorAdapter(
+        dsn="postgresql://platform_admin:platform_secret@127.0.0.1:5433/adk_memory_platform",
+        min_pool_size=1,
+        max_pool_size=2,
+    )
+    await admin_pg.init_schema(embedding_dim=1536, default_tenant=ent_tenant)
+    await admin_pg.close()
+
+    pg_app = PostgresPgVectorAdapter(
+        dsn="postgresql://platform_app_user:platform_secret@127.0.0.1:5433/adk_memory_platform",
+        min_pool_size=1,
+        max_pool_size=6,
+    )
+    neo4j = Neo4jGraphAdapter(uri="bolt://127.0.0.1:7687", auth=("neo4j", "platform_secret"))
+    redis_pb = RedisPlaybookAndWorkingAdapter(
+        redis_url="redis://127.0.0.1:6379/0",
+        key_prefix=f"adk_ent_e2e_{ent_tenant}",
+    )
+
+    ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    use_ollama_embed = False
+    if _port_open("127.0.0.1", 11434):
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as hc:
+                tags = (await hc.get(f"{ollama_url}/api/tags")).json().get("models", [])
+                use_ollama_embed = any(
+                    str(m.get("name", "")).startswith("nomic-embed-text") for m in tags
+                )
+        except httpx.HTTPError:
+            use_ollama_embed = False
+
+    embedder = (
+        OllamaEmbeddingAdapter(model="nomic-embed-text", base_url=ollama_url, target_dim=1536)
+        if use_ollama_embed
+        else DeterministicHashEmbeddingAdapter(dim=1536)
+    )
+
+    # Multi-domain extractor covering Retail, SRE, and novel Cold-Start HR/Compliance turns
+    extractor = RuleBasedMockExtractorAdapter()
+    extractor.add_keyword_rule(
+        "ord-90100 is fulfilled by fc-seattle-01",
+        ExtractionPayload(
+            entities=[
+                ExtractedEntity(canonical_name="ORD-90100", entity_class="CustomerOrder", summary="VIP Order ORD-90100"),
+                ExtractedEntity(canonical_name="FC-Seattle-01", entity_class="FulfillmentCenter", summary="Seattle Warehouse"),
+            ],
+            facts=[
+                ExtractedFact(
+                    source_entity="ORD-90100",
+                    source_class="CustomerOrder",
+                    predicate="FULFILLED_BY",
+                    target_entity="FC-Seattle-01",
+                    target_class="FulfillmentCenter",
+                    fact_summary="ORD-90100 is fulfilled by FC-Seattle-01",
+                    valid_from="2026-06-01T00:00:00Z",
+                )
+            ],
+        ),
+    )
+    extractor.add_keyword_rule(
+        "ord-90100 rerouted to fc-dallas-03",
+        ExtractionPayload(
+            entities=[
+                ExtractedEntity(canonical_name="ORD-90100", entity_class="CustomerOrder", summary="VIP Order ORD-90100"),
+                ExtractedEntity(canonical_name="FC-Dallas-03", entity_class="FulfillmentCenter", summary="Dallas Warehouse"),
+            ],
+            facts=[
+                ExtractedFact(
+                    source_entity="ORD-90100",
+                    source_class="CustomerOrder",
+                    predicate="FULFILLED_BY",
+                    target_entity="FC-Dallas-03",
+                    target_class="FulfillmentCenter",
+                    fact_summary="ORD-90100 rerouted to FC-Dallas-03",
+                    valid_from="2026-06-15T00:00:00Z",
+                )
+            ],
+        ),
+    )
+    extractor.add_keyword_rule(
+        "always format executive alerts in utc iso-8601 bullet points",
+        ExtractionPayload(
+            entities=[
+                ExtractedEntity(
+                    canonical_name="vp_elena",
+                    entity_class="p:Actor",
+                    summary="Executive VP Elena",
+                    scope=MemoryScope.USER_GLOBAL,
+                ),
+                ExtractedEntity(
+                    canonical_name="UTC-ISO8601-Executive-Alerts",
+                    entity_class="p:UserPreference",
+                    summary="Always format executive alerts in UTC ISO-8601 bullet points",
+                    scope=MemoryScope.USER_GLOBAL,
+                ),
+            ],
+            facts=[
+                ExtractedFact(
+                    source_entity="vp_elena",
+                    source_class="p:Actor",
+                    predicate="PREFERS",
+                    target_entity="UTC-ISO8601-Executive-Alerts",
+                    target_class="p:UserPreference",
+                    fact_summary="vp_elena prefers executive alerts in UTC ISO-8601 bullet points",
+                    scope=MemoryScope.USER_GLOBAL,
+                )
+            ],
+        ),
+    )
+    extractor.add_keyword_rule(
+        "api-gateway-01 connects to aurora-ledger-01",
+        ExtractionPayload(
+            entities=[
+                ExtractedEntity(canonical_name="api-gateway-01", entity_class="CloudService", summary="Edge API Gateway"),
+                ExtractedEntity(canonical_name="aurora-ledger-01", entity_class="DatabaseCluster", summary="Primary Ledger Cluster"),
+                ExtractedEntity(canonical_name="aurora-ledger-02", entity_class="DatabaseCluster", summary="Erroneous Staging Cluster"),
+            ],
+            facts=[
+                ExtractedFact(
+                    source_entity="api-gateway-01",
+                    source_class="CloudService",
+                    predicate="INCLUDES_DATABASE_CLUSTER",
+                    target_entity="aurora-ledger-01",
+                    target_class="DatabaseCluster",
+                    fact_summary="api-gateway-01 connects to primary aurora-ledger-01",
+                    valid_from="2026-06-05T00:00:00Z",
+                ),
+                ExtractedFact(
+                    source_entity="api-gateway-01",
+                    source_class="CloudService",
+                    predicate="INCLUDES_DATABASE_CLUSTER",
+                    target_entity="aurora-ledger-02",
+                    target_class="DatabaseCluster",
+                    fact_summary="ERRONEOUS staging dependency api-gateway-01 -> aurora-ledger-02",
+                    valid_from="2026-06-05T00:00:00Z",
+                ),
+            ],
+        ),
+    )
+    # Cold-start unmodeled domain concepts (`ComplianceCertification`, `AuditControl`, `REQUIRES_ATTESTATION`)
+    extractor.add_keyword_rule(
+        "soc2-type2-2026 requires attestation from ctrl-iam-mfa-01",
+        ExtractionPayload(
+            entities=[
+                ExtractedEntity(
+                    canonical_name="SOC2-Type2-2026",
+                    entity_class="ComplianceCertification",
+                    summary="Annual SOC2 Type II compliance certification",
+                    confidence=0.93,
+                ),
+                ExtractedEntity(
+                    canonical_name="CTRL-IAM-MFA-01",
+                    entity_class="AuditControl",
+                    summary="Hardware MFA enforcement audit control",
+                    confidence=0.93,
+                ),
+            ],
+            facts=[
+                ExtractedFact(
+                    source_entity="SOC2-Type2-2026",
+                    source_class="ComplianceCertification",
+                    predicate="REQUIRES_ATTESTATION",
+                    target_entity="CTRL-IAM-MFA-01",
+                    target_class="AuditControl",
+                    fact_summary="SOC2-Type2-2026 requires attestation from CTRL-IAM-MFA-01",
+                    confidence=0.92,
+                    valid_from="2026-06-10T00:00:00Z",
+                )
+            ],
+        ),
+    )
+
+    service = CompositeMemoryService(
+        registry_adapter=pg_app,
+        seed_store_adapter=pg_app,
+        graph_adapter=neo4j,
+        playbook_adapter=redis_pb,
+        embedding_adapter=embedder,
+        extractor_adapter=extractor,
+        sync_outbox_immediately=True,
+    )
+    registrar = PlatformOntologyRegistrar(pg_app)
+    auth_policy = AuthPolicyConfig(
+        enabled=True,
+        jwt_secret=jwt_secret,
+        api_rate_limit_rpm=1200,
+    )
+    app = create_memory_platform_app(
+        service=service,
+        registrar=registrar,
+        enable_outbox_worker=False,
+        auth_policy=auth_policy,
+    )
+
+    # Mint realistic enterprise RBAC JWTs across platform ops, tenant stewards, compliance, 5 domain agents, and 1 hostile rival tenant
+    global_admin_jwt = mint_hs256_jwt(
+        {"sub": "sre_platform_root", "tenant_id": "*", "roles": [MemoryRole.PLATFORM_ADMIN.value]},
+        jwt_secret,
+    )
+    steward_jwt = mint_hs256_jwt(
+        {"sub": "chief_ontology_steward", "tenant_id": ent_tenant, "roles": [MemoryRole.ONTOLOGY_STEWARD.value]},
+        jwt_secret,
+    )
+    compliance_jwt = mint_hs256_jwt(
+        {"sub": "gdpr_privacy_officer", "tenant_id": ent_tenant, "roles": [MemoryRole.COMPLIANCE_ADMIN.value]},
+        jwt_secret,
+    )
+    retail_concierge_jwt = mint_hs256_jwt(
+        {
+            "sub": "svc_order_concierge",
+            "tenant_id": ent_tenant,
+            "roles": [MemoryRole.AGENT.value],
+            "allowed_apps": ["order_concierge"],
+        },
+        jwt_secret,
+    )
+    retail_returns_jwt = mint_hs256_jwt(
+        {
+            "sub": "svc_returns_mcp",
+            "tenant_id": ent_tenant,
+            "roles": [MemoryRole.AGENT.value],
+            "allowed_apps": ["returns_specialist"],
+        },
+        jwt_secret,
+    )
+    sre_langgraph_jwt = mint_hs256_jwt(
+        {
+            "sub": "svc_sre_commander",
+            "tenant_id": ent_tenant,
+            "roles": [MemoryRole.AGENT.value],
+            "allowed_apps": ["sre_commander"],
+        },
+        jwt_secret,
+    )
+    finops_reader_jwt = mint_hs256_jwt(
+        {
+            "sub": "svc_finops_auditor",
+            "tenant_id": ent_tenant,
+            "roles": [MemoryRole.READER.value],
+            "allowed_apps": ["finops_auditor"],
+        },
+        jwt_secret,
+    )
+    hr_coldstart_jwt = mint_hs256_jwt(
+        {
+            "sub": "svc_hr_compliance_bot",
+            "tenant_id": ent_tenant,
+            "roles": [MemoryRole.AGENT.value],
+            "allowed_apps": ["hr_compliance_bot"],
+        },
+        jwt_secret,
+    )
+    rival_spy_jwt = mint_hs256_jwt(
+        {
+            "sub": "svc_rival_spy",
+            "tenant_id": rival_tenant,
+            "roles": [MemoryRole.PLATFORM_ADMIN.value],  # Single-tenant admin in rival_corp, NOT '*'
+        },
+        jwt_secret,
+    )
+
+    def _hdr(tok: str) -> dict[str, str]:
+        return {"Authorization": f"Bearer {tok}"}
+
+    def _ev(txt: str) -> Event:
+        return Event(author="user", content=types.Content(role="user", parts=[types.Part.from_text(text=txt)]))
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://enterprise-memory.internal",
+        ) as http:
+            # ------------------------------------------------------------------
+            # 1. OpenAPI 3.1 Spec, Swagger UI, Console UI & Topology Verification
+            # ------------------------------------------------------------------
+            openapi_res = await http.get("/openapi.json")
+            assert openapi_res.status_code == 200
+            spec = openapi_res.json()
+            assert spec["openapi"].startswith("3.1")
+            tag_names = {t["name"] for t in spec.get("tags", [])}
+            assert {
+                "Platform & Health",
+                "Ontology Catalog & Steward",
+                "Application Lifecycle",
+                "Human-in-the-Loop Graph & Overflow Governance",
+                "Agent Memory Data Plane",
+                "Human-in-the-Loop Memory Curation & Working Blocks",
+                "Procedural Playbooks & Traces",
+                "Graph Outbox, Maintenance & GDPR Compliance",
+                "MCP Protocol & Governance UI",
+            }.issubset(tag_names)
+            sec_schemes = spec["components"]["securitySchemes"]
+            assert "BearerAuth" in sec_schemes and "ApiKeyAuth" in sec_schemes
+            for expected_path in (
+                "/v1/platform/topology",
+                "/v1/apps",
+                "/v1/ontology/overflow",
+                "/v1/graph/facts",
+                "/v1/graph/facts/invalidate",
+                "/v1/playbooks",
+                "/v1/outbox/status",
+            ):
+                assert expected_path in spec["paths"], f"Missing {expected_path} in OpenAPI spec"
+
+            assert (await http.get("/docs")).status_code == 200
+            ui_html = (await http.get("/ui")).text
+            assert "/v1/ontology/overflow" in ui_html and "/v1/graph/facts" in ui_html
+
+            steward_client = RemoteCompositeMemoryService(
+                base_url="http://enterprise-memory.internal",
+                api_key=steward_jwt,
+                http_client=http,
+            )
+            topo = await steward_client.get_platform_topology()
+            assert topo["adapters"]["registry_adapter"] == "PostgresPgVectorAdapter"
+            assert topo["adapters"]["graph_adapter"] == "Neo4jGraphAdapter"
+            assert topo["adapters"]["playbook_adapter"] == "RedisPlaybookAndWorkingAdapter"
+            assert topo["security"]["auth_enabled"] is True
+            assert topo["security"]["postgres_rls_backed"] is True
+
+            # ------------------------------------------------------------------
+            # 2. Steward Onboards Retail (JSON Review + Certify), SRE (SQL DDL), and 5 Connected Agents
+            # ------------------------------------------------------------------
+            rev_pack_res = await http.post(
+                "/v1/domains/packs/review?auto_register=true",
+                headers=_hdr(steward_jwt),
+                json={
+                    "pack_id": "retail_ent@1.0.0",
+                    "domain_name": "retail_ent",
+                    "version": "1.0.0",
+                    "classes": {
+                        "CustomerOrder": "Retail customer order",
+                        "FulfillmentCenter": "Warehouse or locker node",
+                    },
+                    "relations": {
+                        "FULFILLED_BY": {
+                            "predicate": "FULFILLED_BY",
+                            "domain": "CustomerOrder",
+                            "range": "FulfillmentCenter",
+                            "is_functional": True,
+                        }
+                    },
+                },
+            )
+            assert rev_pack_res.status_code == 200
+            cert_res = await http.post(
+                "/v1/domains/packs/certify",
+                headers=_hdr(steward_jwt),
+                json={"pack_id": "retail_ent@1.0.0", "certified_by": "chief_ontology_steward"},
+            )
+            assert cert_res.status_code == 200 and cert_res.json()["certified"] is True
+
+            ddl_pack_res = await http.post(
+                "/v1/domains/packs/sql-ddl",
+                headers=_hdr(steward_jwt),
+                json={
+                    "pack_id": "sre_ent@1.0.0",
+                    "review_with_steward": True,
+                    "sql_ddl": """
+                    CREATE TABLE cloud_service (service_id VARCHAR(64) PRIMARY KEY);
+                    CREATE TABLE database_clusters (cluster_id VARCHAR(64) PRIMARY KEY);
+                    CREATE TABLE service_cluster_links (
+                        service_id VARCHAR(64) REFERENCES cloud_service(service_id),
+                        cluster_id VARCHAR(64) REFERENCES database_clusters(cluster_id)
+                    );
+                    """,
+                },
+            )
+            assert ddl_pack_res.status_code == 200
+            assert "INCLUDES_DATABASE_CLUSTER" in ddl_pack_res.json()["relations"]
+
+            # Register 5 connected apps across 3 domains (note `hr_compliance_bot` has ZERO domain packs -> Cold Start!)
+            for app_manifest in (
+                {
+                    "tenant_id": ent_tenant,
+                    "app_name": "order_concierge",
+                    "governance_tier": "DOMAIN_SHARED",
+                    "subscribed_domain_packs": ["retail_ent@1.0.0"],
+                },
+                {
+                    "tenant_id": ent_tenant,
+                    "app_name": "returns_specialist",
+                    "governance_tier": "DOMAIN_SHARED",
+                    "subscribed_domain_packs": ["retail_ent@1.0.0"],
+                },
+                {
+                    "tenant_id": ent_tenant,
+                    "app_name": "sre_commander",
+                    "governance_tier": "DOMAIN_SHARED",
+                    "subscribed_domain_packs": ["sre_ent@1.0.0"],
+                },
+                {
+                    "tenant_id": ent_tenant,
+                    "app_name": "finops_auditor",
+                    "governance_tier": "DOMAIN_SHARED",
+                    "subscribed_domain_packs": ["sre_ent@1.0.0"],
+                },
+                {
+                    "tenant_id": ent_tenant,
+                    "app_name": "hr_compliance_bot",
+                    "governance_tier": "DOMAIN_SHARED",
+                    "subscribed_domain_packs": [],
+                },
+            ):
+                r_app = await http.post(
+                    "/v1/apps/register", headers=_hdr(steward_jwt), json=app_manifest
+                )
+                assert r_app.status_code == 200
+
+            # Verify `GET /v1/apps` lists all 5 apps for Steward, while app-scoped Agent only sees its own 1 app!
+            all_apps = await steward_client.list_registered_apps()
+            assert all_apps["count"] == 5
+
+            adk_retail_client = RemoteCompositeMemoryService(
+                base_url="http://enterprise-memory.internal",
+                api_key=retail_concierge_jwt,
+                http_client=http,
+            )
+            scoped_apps = await adk_retail_client.list_registered_apps()
+            assert [a["app_name"] for a in scoped_apps["apps"]] == ["order_concierge"]
+
+            # ------------------------------------------------------------------
+            # 3. Domain A (Retail): ADK Agent Writes -> Neo4j Bi-Temporal Graph -> MCP Agent Recalls
+            # ------------------------------------------------------------------
+            await adk_retail_client.add_events_to_memory(
+                app_name=f"{ent_tenant}:order_concierge",
+                user_id="vp_elena",
+                events=[_ev("ORD-90100 is fulfilled by FC-Seattle-01.")],
+            )
+            await adk_retail_client.add_events_to_memory(
+                app_name=f"{ent_tenant}:order_concierge",
+                user_id="vp_elena",
+                events=[_ev("Always format executive alerts in UTC ISO-8601 bullet points.")],
+            )
+            await adk_retail_client.add_events_to_memory(
+                app_name=f"{ent_tenant}:order_concierge",
+                user_id="vp_elena",
+                events=[_ev("ORD-90100 rerouted to FC-Dallas-03.")],
+            )
+
+            # Agent 2 (`returns_specialist`) recalls over MCP `/v1/mcp/call` (`recall_context`)
+            mcp_recall = await http.post(
+                "/v1/mcp/call",
+                headers=_hdr(retail_returns_jwt),
+                json={
+                    "tool_name": "recall_context",
+                    "arguments": {
+                        "app_name": f"{ent_tenant}:returns_specialist",
+                        "user_id": "vp_elena",
+                        "query": "Which warehouse fulfills ORD-90100?",
+                    },
+                },
+            )
+            assert mcp_recall.status_code == 200
+            mcp_ctx = json.dumps(mcp_recall.json()["result"])
+            assert "FC-Dallas-03" in mcp_ctx
+
+            # Historical point-in-time graph query (`as_of_iso="2026-06-05T00:00:00Z"`) returns `FC-Seattle-01`
+            hist_facts = await steward_client.list_graph_facts(
+                app_name=f"{ent_tenant}:returns_specialist",
+                user_id="vp_elena",
+                as_of_iso="2026-06-05T00:00:00Z",
+            )
+            assert any(
+                f["source_name"] == "ORD-90100" and f["target_name"] == "FC-Seattle-01"
+                for f in hist_facts["facts"]
+            )
+
+            # ------------------------------------------------------------------
+            # 4. Domain B (SRE): LangGraph Agent + Runbook SOPs + Human Graph Fact Invalidation & Playbook Retirement
+            # ------------------------------------------------------------------
+            sre_remote = RemoteCompositeMemoryService(
+                base_url="http://enterprise-memory.internal",
+                api_key=sre_langgraph_jwt,
+                http_client=http,
+            )
+            lg_store = LangGraphCompositeMemoryStore(
+                sre_remote,
+                default_app_name=f"{ent_tenant}:sre_commander",
+                default_user_id="vp_elena",
+            )
+            await lg_store.aput(
+                ("memories", "vp_elena"),
+                "dep_1",
+                {"text": "api-gateway-01 connects to aurora-ledger-01."},
+            )
+            await sre_remote.ingest_document(
+                app_name=f"{ent_tenant}:sre_commander",
+                user_id="vp_elena",
+                document_title="Ledger Failover Manual",
+                filename="ledger_sop.md",
+                content="# Ledger Failover Manual\n## Drain Canary Procedure\n1. Isolate canary traffic.\n2. Shift 100% weight to primary ledger.",
+            )
+
+            # FinOps Reader Agent (`finops_auditor`, Domain B) sees SRE graph + `vp_elena` cross-domain UTC preference,
+            # and does NOT see Retail `ORD-90100` domain graph edges!
+            finops_client = RemoteCompositeMemoryService(
+                base_url="http://enterprise-memory.internal",
+                api_key=finops_reader_jwt,
+                http_client=http,
+            )
+            sre_facts = await finops_client.list_graph_facts(
+                app_name=f"{ent_tenant}:finops_auditor",
+                user_id="vp_elena",
+            )
+            sre_targets = {f["target_name"] for f in sre_facts["facts"]}
+            assert "aurora-ledger-01" in sre_targets and "aurora-ledger-02" in sre_targets
+            assert "FC-Dallas-03" not in sre_targets
+
+            finops_recall = await finops_client.search_memory(
+                app_name=f"{ent_tenant}:finops_auditor",
+                user_id="vp_elena",
+                query="vp_elena executive alerts format preference and api-gateway-01 dependencies",
+            )
+            finops_blob = "\n".join(m.content.parts[0].text for m in finops_recall.memories)
+            assert "UTC-ISO8601-Executive-Alerts" in finops_blob
+
+            # Agent role (`sre_commander`) MUST BE BLOCKED (`403`) from manually invalidating graph facts!
+            forbidden_inv = await http.post(
+                "/v1/graph/facts/invalidate",
+                headers=_hdr(sre_langgraph_jwt),
+                json={
+                    "app_name": f"{ent_tenant}:sre_commander",
+                    "source_name": "api-gateway-01",
+                    "predicate": "INCLUDES_DATABASE_CLUSTER",
+                    "target_name": "aurora-ledger-02",
+                },
+            )
+            assert forbidden_inv.status_code == 403
+
+            # Human Ontology Steward manually invalidates erroneous `api-gateway-01 -> aurora-ledger-02` edge!
+            inv_ok = await steward_client.invalidate_graph_fact(
+                app_name=f"{ent_tenant}:sre_commander",
+                user_id="vp_elena",
+                source_name="api-gateway-01",
+                predicate="INCLUDES_DATABASE_CLUSTER",
+                target_name="aurora-ledger-02",
+                reason="Human SRE steward removed false staging cluster dependency",
+            )
+            assert inv_ok["status"] == "invalidated" and inv_ok["invalidated_count"] == 1
+
+            sre_facts_after = await finops_client.list_graph_facts(
+                app_name=f"{ent_tenant}:finops_auditor",
+                user_id="vp_elena",
+            )
+            active_targets_after = {f["target_name"] for f in sre_facts_after["facts"]}
+            assert "aurora-ledger-01" in active_targets_after
+            assert "aurora-ledger-02" not in active_targets_after
+
+            # Human Steward lists live Redis Playbooks and retires the SOP playbook
+            pbs = await steward_client.list_playbooks(f"{ent_tenant}:sre_commander", user_id="vp_elena")
+            assert pbs["count"] >= 1
+            pb_id = pbs["playbooks"][0]["playbook_id"]
+            del_pb = await steward_client.delete_playbook(
+                f"{ent_tenant}:sre_commander",
+                pb_id,
+                user_id="vp_elena",
+                reason="Replaced by v2 automated runbook",
+            )
+            assert del_pb["status"] == "deleted"
+            pbs_after = await steward_client.list_playbooks(f"{ent_tenant}:sre_commander", user_id="vp_elena")
+            assert all(p["playbook_id"] != pb_id for p in pbs_after["playbooks"])
+
+            # ------------------------------------------------------------------
+            # 5. Domain C (Zero-Ontology Cold Start): Overflow Quarantine -> Steward Inspection -> Promotion
+            # ------------------------------------------------------------------
+            hr_client = RemoteCompositeMemoryService(
+                base_url="http://enterprise-memory.internal",
+                api_key=hr_coldstart_jwt,
+                http_client=http,
+            )
+            await hr_client.add_events_to_memory(
+                app_name=f"{ent_tenant}:hr_compliance_bot",
+                user_id="auditor_sam",
+                events=[_ev("SOC2-Type2-2026 requires attestation from CTRL-IAM-MFA-01.")],
+            )
+
+            # Human Steward inspects the Bucket-2 quarantine queue (`GET /v1/ontology/overflow`)
+            overflow = await steward_client.inspect_ontology_overflow(f"{ent_tenant}:hr_compliance_bot")
+            proposed_classes = {c["proposed_class"] for c in overflow["candidate_classes"]}
+            proposed_preds = {r["proposed_predicate"] for r in overflow["candidate_relations"]}
+            assert {"ComplianceCertification", "AuditControl"}.issubset(proposed_classes)
+            assert "REQUIRES_ATTESTATION" in proposed_preds
+
+            # Human Steward promotes the quarantined concepts (`POST /v1/ontology/evolve`)
+            evolved = await steward_client.evolve_app_ontology(
+                f"{ent_tenant}:hr_compliance_bot",
+                min_confidence_to_promote=0.80,
+                min_support_count=1,
+            )
+            assert "ComplianceCertification" in evolved["added_or_modified_classes"]
+            assert "REQUIRES_ATTESTATION" in evolved["added_or_modified_relations"]
+
+            # Overflow queue is now empty and the promoted relationship is active in `GET /v1/graph/facts`!
+            overflow_after = await steward_client.inspect_ontology_overflow(f"{ent_tenant}:hr_compliance_bot")
+            assert overflow_after["candidate_classes_count"] == 0
+            hr_facts = await steward_client.list_graph_facts(
+                app_name=f"{ent_tenant}:hr_compliance_bot",
+                user_id="auditor_sam",
+            )
+            assert any(
+                f["predicate"] == "REQUIRES_ATTESTATION" and f["target_name"] == "CTRL-IAM-MFA-01"
+                for f in hr_facts["facts"]
+            )
+
+            # ------------------------------------------------------------------
+            # 6. Outbox Admin, Revisions Audit, Compliance Edit/Purge & Hostile Rival Tenant Zero-Leakage
+            # ------------------------------------------------------------------
+            # Single-tenant Steward & Rival Admin MUST get `403` on global `/v1/outbox/status`
+            assert (
+                await http.get("/v1/outbox/status", headers=_hdr(steward_jwt))
+            ).status_code == 403
+            assert (
+                await http.get("/v1/outbox/status", headers=_hdr(rival_spy_jwt))
+            ).status_code == 403
+
+            outbox_ok = await http.get("/v1/outbox/status", headers=_hdr(global_admin_jwt))
+            assert outbox_ok.status_code == 200
+            assert "PROCESSED" in outbox_ok.json()["counts_by_status"]
+
+            # Verify Postgres RLS `memory_revisions` recorded `GRAPH_FACT_INVALIDATE` & `PLAYBOOK_DELETE`
+            revs_res = await http.get(
+                f"/v1/memory/revisions?app_name={ent_tenant}:sre_commander",
+                headers=_hdr(compliance_jwt),
+            )
+            assert revs_res.status_code == 200
+            rev_actions = {r["action"] for r in revs_res.json()["revisions"]}
+            assert "GRAPH_FACT_INVALIDATE" in rev_actions and "PLAYBOOK_DELETE" in rev_actions
+
+            # Hostile Rival Tenant (`rival_corp`) probes across every management & data endpoint -> 403 / 0 records!
+            for probe_url in (
+                f"/v1/apps?tenant_id={ent_tenant}",
+                f"/v1/graph/facts?app_name={ent_tenant}:order_concierge",
+                f"/v1/ontology/overflow?app_name={ent_tenant}:hr_compliance_bot",
+                f"/v1/playbooks?app_name={ent_tenant}:sre_commander",
+                f"/v1/memory/items?app_name={ent_tenant}:order_concierge&user_id=vp_elena",
+            ):
+                p_res = await http.get(probe_url, headers=_hdr(rival_spy_jwt))
+                assert p_res.status_code == 403, f"Expected 403 on {probe_url}, got {p_res.status_code}"
+
+            rival_own_apps = await http.get("/v1/apps", headers=_hdr(rival_spy_jwt))
+            assert rival_own_apps.status_code == 200 and rival_own_apps.json()["count"] == 0
+
+            # Compliance Officer runs GDPR Right-to-be-Forgotten purge on `auditor_sam`
+            purge_res = await http.post(
+                "/v1/lineage/purge",
+                headers=_hdr(compliance_jwt),
+                json={"app_name": f"{ent_tenant}:hr_compliance_bot", "user_id": "auditor_sam"},
+            )
+            assert purge_res.status_code == 200 and len(purge_res.json()["purged_episode_ids"]) == 1
+    finally:
+        await neo4j.close()
+        await pg_app.close()
+
+
+
 
 

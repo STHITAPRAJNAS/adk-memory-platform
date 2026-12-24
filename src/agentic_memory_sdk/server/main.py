@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
 from ..adapters import (
     InMemoryUnifiedAdapter,
     Neo4jGraphAdapter,
+    NeptuneOpenCypherAdapter,
+    OpenSearchSeedAdapter,
     PostgresGraphAdapter,
     PostgresPgVectorAdapter,
     PostgresPlaybookAdapter,
@@ -14,6 +17,7 @@ from ..adapters import (
     RedisPlaybookAndWorkingAdapter,
     RedisRegistryAdapter,
 )
+from ..auth import AwsIamDatabaseAuthProvider
 from ..governance import PlatformOntologyRegistrar
 from ..llm_extractors import (
     BedrockEmbeddingAdapter,
@@ -180,18 +184,104 @@ def build_default_rule_extractor() -> RuleBasedMockExtractorAdapter:
     return extractor
 
 
+def _resolve_neptune_adapter_from_env() -> NeptuneOpenCypherAdapter:
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    endpoints_json = os.environ.get("NEPTUNE_ENDPOINTS_JSON", "").strip()
+    single_ep = os.environ.get("NEPTUNE_ENDPOINT", "").strip()
+    endpoints: dict[str, str] | str
+    if endpoints_json:
+        parsed = json.loads(endpoints_json)
+        if not isinstance(parsed, dict) or not parsed:
+            raise ValueError(
+                "NEPTUNE_ENDPOINTS_JSON must be a non-empty JSON object mapping tenant_id (or 'default') -> endpoint URL."
+            )
+        endpoints = {str(k): str(v) for k, v in parsed.items()}
+    elif single_ep:
+        endpoints = single_ep
+    else:
+        raise ValueError(
+            "Amazon Neptune backend selected, but neither `NEPTUNE_ENDPOINT` nor `NEPTUNE_ENDPOINTS_JSON` is set."
+        )
+
+    use_iam = os.environ.get("NEPTUNE_AWS_IAM_AUTH", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    aws_auth = (
+        AwsIamDatabaseAuthProvider(
+            region=region,
+            service="neptune-db",
+            assume_role_arn=os.environ.get("AWS_ASSUME_ROLE_ARN") or None,
+        )
+        if use_iam
+        else None
+    )
+    return NeptuneOpenCypherAdapter(
+        endpoint_by_tenant=endpoints,
+        region=region,
+        aws_auth_provider=aws_auth,
+    )
+
+
+def _resolve_opensearch_adapter_from_env() -> OpenSearchSeedAdapter:
+    raw_hosts = os.environ.get("OPENSEARCH_HOSTS", "").strip()
+    if not raw_hosts:
+        raise ValueError(
+            "OpenSearch seed backend selected, but `OPENSEARCH_HOSTS` (comma-separated URLs) is not set."
+        )
+    hosts = [h.strip() for h in raw_hosts.split(",") if h.strip()]
+    use_ssl = os.environ.get("OPENSEARCH_USE_SSL", "true").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+    )
+    os_user = os.environ.get("OPENSEARCH_USER", "").strip()
+    os_pass = os.environ.get("OPENSEARCH_PASSWORD", "")
+    http_auth = (os_user, os_pass) if os_user else None
+
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    use_iam = os.environ.get("OPENSEARCH_AWS_IAM_AUTH", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    aws_service = os.environ.get("OPENSEARCH_AWS_SERVICE", "es").strip() or "es"
+    aws_auth = (
+        AwsIamDatabaseAuthProvider(
+            region=region,
+            service=aws_service,
+            assume_role_arn=os.environ.get("AWS_ASSUME_ROLE_ARN") or None,
+        )
+        if use_iam
+        else None
+    )
+    return OpenSearchSeedAdapter(
+        hosts=hosts,
+        http_auth=http_auth,
+        use_ssl=use_ssl,
+        aws_auth_provider=aws_auth,
+        aws_region=region,
+        aws_service=aws_service,
+    )
+
+
 def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformOntologyRegistrar]:
     """
     Builds `CompositeMemoryService` from environment variables.
     Supports either a high-level stack preset (`MEMORY_BACKEND`):
-      - `MEMORY_BACKEND=docker`        -> Postgres Seed + Neo4j Graph + Redis Playbook
-      - `MEMORY_BACKEND=postgres_only` -> Pure PostgreSQL (`PostgresUnifiedAdapter`)
-      - `MEMORY_BACKEND=redis_only`    -> Pure Redis (`RedisUnifiedAdapter`)
-      - `MEMORY_BACKEND=memory`        -> Zero-dependency `InMemoryUnifiedAdapter`
+      - `MEMORY_BACKEND=docker`             -> Postgres Seed + Neo4j Graph + Redis Playbook
+      - `MEMORY_BACKEND=postgres_neptune`   -> Postgres (pgvector + RLS) + Amazon Neptune (+ optional Redis or Postgres Playbook)
+        (alias: `aws_neptune`)
+      - `MEMORY_BACKEND=opensearch_neptune` -> Postgres Registry + OpenSearch Seed + Amazon Neptune Graph (+ Redis/Postgres Playbook)
+        (alias: `aws_opensearch_neptune`)
+      - `MEMORY_BACKEND=postgres_only`      -> Pure PostgreSQL (`PostgresUnifiedAdapter`)
+      - `MEMORY_BACKEND=redis_only`         -> Pure Redis (`RedisUnifiedAdapter`)
+      - `MEMORY_BACKEND=memory`             -> Zero-dependency `InMemoryUnifiedAdapter`
     OR independent per-port backend selection:
       - `ADK_REGISTRY_BACKEND=postgres|redis|memory`
-      - `ADK_SEED_BACKEND=postgres|redis|memory`
-      - `ADK_GRAPH_BACKEND=neo4j|postgres|redis|memory`
+      - `ADK_SEED_BACKEND=postgres|opensearch|redis|memory`
+      - `ADK_GRAPH_BACKEND=neo4j|neptune|postgres|redis|memory`
       - `ADK_PLAYBOOK_BACKEND=redis|postgres|memory`
     """
     backend = os.environ.get("MEMORY_BACKEND", "docker").lower()
@@ -307,36 +397,74 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
         graph_type = os.environ.get("ADK_GRAPH_BACKEND", "neo4j").lower()
         pb_type = os.environ.get("ADK_PLAYBOOK_BACKEND", "postgres").lower()
 
-        registry_adapter = (
-            PostgresPgVectorAdapter(dsn=os.environ.get("POSTGRES_REGISTRY_DSN", pg_dsn))
-            if reg_type == "postgres"
-            else RedisRegistryAdapter(redis_url=os.environ.get("REDIS_REGISTRY_URL", redis_url))
-            if reg_type == "redis"
-            else mem_fallback
-        )
-        seed_adapter = (
-            PostgresPgVectorAdapter(dsn=os.environ.get("POSTGRES_SEED_DSN", pg_dsn))
-            if seed_type == "postgres"
-            else RedisEpisodicAndSeedAdapter(redis_url=os.environ.get("REDIS_SEED_URL", redis_url))
-            if seed_type == "redis"
-            else mem_fallback
-        )
-        graph_adapter = (
-            Neo4jGraphAdapter(uri=neo4j_uri, auth=(neo4j_user, neo4j_password))
-            if graph_type == "neo4j"
-            else PostgresGraphAdapter(dsn=os.environ.get("POSTGRES_GRAPH_DSN", pg_dsn))
-            if graph_type == "postgres"
-            else RedisGraphAdapter(redis_url=os.environ.get("REDIS_GRAPH_URL", redis_url))
-            if graph_type == "redis"
-            else mem_fallback
-        )
-        playbook_adapter = (
-            PostgresPlaybookAdapter(dsn=os.environ.get("POSTGRES_PLAYBOOK_DSN", pg_dsn))
-            if pb_type == "postgres"
-            else RedisPlaybookAndWorkingAdapter(redis_url=os.environ.get("REDIS_PLAYBOOK_URL", redis_url))
-            if pb_type == "redis"
-            else mem_fallback
-        )
+        if reg_type == "postgres":
+            registry_adapter = PostgresPgVectorAdapter(
+                dsn=os.environ.get("POSTGRES_REGISTRY_DSN", pg_dsn)
+            )
+        elif reg_type == "redis":
+            registry_adapter = RedisRegistryAdapter(
+                redis_url=os.environ.get("REDIS_REGISTRY_URL", redis_url)
+            )
+        elif reg_type == "memory":
+            registry_adapter = mem_fallback
+        else:
+            raise ValueError(
+                f"Unsupported ADK_REGISTRY_BACKEND='{reg_type}'. Choose from: postgres, redis, memory."
+            )
+
+        if seed_type == "postgres":
+            seed_adapter = PostgresPgVectorAdapter(
+                dsn=os.environ.get("POSTGRES_SEED_DSN", pg_dsn)
+            )
+        elif seed_type == "opensearch":
+            seed_adapter = _resolve_opensearch_adapter_from_env()
+        elif seed_type == "redis":
+            seed_adapter = RedisEpisodicAndSeedAdapter(
+                redis_url=os.environ.get("REDIS_SEED_URL", redis_url)
+            )
+        elif seed_type == "memory":
+            seed_adapter = mem_fallback
+        else:
+            raise ValueError(
+                f"Unsupported ADK_SEED_BACKEND='{seed_type}'. Choose from: postgres, opensearch, redis, memory."
+            )
+
+        if graph_type == "neo4j":
+            graph_adapter = Neo4jGraphAdapter(
+                uri=neo4j_uri, auth=(neo4j_user, neo4j_password)
+            )
+        elif graph_type == "neptune":
+            graph_adapter = _resolve_neptune_adapter_from_env()
+        elif graph_type == "postgres":
+            graph_adapter = PostgresGraphAdapter(
+                dsn=os.environ.get("POSTGRES_GRAPH_DSN", pg_dsn)
+            )
+        elif graph_type == "redis":
+            graph_adapter = RedisGraphAdapter(
+                redis_url=os.environ.get("REDIS_GRAPH_URL", redis_url)
+            )
+        elif graph_type == "memory":
+            graph_adapter = mem_fallback
+        else:
+            raise ValueError(
+                f"Unsupported ADK_GRAPH_BACKEND='{graph_type}'. Choose from: neo4j, neptune, postgres, redis, memory."
+            )
+
+        if pb_type == "postgres":
+            playbook_adapter = PostgresPlaybookAdapter(
+                dsn=os.environ.get("POSTGRES_PLAYBOOK_DSN", pg_dsn)
+            )
+        elif pb_type == "redis":
+            playbook_adapter = RedisPlaybookAndWorkingAdapter(
+                redis_url=os.environ.get("REDIS_PLAYBOOK_URL", redis_url)
+            )
+        elif pb_type == "memory":
+            playbook_adapter = mem_fallback
+        else:
+            raise ValueError(
+                f"Unsupported ADK_PLAYBOOK_BACKEND='{pb_type}'. Choose from: redis, postgres, memory."
+            )
+
         service = CompositeMemoryService(
             registry_adapter=registry_adapter,
             seed_store_adapter=seed_adapter,
@@ -347,6 +475,49 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
             sync_outbox_immediately=True,
         )
         registrar = PlatformOntologyRegistrar(registry_adapter)
+    elif backend in ("postgres_neptune", "aws_neptune"):
+        neptune_adapter = _resolve_neptune_adapter_from_env()
+        explicit_redis = os.environ.get("REDIS_URL")
+        pg_adapter = PostgresPgVectorAdapter(dsn=pg_dsn, min_pool_size=2, max_pool_size=15)
+        playbook_adapter = (
+            RedisPlaybookAndWorkingAdapter(redis_url=explicit_redis)
+            if explicit_redis
+            else PostgresPlaybookAdapter(dsn=pg_dsn)
+        )
+        service = CompositeMemoryService(
+            registry_adapter=pg_adapter,
+            seed_store_adapter=pg_adapter,
+            graph_adapter=neptune_adapter,
+            embedding_adapter=embedder,
+            extractor_adapter=extractor,
+            playbook_adapter=playbook_adapter,
+            sync_outbox_immediately=True,
+        )
+        registrar = PlatformOntologyRegistrar(pg_adapter)
+    elif backend in ("opensearch_neptune", "aws_opensearch_neptune"):
+        os_adapter = _resolve_opensearch_adapter_from_env()
+        neptune_adapter = _resolve_neptune_adapter_from_env()
+        explicit_redis = os.environ.get("REDIS_URL")
+        pg_reg = PostgresPgVectorAdapter(
+            dsn=os.environ.get("POSTGRES_REGISTRY_DSN", pg_dsn),
+            min_pool_size=1,
+            max_pool_size=8,
+        )
+        playbook_adapter = (
+            RedisPlaybookAndWorkingAdapter(redis_url=explicit_redis)
+            if explicit_redis
+            else PostgresPlaybookAdapter(dsn=os.environ.get("POSTGRES_PLAYBOOK_DSN", pg_dsn))
+        )
+        service = CompositeMemoryService(
+            registry_adapter=pg_reg,
+            seed_store_adapter=os_adapter,
+            graph_adapter=neptune_adapter,
+            embedding_adapter=embedder,
+            extractor_adapter=extractor,
+            playbook_adapter=playbook_adapter,
+            sync_outbox_immediately=True,
+        )
+        registrar = PlatformOntologyRegistrar(pg_reg)
     elif backend == "postgres_only":
         service = CompositeMemoryService.from_postgres_stack(
             dsn=pg_dsn, embedding_adapter=embedder, extractor_adapter=extractor
@@ -373,7 +544,7 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
             sync_outbox_immediately=True,
         )
         registrar = PlatformOntologyRegistrar(pg_adapter)
-    else:
+    elif backend == "memory":
         mem = InMemoryUnifiedAdapter()
         service = CompositeMemoryService(
             registry_adapter=mem,
@@ -385,6 +556,11 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
             sync_outbox_immediately=True,
         )
         registrar = PlatformOntologyRegistrar(mem)
+    else:
+        raise ValueError(
+            f"Unsupported MEMORY_BACKEND='{backend}'. Choose from: docker, postgres_neptune, "
+            "aws_neptune, opensearch_neptune, aws_opensearch_neptune, postgres_only, redis_only, memory."
+        )
 
     if ollama_json_fn is not None:
         service.policy_llm_fn = ollama_json_fn

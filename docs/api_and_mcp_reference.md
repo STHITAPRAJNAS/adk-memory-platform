@@ -316,6 +316,20 @@ Executes a cascading GDPR / CCPA Right-to-be-Forgotten lineage deletion across E
 
 ---
 
+### 3.4 Human-in-the-Loop Platform, Graph, Overflow, Playbook & Outbox Governance (OpenAPI 3.1)
+
+The platform exposes a typed **OpenAPI 3.1 specification** at `GET /openapi.json` (with interactive Swagger UI at `GET /docs`, ReDoc at `GET /redoc`, `BearerAuth` + `ApiKeyAuth` `securitySchemes`, and 9 structured tag groups) covering every human-steward and platform-admin lifecycle operation:
+
+- **`GET /v1/platform/topology`** (`client.get_platform_topology()`): Inspects live hexagonal adapters (`registry_adapter`, `seed_store_adapter`, `graph_adapter`, `playbook_adapter`, `embedding_adapter`, `extractor_adapter`), background worker flags, and PostgreSQL RLS status.
+- **`GET /v1/apps`** (`client.list_registered_apps(tenant_id=None)`): Lists all registered agent applications (`AppMemoryManifest` / compiled TBox counts) scoped to the authenticated caller's tenant.
+- **`GET /v1/ontology/overflow?app_name=...`** (`client.inspect_ontology_overflow(app_name)`): Returns the human-steward quarantine queue (`Bucket-2` in `app:{tenant}:{app}`) of novel `[ProposedClass]` entities and `[ProposedPredicate]` relations with support counts and sample facts prior to `POST /v1/ontology/evolve`.
+- **`GET /v1/graph/facts?app_name=...&user_id=...&query=...&as_of_iso=...&include_historical=false`** (`client.list_graph_facts(...)`): Queries structured `GraphFactReadResult` triples across active or historical bi-temporal graph edges.
+- **`POST /v1/graph/facts/invalidate`** (`client.invalidate_graph_fact(...)`, requires `ontology_steward`): Manually closes `t_invalid` on an erroneous or revoked active graph edge `(source_name, predicate, target_name)` across Neo4j, Amazon Neptune, PostgreSQL, or In-Memory and logs an immutable `GRAPH_FACT_INVALIDATE` revision.
+- **`GET /v1/playbooks?app_name=...`** & **`DELETE /v1/playbooks/{playbook_id}?app_name=...`** (`client.list_playbooks(...)`, `client.delete_playbook(...)`, `DELETE` requires `ontology_steward`): Lists active Tier-3 Procedural Playbook SOPs and retires outdated playbooks (logging a `PLAYBOOK_DELETE` revision).
+- **`GET /v1/outbox/status`** & **`POST /v1/outbox/flush`** (`client.get_outbox_status()`, requires global `platform_admin` with `tenant_id="*"`): Inspects `PENDING` / `RETRY` / `DEAD_LETTER` ACID graph outbox counts and flushes pending relays.
+
+---
+
 ## 4. Model Context Protocol (MCP) Reference (`2026-07-28` & `2025-11-25`)
 
 Our MCP server (`create_mcp_server` in [`mcp_server.py`](../src/agentic_memory_sdk/server/mcp_server.py)) is built on `mcp >= 2.3.0` and implements the latest **MCP `2026-07-28`** specification as well as **`2025-11-25`**, **`2025-06-18`**, and **`2025-03-26`**:

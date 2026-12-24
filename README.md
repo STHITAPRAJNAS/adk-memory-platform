@@ -11,6 +11,7 @@ A lightweight-first, **Dual-Fidelity Conversational & Composite Memory SDK** for
 ## Documentation Hub (`docs/`)
 
 - **[Documentation Index](./docs/README.md)**
+- **[Enterprise Adoption & Step-by-Step Multi-Domain Rollout Guide (Infra, BYOA/RBAC, Auto-Graph & Human Steward APIs)](./docs/enterprise_adoption_and_rollout_guide.md)**
 - **[Domain Pack Authoring & Ontology Engineering Guide (6 Creation Methods + Retail & Payment Processing Blueprints)](./docs/domain_pack_authoring_guide.md)**
 - **[Enterprise Best Practices & Production Go-Live Guide](./docs/best_practices_guide.md)**
 - **[Architecture, 3-Layer Ontology & 3-Tier Context Graph Guide](./docs/architecture_and_ontology_guide.md)**
@@ -91,9 +92,9 @@ from agentic_memory_sdk import CompositeMemoryService, RemoteCompositeMemoryServ
    - `ExtractionMode.HOT`: Immediate LLM/rule ontology extraction on every turn.
    - `ExtractionMode.SLEEP_TIME`: Sub-10ms raw episodic write on the hot path, with background batch ontology extraction, session compaction (`[AUTO_SESSION_SUMMARY]`), and Layer-3 Entity Dossier synthesis (`[Dossier: ...]`) during `run_memory_maintenance()`.
 
-4. **Independent Per-Port or Single-Stack Database Adapters + Cloud Auth**:
-   - Run **100% on PostgreSQL** (`CompositeMemoryService.from_postgres_stack`), **100% on Redis** (`CompositeMemoryService.from_redis_stack`), or **Mix-and-Match** per port (`PostgreSQL + Neo4j/Neptune + Redis`).
-   - Built-in **Enterprise Cloud DB Auth** (`AwsIamDatabaseAuthProvider` for RDS/Aurora/Neptune/ElastiCache + STS `AssumeRole`, `GcpCloudSqlIamAuthProvider`, `AzureEntraDatabaseAuthProvider`, `VaultOrSecretManagerAuthProvider`, and `EnterpriseTlsConfig` mTLS).
+4. **Independent Per-Port or Readymade Stack Database Adapters + Cloud Auth**:
+   - Run **100% on PostgreSQL** (`CompositeMemoryService.from_postgres_stack` / `MEMORY_BACKEND=postgres_only`), **100% on Redis** (`CompositeMemoryService.from_redis_stack` / `MEMORY_BACKEND=redis_only`), **PostgreSQL + `pgvector` + Amazon Neptune** (`CompositeMemoryService.from_postgres_neptune_stack` / `MEMORY_BACKEND=postgres_neptune`), **PostgreSQL + Amazon OpenSearch + Amazon Neptune** (`CompositeMemoryService.from_opensearch_neptune_stack` / `MEMORY_BACKEND=opensearch_neptune`), or **Mix-and-Match** per port (`ADK_REGISTRY_BACKEND`, `ADK_SEED_BACKEND=postgres|opensearch|redis|memory`, `ADK_GRAPH_BACKEND=neo4j|neptune|postgres|redis|memory`, `ADK_PLAYBOOK_BACKEND`).
+   - Built-in **Enterprise Cloud DB Auth** (`AwsIamDatabaseAuthProvider` for RDS/Aurora/Neptune/OpenSearch/ElastiCache + STS `AssumeRole`, `GcpCloudSqlIamAuthProvider`, `AzureEntraDatabaseAuthProvider`, `VaultOrSecretManagerAuthProvider`, and `EnterpriseTlsConfig` mTLS).
 
 5. **Multi-Provider LLM & Embedding Adapters**:
    - Google **Gemini**, **Amazon Bedrock** (Converse API + Titan/Cohere Embeddings), **OpenAI / Azure OpenAI / vLLM**, **Ollama**, and local **SentenceTransformers**.
@@ -277,7 +278,7 @@ finally:
 
 | Platform Capability | In-Process SDK (`CompositeMemoryService` / `Registrar`) | FastAPI REST (`api.py`) & `RemoteCompositeMemoryService` | MCP Server Tool / Resource (`mcp_server.py`) |
 | :--- | :--- | :--- | :--- |
-| **Health & Governance Inspection** | `service.circuit_breaker`, `registry.resolve_context` | `GET /health`, `GET /healthz`, `GET /v1/apps/{tenant}/{app}` | Tool: `inspect_platform_governance`<br>Resource: `memory://governance/health` |
+| **Health, Topology & Governance Inspection** | `service.get_platform_topology`, `registry.resolve_context` | `GET /health`, `GET /healthz`, `GET /v1/platform/topology`, `GET /v1/apps`, `GET /v1/apps/{tenant}/{app}`, `GET /openapi.json`, `GET /docs` | Tool: `inspect_platform_governance`<br>Resource: `memory://governance/health` |
 | **List / Register Domain Pack (JSON, `.ttl`, SQL DDL, Ossie YAML)** | `registrar.register_domain_pack`, `DomainPackLoader.from_sql_ddl` / `from_ossie_yaml` | `GET /v1/domains/packs`, `POST /v1/domains/packs`, `POST /v1/domains/packs/turtle`, `POST /v1/domains/packs/sql-ddl`, `POST /v1/domains/packs/ossie` | Tool: `register_domain_pack`<br>Resource: `memory://domains/packs` |
 | **Cold-Start Autonomous Domain Induction** | `service.induce_domain_pack(...)` | `POST /v1/domains/packs/induce` | Tool: `induce_domain_pack` |
 | **Certify Domain Pack (`certified=True`)** | `registrar.certify_domain_pack(pack_id)` | `POST /v1/domains/packs/certify` | Tool: `certify_domain_pack` |
@@ -286,10 +287,9 @@ finally:
 | **Ingest Turns (Hot-Path, Sleep-Time, Topical Segmentation, or Atomic Facts)** | `service.add_events_to_memory(..., extraction_mode=..., segment_topically=..., extract_atomic_facts=...)` | `POST /v1/memory/events` | Tool: `commit_episode` / `ingest_memory` |
 | **Ingest Hierarchical Documents & Runbook SOPs** | `service.ingest_document(..., content=..., filename=...)` | `POST /v1/memory/documents` | Tool: `ingest_document` |
 | **3-Tier Harmonic Recall + Iterative Policy + Point-in-Time** | `service.search_memory` / `search_memory_with_trace(..., query_mode=..., retrieval_strategy=..., decompose_query=..., enable_relevance_filter=...)` | `POST /v1/memory/search` | Tool: `recall_context`<br>Prompt: `memory_grounded_assistant` |
-| **Record Tier-3 Reasoning Trace** | `service.record_decision_trace(...)` | `POST /v1/traces` | Tool: `record_decision_trace` |
-| **Register / Reinforce Tier-3 Playbook** | `service.register_playbook(...)` | `POST /v1/playbooks/register` | Tool: `register_playbook` |
-| **Bottom-Up Ontology Auto-Evolution** | `service.evolve_app_ontology_from_overflow(...)` | `POST /v1/ontology/evolve` | Tool: `evolve_app_ontology` |
-| **Sleep-Time Maintenance & Dossiers** | `service.run_memory_maintenance(...)` | `POST /v1/maintenance/run` | Tool: `run_memory_maintenance` |
+| **Record Trace & Curate Tier-3 Playbooks** | `service.record_decision_trace` / `register_playbook` / `list_playbooks` / `delete_playbook` | `POST /v1/traces`, `GET /v1/playbooks`, `POST /v1/playbooks/register`, `DELETE /v1/playbooks/{playbook_id}` | Tools: `record_decision_trace`, `register_playbook` |
+| **Human-in-the-Loop Graph & Overflow Governance** | `service.inspect_app_ontology_overflow` / `evolve_app_ontology_from_overflow` / `query_graph_facts` / `invalidate_graph_fact` | `GET /v1/ontology/overflow`, `POST /v1/ontology/evolve`, `GET /v1/graph/facts`, `POST /v1/graph/facts/invalidate` | Tool: `evolve_app_ontology` |
+| **Sleep-Time Maintenance, Outbox & Dossiers** | `service.run_memory_maintenance` / `get_outbox_status` / `process_outbox_batch` | `POST /v1/maintenance/run`, `GET /v1/outbox/status`, `POST /v1/outbox/flush` | Tool: `run_memory_maintenance` |
 | **Ontology Audit Provenance Log** | `registrar.audit_log` | `GET /v1/audit/ontology` | Resource: `memory://audit/ontology` |
 | **Inspect / Edit / Delete Memories** | `service.list_user_memories(...)` / `edit_user_memory(...)` | `GET/PUT/DELETE /v1/memory/items` | Tool: `list_user_memories` |
 | **Immutable Memory Revisions** | `service.async_get_memory_revisions(...)` | `GET /v1/memory/revisions` | Tool: `get_memory_revisions` |
@@ -309,10 +309,10 @@ You can test the full multi-backend platform locally using the included [`docker
 # 1. Start PostgreSQL 16 (pgvector + RLS), Neo4j 5, and Redis 7
 docker compose up -d --wait
 
-# 2. Run the standalone unit & statistical regression test suite (27 tests)
+# 2. Run the standalone unit & statistical regression test suite (28 tests)
 uv run --extra dev pytest tests/test_composite_memory_platform.py tests/test_benchmark_stats.py -v
 
-# 3. Run the live Docker + Multi-Agent Google ADK A2A + Ollama qwen3:8b + Postgres ACID Rollback E2E suite (5 tests)
+# 3. Run the live Docker + Multi-Domain Connected Agents + Human Governance + OpenAPI + Ollama qwen3:8b E2E suite (6 tests)
 uv run --extra all --extra dev pytest tests/test_a2a_docker_e2e.py -v -s
 
 # 4. Run the 4-Agent Omnichannel Retail Suite & 3 Consumption Patterns (SDK, FastAPI, MCP) Demo
