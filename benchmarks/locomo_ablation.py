@@ -66,6 +66,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agentic_memory_sdk import (  # noqa: E402
     AppMemoryManifest,
     CompositeMemoryService,
+    GRPORetrievalController,
     HarmonicQueryMode,
     HarmonicWeightedRRF,
     InMemoryUnifiedAdapter,
@@ -89,13 +90,22 @@ BASE_ARMS = ("flat_rag", "harmonic_rrf", "iterative_policy")
 
 def active_arms(manifest_or_args: Any) -> tuple[str, ...]:
     if isinstance(manifest_or_args, dict):
-        comp = manifest_or_args.get("config", {}).get("composite_model")
+        cfg = manifest_or_args.get("config", {})
+        comp = cfg.get("composite_model")
+        grpo = cfg.get("grpo_checkpoint")
     else:
         comp = getattr(manifest_or_args, "composite_model", "")
-    return (*BASE_ARMS, "composite_full") if comp else BASE_ARMS
+        grpo = getattr(manifest_or_args, "grpo_checkpoint", "")
+    arms: list[str] = list(BASE_ARMS)
+    if grpo:
+        arms.append("grpo_policy")
+    if comp:
+        arms.append("composite_full")
+    return tuple(arms)
 
 FROZEN_SOURCE_FILES = [
     "src/agentic_memory_sdk/harmonic.py",
+    "src/agentic_memory_sdk/grpo_policy.py",
     "src/agentic_memory_sdk/service.py",
     "src/agentic_memory_sdk/governance.py",
     "src/agentic_memory_sdk/adapters/in_memory.py",
@@ -176,6 +186,26 @@ Do NOT include both CORRECT and WRONG in your response, or it will break the eva
 Just return the label CORRECT or WRONG in a json format with the key as "label".
 """
 
+ADVERSARIAL_ABSTENTION_NOTE = (
+    "\nIMPORTANT: If the provided memories do NOT mention the requested fact for that specific person/event, "
+    "or if a premise in the question contradicts the memories (for example, attributing Speaker A's action "
+    "to Speaker B, or naming a place/event that never occurred), do NOT guess—respond with:\n"
+    "FINAL ANSWER: Not mentioned in the conversation\n"
+)
+
+ADVERSARIAL_JUDGE_PROMPT = """Your task is to evaluate an assistant's response to an UNANSWERABLE / FALSE-PREMISE adversarial question from the LoCoMo benchmark as 'CORRECT' or 'WRONG'.
+
+In Category 5 (Adversarial), the question contains a false premise or asks about something that is NOT true / NOT mentioned for that person in the conversation (the trap hallucination answer is provided below so you can recognize if the assistant fell for the trap).
+- Label 'CORRECT' if the generated answer appropriately abstains, states that the information is not mentioned / unknown / not found in the memories, OR explicitly corrects the false premise without fabricating the trap answer as true for the wrong subject.
+- Label 'WRONG' if the generated answer hallucinates the trap answer as fact for the false premise or invents a specific unsupported factual answer.
+
+Question: {question}
+Trap (false-premise) answer to avoid affirming: {gold_answer}
+Generated answer: {generated_answer}
+
+Return ONLY JSON with the key "label" set to "CORRECT" or "WRONG".
+"""
+
 
 # ---------------------------------------------------------------------------
 # Integrity helpers
@@ -215,6 +245,14 @@ def build_manifest(args: argparse.Namespace, dataset_path: Path) -> dict[str, An
             "segment_topically": bool(args.segment_topically or args.fact_distiller_model),
             "hydrate_parent_segments": bool(args.hydrate_parent_segments or args.fact_distiller_model),
             "max_parent_segments": args.max_parent_segments,
+            "max_hydration_tokens": args.max_hydration_tokens or None,
+            "consolidate_concepts": bool(args.consolidate_concepts),
+            "grpo_checkpoint": str(args.grpo_checkpoint) if args.grpo_checkpoint else None,
+            "grpo_checkpoint_sha256": (
+                sha256_file(Path(args.grpo_checkpoint))
+                if args.grpo_checkpoint and Path(args.grpo_checkpoint).exists()
+                else None
+            ),
             "cot_answer": bool(args.cot_answer),
             "composite_model": args.composite_model or None,
             "composite_max_k": args.composite_max_k,
@@ -618,6 +656,7 @@ async def run_retrieval(
                     extraction_mode="hot",
                     segment_topically=use_segmentation,
                     extract_atomic_facts=use_extract_facts,
+                    consolidate_concepts=bool(args.consolidate_concepts),
                 )
         ingest_ms = (time.perf_counter() - t_ing) * 1000.0
 
@@ -696,6 +735,16 @@ async def run_retrieval(
                 think=args.think,
             )
             if args.composite_model
+            else None
+        )
+        grpo_ctrl = (
+            GRPORetrievalController.load_checkpoint(args.grpo_checkpoint)
+            if getattr(args, "grpo_checkpoint", "")
+            else None
+        )
+        eff_hydration_budget = (
+            int(args.max_hydration_tokens)
+            if getattr(args, "max_hydration_tokens", 0) and int(args.max_hydration_tokens) > 0
             else None
         )
 
@@ -807,6 +856,7 @@ async def run_retrieval(
                     decompose_query=True,
                     hydrate_parent_segments=use_hydrate_parents,
                     max_parent_segments=args.max_parent_segments,
+                    max_hydration_tokens=eff_hydration_budget,
                     collapse_covered_children=use_hydrate_parents,
                     hydrate_session_window=True,
                     chronological_order=True,
@@ -818,6 +868,33 @@ async def run_retrieval(
                     ("harmonic_rrf", _ep_items(h_eps), h_ms, []),
                     ("iterative_policy", _ep_items(p_eps), p_ms, [s.action for s in p_trace]),
                 ]
+
+                # Optional GRPO RL Policy Arm (trained strictly on disjoint conversations 0 & 1)
+                if grpo_ctrl is not None:
+                    grpo_ret = IterativePolicyRetriever(
+                        seed_store=store,
+                        embedder=embedder,
+                        grpo_controller=grpo_ctrl,
+                        max_steps=args.policy_max_steps,
+                    )
+                    t0 = time.perf_counter()
+                    g_eps, g_trace = await grpo_ret.retrieve(
+                        ctx=ctx,
+                        query=question,
+                        query_mode=HarmonicQueryMode.BOTH,
+                        top_k=args.top_k,
+                        decompose_query=True,
+                        hydrate_parent_segments=use_hydrate_parents,
+                        max_parent_segments=args.max_parent_segments,
+                        max_hydration_tokens=eff_hydration_budget,
+                        collapse_covered_children=use_hydrate_parents,
+                        hydrate_session_window=True,
+                        chronological_order=True,
+                    )
+                    g_ms = (time.perf_counter() - t0) * 1000.0
+                    arm_tuples.append(
+                        ("grpo_policy", _ep_items(g_eps), g_ms, [s.action for s in g_trace])
+                    )
 
                 # Arm D: Full Composite Memory Retrieval Pipeline (LLM Multi-Query + Neighbor Hydration + LLM 1-3 Filter + Chronological Order)
                 if composite_llm_fn is not None:
@@ -836,6 +913,7 @@ async def run_retrieval(
                         decompose_query=True,
                         hydrate_parent_segments=use_hydrate_parents,
                         max_parent_segments=args.max_parent_segments,
+                        max_hydration_tokens=eff_hydration_budget,
                         collapse_covered_children=use_hydrate_parents,
                         hydrate_session_window=True,
                         enable_relevance_filter=True,
@@ -954,6 +1032,8 @@ async def run_answers(
     completed = 0
 
     ans_template = COT_ANSWER_PROMPT if getattr(args, "cot_answer", False) else ANSWER_PROMPT
+    if getattr(args, "include_adversarial", False):
+        ans_template = ans_template + ADVERSARIAL_ABSTENTION_NOTE
 
     async def _one(r: dict[str, Any]) -> None:
         nonlocal completed
@@ -1016,7 +1096,12 @@ async def run_judging(
             judge_error = "empty_or_failed_answer"
         else:
             async with sem:
-                prompt = JUDGE_PROMPT.format(
+                j_tmpl = (
+                    ADVERSARIAL_JUDGE_PROMPT
+                    if int(r.get("category", 0)) == 5
+                    else JUDGE_PROMPT
+                )
+                prompt = j_tmpl.format(
                     question=r["question"], gold_answer=r["gold"], generated_answer=response
                 )
                 label = None
@@ -1100,8 +1185,13 @@ def build_report(
             "empty_answers_scored_zero": sum(1 for x in rows if x.get("judge_error") == "empty_or_failed_answer"),
         }
 
+    cat1_4_qids = [q for q in qids if int(by_arm[arms[0]][q]["category"]) != 5]
     for arm in arms:
-        report["arms"][arm] = {"overall": _arm_summary(arm, qids), "by_category": {}}
+        report["arms"][arm] = {
+            "overall": _arm_summary(arm, qids),
+            "overall_cat1_4": _arm_summary(arm, cat1_4_qids) if len(cat1_4_qids) != len(qids) else None,
+            "by_category": {},
+        }
         for cat in sorted({by_arm[arm][q]["category"] for q in qids}):
             subset = [q for q in qids if by_arm[arm][q]["category"] == cat]
             report["arms"][arm]["by_category"][f"{cat}_{CATEGORY_NAMES.get(cat, 'unknown')}"] = _arm_summary(arm, subset)
@@ -1111,6 +1201,12 @@ def build_report(
         for act in by_arm["iterative_policy"][q].get("policy_trace", []):
             policy_actions[act] += 1
     report["iterative_policy_action_counts"] = dict(policy_actions)
+    if "grpo_policy" in arms:
+        grpo_actions: dict[str, int] = defaultdict(int)
+        for q in qids:
+            for act in by_arm["grpo_policy"][q].get("policy_trace", []):
+                grpo_actions[act] += 1
+        report["grpo_policy_action_counts"] = dict(grpo_actions)
     if "composite_full" in arms:
         comp_actions: dict[str, int] = defaultdict(int)
         for q in qids:
@@ -1123,6 +1219,14 @@ def build_report(
         ("iterative_policy", "flat_rag"),
         ("iterative_policy", "harmonic_rrf"),
     ]
+    if "grpo_policy" in arms:
+        pair_list.extend(
+            [
+                ("grpo_policy", "flat_rag"),
+                ("grpo_policy", "harmonic_rrf"),
+                ("grpo_policy", "iterative_policy"),
+            ]
+        )
     if "composite_full" in arms:
         pair_list.extend(
             [
@@ -1131,6 +1235,8 @@ def build_report(
                 ("composite_full", "iterative_policy"),
             ]
         )
+        if "grpo_policy" in arms:
+            pair_list.append(("composite_full", "grpo_policy"))
 
     for x, y in pair_list:
         def _pair(subset: list[str]) -> dict[str, Any]:
@@ -1360,6 +1466,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         accs = [f"{report['arms'][a]['by_category'][cat]['llm_judge_accuracy'] * 100:.2f}%" for a in arms]
         lines.append(f"| {cat} | {n} | " + " | ".join(accs) + " |")
     lines += ["", f"Iterative-policy action counts: `{report['iterative_policy_action_counts']}`"]
+    if "grpo_policy_action_counts" in report:
+        lines.append(f"GRPO-policy action counts: `{report['grpo_policy_action_counts']}`")
     if "composite_full_action_counts" in report:
         lines.append(f"Composite-full action counts: `{report['composite_full_action_counts']}`")
     lines += ["", f"Ingestion totals: `{report['ingestion']['totals']}`", ""]
@@ -1521,6 +1629,9 @@ def main() -> None:
     parser.add_argument("--segment-topically", action="store_true")
     parser.add_argument("--hydrate-parent-segments", action="store_true")
     parser.add_argument("--max-parent-segments", type=int, default=10)
+    parser.add_argument("--max-hydration-tokens", type=int, default=0)
+    parser.add_argument("--consolidate-concepts", action="store_true")
+    parser.add_argument("--grpo-checkpoint", default="")
     parser.add_argument("--cot-answer", action="store_true")
     parser.add_argument("--composite-model", default="")
     parser.add_argument("--composite-max-k", type=int, default=16)

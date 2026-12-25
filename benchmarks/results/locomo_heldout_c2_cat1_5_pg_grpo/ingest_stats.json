@@ -1,0 +1,20 @@
+[
+  {
+    "conversation": 2,
+    "backend": "postgres",
+    "sessions_ingested": 32,
+    "reconciliation_db_fetches": 32,
+    "reconciliation_ms_total": 471.62,
+    "atomic_commit_ms_total": 27044.94,
+    "turns_in_dataset": 663,
+    "episodes_stored": 1423,
+    "raw_turns_stored": 663,
+    "parent_segments_stored": 129,
+    "atomic_facts_stored": 631,
+    "turns_dropped_by_reconciliation_noop": 0,
+    "episodes_superseded_by_reconciliation": 8,
+    "episodes_marked_ephemeral": 0,
+    "cue_anchors_indexed": 3480,
+    "ingest_ms": 32147.7
+  }
+]

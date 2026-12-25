@@ -15,6 +15,12 @@ from .redis_unified import (
     RedisRegistryAdapter,
     RedisUnifiedAdapter,
 )
+from .session_stores import (
+    InMemorySessionStoreAdapter,
+    PostgresSessionStoreAdapter,
+    RedisSessionStoreAdapter,
+    StaleSessionRevisionError,
+)
 
 # Explicit Hexagonal Per-Layer Adapter Aliases (Episodic, Semantic, Graph)
 PostgresEpisodicAdapter = PostgresPgVectorAdapter
@@ -50,4 +56,8 @@ __all__ = [
     "RedisGraphAdapter",
     "RedisPlaybookAndWorkingAdapter",
     "RedisUnifiedAdapter",
+    "InMemorySessionStoreAdapter",
+    "PostgresSessionStoreAdapter",
+    "RedisSessionStoreAdapter",
+    "StaleSessionRevisionError",
 ]

@@ -107,7 +107,7 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                         "embedding": knn_vec_field,
                         "created_at": {"type": "date"},
                         "expires_at": {"type": "keyword"},
-                        "metadata": {"type": "object", "enabled": True},
+                        "metadata": {"type": "object", "enabled": False},
                     }
                 },
             },
@@ -150,8 +150,10 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                         "outbox_id": {"type": "keyword"},
                         "tenant_id": {"type": "keyword"},
                         "operation_type": {"type": "keyword"},
+                        "payload": {"type": "object", "enabled": False},
                         "status": {"type": "keyword"},
                         "attempts": {"type": "integer"},
+                        "last_error": {"type": "text"},
                         "created_at": {"type": "date"},
                         "processed_at": {"type": "date"},
                     }
@@ -182,15 +184,16 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         similarity_threshold: float = 0.91,
     ) -> str | None:
         client = self._get_client()
+        security_filter = [
+            {"term": {"tenant_id": ctx.tenant_id}},
+            {"terms": {"namespace": ctx.read_namespaces}},
+            {"term": {"entity_class": entity_class}},
+        ]
         query_body = {
             "size": 1,
             "query": {
                 "bool": {
-                    "filter": [
-                        {"term": {"tenant_id": ctx.tenant_id}},
-                        {"terms": {"namespace": ctx.read_namespaces}},
-                        {"term": {"entity_class": entity_class}},
-                    ],
+                    "filter": security_filter,
                     "should": [
                         {"term": {"canonical_name.keyword": canonical_name}},
                         {
@@ -198,6 +201,7 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                                 "embedding": {
                                     "vector": embedding,
                                     "k": 3,
+                                    "filter": {"bool": {"filter": security_filter}},
                                 }
                             }
                         },
@@ -307,6 +311,7 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                                 "embedding": {
                                     "vector": query_embedding,
                                     "k": limit * 2,
+                                    "filter": {"bool": {"filter": security_filter}},
                                 }
                             }
                         },
@@ -330,21 +335,23 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         limit: int = 4,
     ) -> list[EpisodicRecord]:
         client = self._get_client()
+        security_filter = [
+            {"term": {"tenant_id": ctx.tenant_id}},
+            {"term": {"app_name": ctx.app_name}},
+            {"term": {"user_id": ctx.user_id}},
+        ]
         body = {
             "size": limit,
             "query": {
                 "bool": {
-                    "filter": [
-                        {"term": {"tenant_id": ctx.tenant_id}},
-                        {"term": {"app_name": ctx.app_name}},
-                        {"term": {"user_id": ctx.user_id}},
-                    ],
+                    "filter": security_filter,
                     "must": [
                         {
                             "knn": {
                                 "embedding": {
                                     "vector": query_embedding,
-                                    "k": limit * 2,
+                                    "k": max(limit * 2, 8),
+                                    "filter": {"bool": {"filter": security_filter}},
                                 }
                             }
                         }
@@ -542,21 +549,23 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         min_similarity: float = 0.0,
     ) -> list[tuple[HarmonicCueAnchorRecord, float]]:
         client = self._get_client()
+        security_filter = [
+            {"term": {"tenant_id": ctx.tenant_id}},
+            {"term": {"app_name": ctx.app_name}},
+            {"term": {"user_id": ctx.user_id}},
+        ]
         body = {
             "size": limit,
             "query": {
                 "bool": {
-                    "filter": [
-                        {"term": {"tenant_id": ctx.tenant_id}},
-                        {"term": {"app_name": ctx.app_name}},
-                        {"term": {"user_id": ctx.user_id}},
-                    ],
+                    "filter": security_filter,
                     "must": [
                         {
                             "knn": {
                                 "embedding": {
                                     "vector": query_embedding,
-                                    "k": limit * 2,
+                                    "k": max(limit * 2, 8),
+                                    "filter": {"bool": {"filter": security_filter}},
                                 }
                             }
                         }
@@ -752,6 +761,7 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                     "processed_at": datetime.now(timezone.utc).isoformat(),
                 }
             },
+            refresh="wait_for",
         )
 
     async def mark_outbox_failed(self, outbox_id: str, error_msg: str) -> None:
@@ -770,6 +780,7 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                     "params": {"err": error_msg[:500]},
                 }
             },
+            refresh="wait_for",
         )
 
     async def purge_user_data(self, ctx: PlatformTenantContext) -> list[str]:

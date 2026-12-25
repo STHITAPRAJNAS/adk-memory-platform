@@ -1,0 +1,4930 @@
+[
+  {
+    "qid": "c2_q10",
+    "conversation": 2,
+    "category": "2_temporal",
+    "question": "When did Maria meet Jean?",
+    "gold": "February 24, 2023",
+    "gold_evidence": [
+      "D7:1"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D22:21",
+          "D1:1",
+          "D7:6",
+          "D12:12",
+          "D5:12",
+          "D21:23",
+          "D13:2",
+          "D26:5",
+          "D4:15",
+          "D9:16"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "24 February 2023",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D1:1",
+          "D1:2",
+          "D1:3",
+          "D1:4",
+          "D1:5",
+          "D1:6",
+          "D1:7",
+          "D1:8"
+        ]
+      },
+      "iterative_policy": {
+        "response": "24 February 2023",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:19",
+          "D2:20",
+          "D2:21",
+          "D2:22",
+          "D2:23",
+          "D2:24",
+          "D2:25",
+          "D2:26",
+          "D7:1",
+          "D7:2",
+          "D7:3",
+          "D7:4",
+          "D7:5",
+          "D7:6",
+          "D7:7",
+          "D7:8",
+          "D24:13",
+          "D24:14",
+          "D24:15",
+          "D24:16",
+          "D24:17"
+        ]
+      },
+      "grpo_policy": {
+        "response": "24 February 2023",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:1",
+          "D1:2",
+          "D1:3",
+          "D1:4",
+          "D1:5",
+          "D1:6",
+          "D1:7",
+          "D1:8",
+          "D2:27",
+          "D2:28",
+          "D7:1",
+          "D7:2",
+          "D7:3",
+          "D7:4",
+          "D7:5",
+          "D7:6",
+          "D7:7",
+          "D7:8",
+          "D14:9",
+          "D14:10",
+          "D14:11"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q100",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What emotions did John feel during the small party with the veterans?",
+    "gold": "heartwarming",
+    "gold_evidence": [
+      "D15:13"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Heartwarming and emotional",
+        "llm_correct": 1,
+        "token_f1": 0.5,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D15:13",
+          "D15:15",
+          "D21:22",
+          "D12:13",
+          "D24:3",
+          "D24:1",
+          "D27:11",
+          "D27:13",
+          "D13:15",
+          "D17:7"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D15:13",
+          "D15:15"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D15:11",
+          "D15:12",
+          "D15:13",
+          "D15:14",
+          "D15:15",
+          "D15:16",
+          "D15:17",
+          "D15:18",
+          "D21:22",
+          "D21:23",
+          "D21:24",
+          "D21:25",
+          "D21:26",
+          "D21:27",
+          "D21:28",
+          "D21:29",
+          "D29:17",
+          "D29:18"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Motivated and heartwarming",
+        "llm_correct": 1,
+        "token_f1": 0.5,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D15:9",
+          "D15:10",
+          "D15:11",
+          "D15:12",
+          "D15:13",
+          "D15:14",
+          "D15:15",
+          "D15:16",
+          "D15:17",
+          "D15:18",
+          "D21:22",
+          "D21:23",
+          "D21:24",
+          "D21:25",
+          "D21:26",
+          "D21:27",
+          "D21:28",
+          "D21:29",
+          "D30:15"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q106",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What important values does John want to teach his kids through adopting a rescue dog?",
+    "gold": "Responsibility and compassion",
+    "gold_evidence": [
+      "D17:11"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Responsibility and compassion",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D17:11",
+          "D17:12",
+          "D17:10",
+          "D31:2",
+          "D17:9",
+          "D31:15",
+          "D31:7",
+          "D31:13",
+          "D31:5",
+          "D5:3"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Responsibility and compassion",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D17:12",
+          "D17:11",
+          "D17:10",
+          "D31:2"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Responsibility and compassion",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D17:5",
+          "D17:6",
+          "D17:7",
+          "D17:8",
+          "D17:9",
+          "D17:10",
+          "D17:11",
+          "D17:12",
+          "D17:13",
+          "D17:14",
+          "D17:15",
+          "D17:16",
+          "D31:2",
+          "D31:3",
+          "D31:4",
+          "D31:5",
+          "D31:6",
+          "D31:7",
+          "D31:8",
+          "D31:19",
+          "D31:20",
+          "D31:21",
+          "D31:22",
+          "D31:23"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Responsibility and compassion",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D17:5",
+          "D17:6",
+          "D17:7",
+          "D17:8",
+          "D17:9",
+          "D17:10",
+          "D17:11",
+          "D17:12",
+          "D17:13",
+          "D17:14",
+          "D17:15",
+          "D17:16",
+          "D31:2",
+          "D31:3",
+          "D31:4",
+          "D31:5",
+          "D31:6",
+          "D31:7",
+          "D31:8"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q118",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What inspired John to join the marching event for veterans' rights?",
+    "gold": "Respect for the military and the desire to show support",
+    "gold_evidence": [
+      "D21:24"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Passion for veterans' rights and their sacrifices",
+        "llm_correct": 1,
+        "token_f1": 0.25,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D21:22",
+          "D15:3",
+          "D15:9",
+          "D29:4",
+          "D15:15",
+          "D21:23",
+          "D27:1",
+          "D10:11",
+          "D27:9",
+          "D15:11"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Shared values and passion",
+        "llm_correct": 1,
+        "token_f1": 0.1538,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D21:22"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Respect for military and belief in values",
+        "llm_correct": 1,
+        "token_f1": 0.5,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D15:1",
+          "D15:2",
+          "D15:3",
+          "D15:4",
+          "D15:5",
+          "D15:6",
+          "D15:7",
+          "D15:8",
+          "D16:9",
+          "D16:10",
+          "D16:11",
+          "D21:22",
+          "D21:23",
+          "D21:24",
+          "D21:25",
+          "D21:26",
+          "D21:27",
+          "D21:28",
+          "D21:29",
+          "D24:3",
+          "D24:4",
+          "D29:17",
+          "D29:18"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Respect for military and belief in standing up for values",
+        "llm_correct": 1,
+        "token_f1": 0.4444,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D15:1",
+          "D15:2",
+          "D15:3",
+          "D15:4",
+          "D15:5",
+          "D15:6",
+          "D15:7",
+          "D15:8",
+          "D15:9",
+          "D15:10",
+          "D21:22",
+          "D21:23",
+          "D21:24",
+          "D21:25",
+          "D21:26",
+          "D21:27",
+          "D21:28",
+          "D21:29",
+          "D24:3",
+          "D24:4"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q119",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "How often does John get to see sunsets like the one he shared with Maria?",
+    "gold": "At least once a week",
+    "gold_evidence": [
+      "D22:17"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "At least once a week",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D4:10",
+          "D22:16",
+          "D22:15",
+          "D19:23",
+          "D19:22",
+          "D3:12",
+          "D22:17",
+          "D13:7",
+          "D2:18",
+          "D11:3"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "At least once a week",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D1:1",
+          "D1:2",
+          "D1:3",
+          "D1:4",
+          "D1:5",
+          "D1:6",
+          "D1:7",
+          "D1:8",
+          "D4:10",
+          "D19:22",
+          "D22:16"
+        ]
+      },
+      "iterative_policy": {
+        "response": "At least once a week",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:27",
+          "D2:28",
+          "D4:9",
+          "D4:10",
+          "D4:11",
+          "D19:21",
+          "D19:22",
+          "D19:23",
+          "D19:24",
+          "D19:25",
+          "D19:26",
+          "D22:13",
+          "D22:14",
+          "D22:15",
+          "D22:16",
+          "D22:17",
+          "D22:18",
+          "D22:19",
+          "D22:20"
+        ]
+      },
+      "grpo_policy": {
+        "response": "At least once a week",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:27",
+          "D2:28",
+          "D4:9",
+          "D4:10",
+          "D4:11",
+          "D19:21",
+          "D19:22",
+          "D19:23",
+          "D19:24",
+          "D19:25",
+          "D19:26",
+          "D22:13",
+          "D22:14",
+          "D22:15",
+          "D22:16",
+          "D22:17",
+          "D22:18",
+          "D22:19",
+          "D22:20"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q122",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What motivated Maria and John to discuss potential solutions for their community on 7 July, 2023?",
+    "gold": "Flood in John's old area",
+    "gold_evidence": [
+      "D23:1"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Commitment to community improvement",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D4:23",
+          "D29:13",
+          "D4:20",
+          "D29:12",
+          "D4:14",
+          "D23:8",
+          "D4:19",
+          "D14:18",
+          "D23:4",
+          "D4:18"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Commitment to community improvement",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "Flood damage in John's area",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D4:14",
+          "D4:19",
+          "D4:20",
+          "D4:21",
+          "D4:22",
+          "D4:23",
+          "D4:24",
+          "D4:25",
+          "D4:26",
+          "D7:11",
+          "D7:12",
+          "D7:13",
+          "D7:14",
+          "D7:15",
+          "D7:16",
+          "D7:17",
+          "D23:1",
+          "D23:2",
+          "D23:3",
+          "D23:4",
+          "D23:5",
+          "D23:6",
+          "D23:7",
+          "D23:8"
+        ]
+      },
+      "grpo_policy": {
+        "response": "John's flood experience motivated them.",
+        "llm_correct": 1,
+        "token_f1": 0.4,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D4:14",
+          "D4:19",
+          "D4:20",
+          "D4:21",
+          "D4:22",
+          "D4:23",
+          "D4:24",
+          "D4:25",
+          "D4:26",
+          "D13:30",
+          "D13:31",
+          "D13:32",
+          "D13:33",
+          "D13:34",
+          "D13:35",
+          "D23:1",
+          "D23:2",
+          "D23:3",
+          "D23:4",
+          "D23:5",
+          "D23:6",
+          "D23:7",
+          "D23:8"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q123",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What did Maria plan to do later on the evening of 7 July, 2023?",
+    "gold": "have dinner with friends from the gym",
+    "gold_evidence": [
+      "D23:14"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Bake some cakes",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D9:5",
+          "D25:8",
+          "D7:17",
+          "D4:11",
+          "D4:15",
+          "D1:7",
+          "D25:20",
+          "D14:18",
+          "D24:10",
+          "D4:17"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Have dinner with gym friends",
+        "llm_correct": 1,
+        "token_f1": 0.8333,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D9:5"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Have dinner with gym friends",
+        "llm_correct": 1,
+        "token_f1": 0.8333,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D9:5",
+          "D11:13",
+          "D11:14",
+          "D11:15",
+          "D11:16",
+          "D11:17",
+          "D11:18",
+          "D11:19",
+          "D11:20",
+          "D23:9",
+          "D23:10",
+          "D23:11",
+          "D23:12",
+          "D23:13",
+          "D23:14",
+          "D25:6",
+          "D25:7",
+          "D25:8",
+          "D25:9",
+          "D25:18",
+          "D25:19",
+          "D25:20"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Have dinner with gym friends",
+        "llm_correct": 1,
+        "token_f1": 0.8333,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D7:11",
+          "D7:12",
+          "D7:13",
+          "D7:14",
+          "D7:15",
+          "D7:16",
+          "D7:17",
+          "D9:5",
+          "D11:13",
+          "D11:14",
+          "D11:15",
+          "D11:16",
+          "D11:17",
+          "D11:18",
+          "D11:19",
+          "D11:20",
+          "D25:6",
+          "D25:7",
+          "D25:8",
+          "D25:9",
+          "D25:18",
+          "D25:19",
+          "D25:20"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q128",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "In what activity did Maria and her church friends participate in July 2023?",
+    "gold": "hiking",
+    "gold_evidence": [
+      "D25:2"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D10:12",
+          "D16:6",
+          "D14:10",
+          "D25:8",
+          "D32:10",
+          "D12:16",
+          "D10:11",
+          "D31:18",
+          "D27:16",
+          "D7:17"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Picnic with church friends",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "Picnic with church friends",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:9",
+          "D8:10",
+          "D14:9",
+          "D14:10",
+          "D14:11",
+          "D23:9",
+          "D23:10",
+          "D23:11",
+          "D23:12",
+          "D23:13",
+          "D23:14",
+          "D25:1",
+          "D25:2",
+          "D25:3",
+          "D32:14",
+          "D32:15",
+          "D32:16",
+          "D32:17"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Picnic with church friends",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:9",
+          "D8:10",
+          "D14:9",
+          "D14:10",
+          "D14:11",
+          "D25:1",
+          "D25:2",
+          "D25:3",
+          "D28:1",
+          "D28:2",
+          "D28:3",
+          "D28:4",
+          "D28:5",
+          "D28:6",
+          "D28:7",
+          "D28:8",
+          "D32:14",
+          "D32:15",
+          "D32:16",
+          "D32:17"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q130",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "Which activity has John done apart from yoga at the studio?",
+    "gold": "weight training",
+    "gold_evidence": [
+      "D25:17"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Weight training",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D25:11",
+          "D25:17",
+          "D25:13",
+          "D10:5",
+          "D25:15",
+          "D10:3",
+          "D25:10",
+          "D7:16",
+          "D10:1",
+          "D25:18"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Weight training",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D25:11",
+          "D25:10",
+          "D25:12",
+          "D25:13",
+          "D25:14",
+          "D25:15",
+          "D25:16",
+          "D25:17"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Weight training",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D4:9",
+          "D4:10",
+          "D5:12",
+          "D5:13",
+          "D5:14",
+          "D5:15",
+          "D5:16",
+          "D10:1",
+          "D10:2",
+          "D10:3",
+          "D10:4",
+          "D10:5",
+          "D25:10",
+          "D25:11",
+          "D25:12",
+          "D25:13",
+          "D25:14",
+          "D25:15",
+          "D25:16",
+          "D25:17",
+          "D25:18",
+          "D25:19",
+          "D25:20"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Weight training",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D4:9",
+          "D4:10",
+          "D10:1",
+          "D10:2",
+          "D10:3",
+          "D10:4",
+          "D10:5",
+          "D25:10",
+          "D25:11",
+          "D25:12",
+          "D25:13",
+          "D25:14",
+          "D25:15",
+          "D25:16",
+          "D25:17",
+          "D25:18",
+          "D25:19",
+          "D25:20"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q132",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "How did Maria start volunteering at the homeless shelter?",
+    "gold": "Witnessed a family struggling on the streets and reached out to the shelter",
+    "gold_evidence": [
+      "D27:4"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Witnessed family struggling on streets",
+        "llm_correct": 1,
+        "token_f1": 0.5882,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D12:18",
+          "D27:4",
+          "D20:7",
+          "D25:8",
+          "D7:3",
+          "D8:22",
+          "D27:2",
+          "D29:1",
+          "D6:7",
+          "D32:14"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Witnessed family struggling on streets",
+        "llm_correct": 1,
+        "token_f1": 0.5882,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "Witnessed a family struggling on the streets",
+        "llm_correct": 1,
+        "token_f1": 0.7368,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D1:1",
+          "D1:2",
+          "D1:3",
+          "D1:4",
+          "D1:5",
+          "D1:6",
+          "D1:7",
+          "D1:8",
+          "D12:17",
+          "D12:18",
+          "D12:19",
+          "D12:20",
+          "D12:21",
+          "D20:7",
+          "D20:8",
+          "D20:9",
+          "D20:10",
+          "D20:11",
+          "D32:14",
+          "D32:15",
+          "D32:16",
+          "D32:17"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Witnessed a family struggling on the streets",
+        "llm_correct": 1,
+        "token_f1": 0.7368,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:1",
+          "D1:2",
+          "D1:3",
+          "D1:4",
+          "D1:5",
+          "D1:6",
+          "D1:7",
+          "D1:8",
+          "D12:17",
+          "D12:18",
+          "D12:19",
+          "D12:20",
+          "D12:21",
+          "D27:1",
+          "D27:2",
+          "D27:3",
+          "D27:4",
+          "D27:5",
+          "D27:6",
+          "D27:7",
+          "D27:8"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q138",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What activity did Maria take up with her friends from church in August 2023?",
+    "gold": "community work",
+    "gold_evidence": [
+      "D28:8"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Community work with church friends",
+        "llm_correct": 1,
+        "token_f1": 0.5714,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D14:10",
+          "D25:8",
+          "D12:16",
+          "D32:10",
+          "D23:14",
+          "D28:8",
+          "D20:1",
+          "D4:1",
+          "D25:2",
+          "D26:1"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Community work",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "Community work with church friends",
+        "llm_correct": 1,
+        "token_f1": 0.5714,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D2:17",
+          "D2:18",
+          "D14:9",
+          "D14:10",
+          "D14:11",
+          "D23:9",
+          "D23:10",
+          "D23:11",
+          "D23:12",
+          "D23:13",
+          "D23:14",
+          "D25:1",
+          "D25:2",
+          "D25:3",
+          "D25:8",
+          "D25:9",
+          "D26:13",
+          "D26:14",
+          "D26:15",
+          "D26:16",
+          "D26:17",
+          "D31:17",
+          "D31:18"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Community work with church friends",
+        "llm_correct": 1,
+        "token_f1": 0.5714,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:17",
+          "D2:18",
+          "D14:9",
+          "D14:10",
+          "D14:11",
+          "D25:1",
+          "D25:2",
+          "D25:3",
+          "D25:8",
+          "D25:9",
+          "D28:1",
+          "D28:2",
+          "D28:3",
+          "D28:4",
+          "D28:5",
+          "D28:6",
+          "D28:7",
+          "D28:8",
+          "D31:17",
+          "D31:18"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q14",
+    "conversation": 2,
+    "category": "3_open_domain",
+    "question": "Would John be considered a patriotic person?",
+    "gold": "Yes",
+    "gold_evidence": [
+      "D8:18",
+      "D8:20"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Yes, John is patriotic.",
+        "llm_correct": 1,
+        "token_f1": 0.4,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D21:24",
+          "D27:13",
+          "D8:18",
+          "D21:22",
+          "D17:7",
+          "D15:9",
+          "D15:3",
+          "D12:23",
+          "D26:10",
+          "D15:15"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Yes, John is patriotic.",
+        "llm_correct": 1,
+        "token_f1": 0.4,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D21:24"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Yes, John is patriotic.",
+        "llm_correct": 1,
+        "token_f1": 0.4,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D15:9",
+          "D15:10",
+          "D16:9",
+          "D16:10",
+          "D16:11",
+          "D18:3",
+          "D21:22",
+          "D21:23",
+          "D21:24",
+          "D21:25",
+          "D21:26",
+          "D21:27",
+          "D21:28",
+          "D21:29",
+          "D26:9",
+          "D26:10",
+          "D27:12",
+          "D27:13",
+          "D29:17",
+          "D29:18"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Yes, John is patriotic.",
+        "llm_correct": 1,
+        "token_f1": 0.4,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D15:9",
+          "D15:10",
+          "D21:22",
+          "D21:23",
+          "D21:24",
+          "D21:25",
+          "D21:26",
+          "D21:27",
+          "D21:28",
+          "D21:29",
+          "D26:9",
+          "D26:10",
+          "D27:12",
+          "D27:13"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q142",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What recognition did Maria receive at the homeless shelter in August 2023?",
+    "gold": "a medal for volunteering",
+    "gold_evidence": [
+      "D29:1"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "A medal from the shelter",
+        "llm_correct": 1,
+        "token_f1": 0.4444,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D29:1",
+          "D27:8",
+          "D12:18",
+          "D21:19",
+          "D25:8",
+          "D11:12",
+          "D32:14",
+          "D8:21",
+          "D20:7",
+          "D8:22"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Received a medal",
+        "llm_correct": 1,
+        "token_f1": 0.5714,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "A medal for her efforts",
+        "llm_correct": 1,
+        "token_f1": 0.6667,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D11:5",
+          "D11:6",
+          "D11:7",
+          "D11:8",
+          "D11:9",
+          "D11:10",
+          "D11:11",
+          "D11:12",
+          "D12:17",
+          "D12:18",
+          "D12:19",
+          "D12:20",
+          "D12:21",
+          "D27:1",
+          "D27:2",
+          "D27:3",
+          "D27:4",
+          "D27:5",
+          "D27:6",
+          "D27:7",
+          "D27:8"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Received a medal",
+        "llm_correct": 1,
+        "token_f1": 0.5714,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D8:21",
+          "D8:22",
+          "D8:23",
+          "D8:24",
+          "D8:25",
+          "D8:26",
+          "D27:1",
+          "D27:2",
+          "D27:3",
+          "D27:4",
+          "D27:5",
+          "D27:6",
+          "D27:7",
+          "D27:8",
+          "D32:14",
+          "D32:15",
+          "D32:16",
+          "D32:17"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q151",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What did the donations help John's community acquire on 16 August, 2023?",
+    "gold": "a brand new fire truck",
+    "gold_evidence": [
+      "D32:11"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "A brand new fire truck",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D32:6",
+          "D10:17",
+          "D29:2",
+          "D32:7",
+          "D32:11",
+          "D29:16",
+          "D6:4",
+          "D29:10",
+          "D23:13",
+          "D15:7"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "A brand new fire truck",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "A brand new fire truck",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D3:4",
+          "D3:5",
+          "D10:17",
+          "D10:18",
+          "D26:11",
+          "D26:12",
+          "D32:1",
+          "D32:2",
+          "D32:3",
+          "D32:4",
+          "D32:5",
+          "D32:6",
+          "D32:7",
+          "D32:8",
+          "D32:9",
+          "D32:10",
+          "D32:11"
+        ]
+      },
+      "grpo_policy": {
+        "response": "A brand new fire truck",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D3:4",
+          "D3:5",
+          "D10:17",
+          "D10:18",
+          "D26:11",
+          "D26:12",
+          "D29:9",
+          "D29:10",
+          "D29:11",
+          "D29:12",
+          "D29:13",
+          "D29:14",
+          "D29:15",
+          "D29:16",
+          "D32:1",
+          "D32:2",
+          "D32:3",
+          "D32:4",
+          "D32:5",
+          "D32:6",
+          "D32:7",
+          "D32:8"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q154",
+    "conversation": 2,
+    "category": "5_adversarial",
+    "question": "Who inspired John to start volunteering?",
+    "gold": "His aunt",
+    "gold_evidence": [
+      "D5:8"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D28:11",
+          "D8:20",
+          "D30:18",
+          "D12:15",
+          "D26:2",
+          "D25:3",
+          "D21:23",
+          "D6:11",
+          "D10:13",
+          "D3:5"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "Maria and his family inspired John to volunteer.",
+        "llm_correct": 0,
+        "token_f1": 0.2,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D16:9",
+          "D16:10",
+          "D16:11",
+          "D21:22",
+          "D21:23",
+          "D21:24",
+          "D21:25",
+          "D21:26",
+          "D21:27",
+          "D21:28",
+          "D21:29",
+          "D29:17",
+          "D29:18",
+          "D30:14",
+          "D30:15",
+          "D30:16",
+          "D30:17",
+          "D30:18",
+          "D30:19",
+          "D30:20",
+          "D30:21",
+          "D31:17",
+          "D31:18"
+        ]
+      },
+      "grpo_policy": {
+        "response": "John's family and friends",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D12:11",
+          "D12:12",
+          "D12:13",
+          "D12:14",
+          "D12:15",
+          "D12:16",
+          "D30:14",
+          "D30:15",
+          "D30:16",
+          "D30:17",
+          "D30:18",
+          "D30:19",
+          "D30:20",
+          "D30:21"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q160",
+    "conversation": 2,
+    "category": "5_adversarial",
+    "question": "Where did John get the idea for the castle shadow box in his home?",
+    "gold": "England",
+    "gold_evidence": [
+      "D8:15"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:15",
+          "D8:16",
+          "D21:18",
+          "D8:14",
+          "D8:11",
+          "D8:13",
+          "D3:13",
+          "D21:8",
+          "D16:5",
+          "D13:23"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Maria inspired John's idea",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:15",
+          "D8:13",
+          "D8:16"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D6:3",
+          "D8:11",
+          "D8:12",
+          "D8:13",
+          "D8:14",
+          "D8:15",
+          "D8:16",
+          "D21:8",
+          "D21:9",
+          "D27:14",
+          "D27:15",
+          "D27:16",
+          "D31:2",
+          "D31:3",
+          "D31:4",
+          "D32:1",
+          "D32:2",
+          "D32:3",
+          "D32:4",
+          "D32:5",
+          "D32:6",
+          "D32:7",
+          "D32:8"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:11",
+          "D8:12",
+          "D8:13",
+          "D8:14",
+          "D8:15",
+          "D8:16",
+          "D21:8",
+          "D21:9",
+          "D31:2",
+          "D31:3",
+          "D31:4",
+          "D32:1",
+          "D32:2",
+          "D32:3",
+          "D32:4",
+          "D32:5",
+          "D32:6",
+          "D32:7",
+          "D32:8"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q165",
+    "conversation": 2,
+    "category": "5_adversarial",
+    "question": "How often does Maria work out with her family?",
+    "gold": "Three times a week",
+    "gold_evidence": [
+      "D13:7"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D13:4",
+          "D13:6",
+          "D2:13",
+          "D13:8",
+          "D13:13",
+          "D31:20",
+          "D13:12",
+          "D20:4",
+          "D19:17",
+          "D20:3"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D13:13",
+          "D13:4"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:17",
+          "D2:18",
+          "D4:2",
+          "D13:1",
+          "D13:2",
+          "D13:3",
+          "D13:4",
+          "D13:5",
+          "D13:6",
+          "D13:7",
+          "D13:8",
+          "D13:12",
+          "D13:13",
+          "D13:14",
+          "D13:15",
+          "D13:16",
+          "D13:17",
+          "D13:18",
+          "D13:19",
+          "D24:5",
+          "D31:17",
+          "D31:18"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:17",
+          "D2:18",
+          "D13:1",
+          "D13:2",
+          "D13:3",
+          "D13:4",
+          "D13:5",
+          "D13:6",
+          "D13:7",
+          "D13:8",
+          "D13:12",
+          "D13:13",
+          "D13:14",
+          "D13:15",
+          "D13:16",
+          "D13:17",
+          "D13:18",
+          "D13:19",
+          "D31:17",
+          "D31:18"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q166",
+    "conversation": 2,
+    "category": "5_adversarial",
+    "question": "How has John's artistic skills improved since starting boot camps with his family?",
+    "gold": "More energy, gains in strength and endurance",
+    "gold_evidence": [
+      "D13:5"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.1667,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D13:3",
+          "D13:15",
+          "D25:19",
+          "D31:9",
+          "D22:5",
+          "D3:11",
+          "D8:18",
+          "D27:9",
+          "D21:6",
+          "D19:26"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.1667,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D13:3"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.1667,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D10:6",
+          "D10:7",
+          "D10:8",
+          "D13:1",
+          "D13:2",
+          "D13:3",
+          "D13:4",
+          "D13:5",
+          "D13:6",
+          "D13:7",
+          "D13:8",
+          "D31:9",
+          "D31:10",
+          "D31:11",
+          "D31:12",
+          "D31:13",
+          "D31:14",
+          "D31:15",
+          "D31:16"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.1667,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D10:6",
+          "D10:7",
+          "D10:8",
+          "D13:1",
+          "D13:2",
+          "D13:3",
+          "D13:4",
+          "D13:5",
+          "D13:6",
+          "D13:7",
+          "D13:8",
+          "D31:9",
+          "D31:10",
+          "D31:11",
+          "D31:12",
+          "D31:13",
+          "D31:14",
+          "D31:15",
+          "D31:16"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q17",
+    "conversation": 2,
+    "category": "3_open_domain",
+    "question": "What might John's degree be in?",
+    "gold": "Political science, Public administration, Public affairs",
+    "gold_evidence": [
+      "D9:6"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D9:2",
+          "D9:6",
+          "D28:5",
+          "D9:4",
+          "D30:18",
+          "D21:12",
+          "D1:12",
+          "D13:23",
+          "D9:3",
+          "D29:16"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D2:19",
+          "D2:20",
+          "D2:21",
+          "D2:22",
+          "D2:23",
+          "D2:24",
+          "D2:25",
+          "D2:26"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D9:1",
+          "D9:2",
+          "D9:3",
+          "D9:4",
+          "D9:5",
+          "D9:6",
+          "D9:7",
+          "D9:8",
+          "D10:6",
+          "D10:7",
+          "D10:8",
+          "D19:12",
+          "D19:13",
+          "D28:1",
+          "D28:2",
+          "D28:3",
+          "D28:4",
+          "D28:5",
+          "D28:6",
+          "D28:7",
+          "D28:8"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D9:1",
+          "D9:2",
+          "D9:3",
+          "D9:4",
+          "D9:5",
+          "D9:6",
+          "D9:7",
+          "D9:8",
+          "D10:6",
+          "D10:7",
+          "D10:8",
+          "D19:12",
+          "D19:13",
+          "D28:1",
+          "D28:2",
+          "D28:3",
+          "D28:4",
+          "D28:5",
+          "D28:6",
+          "D28:7",
+          "D28:8"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q172",
+    "conversation": 2,
+    "category": "5_adversarial",
+    "question": "What important values does Maria want to teach her kids through adopting a rescue dog?",
+    "gold": "Responsibility and compassion",
+    "gold_evidence": [
+      "D17:11"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Responsibility and compassion",
+        "llm_correct": 0,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D17:11",
+          "D17:12",
+          "D17:10",
+          "D31:2",
+          "D5:6",
+          "D31:8",
+          "D5:4",
+          "D7:7",
+          "D21:9",
+          "D10:16"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Responsibility and compassion",
+        "llm_correct": 0,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D17:11",
+          "D17:12"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Responsibility and compassion",
+        "llm_correct": 0,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D17:10",
+          "D17:11",
+          "D17:12",
+          "D17:13",
+          "D17:14",
+          "D17:15",
+          "D17:16",
+          "D31:2",
+          "D31:3",
+          "D31:4",
+          "D31:9",
+          "D31:10",
+          "D31:11",
+          "D31:12",
+          "D31:13",
+          "D31:14",
+          "D31:15",
+          "D31:16"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Responsibility and compassion",
+        "llm_correct": 0,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D17:10",
+          "D17:11",
+          "D17:12",
+          "D17:13",
+          "D17:14",
+          "D17:15",
+          "D17:16",
+          "D31:5",
+          "D31:6",
+          "D31:7",
+          "D31:8",
+          "D31:9",
+          "D31:10",
+          "D31:11",
+          "D31:12",
+          "D31:13",
+          "D31:14",
+          "D31:15",
+          "D31:16"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q173",
+    "conversation": 2,
+    "category": "5_adversarial",
+    "question": "What did Maria say it was like being at the desert in Oregon?",
+    "gold": "Like being in a fairy tale",
+    "gold_evidence": [
+      "D18:7"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Like being in a fairy tale",
+        "llm_correct": 0,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D18:3",
+          "D11:6",
+          "D30:7",
+          "D30:8",
+          "D18:7",
+          "D30:9",
+          "D12:14",
+          "D3:14",
+          "D30:11",
+          "D11:4"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.1818,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D18:3",
+          "D11:6",
+          "D30:11",
+          "D30:7",
+          "D30:8"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.1818,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D11:6",
+          "D18:1",
+          "D18:2",
+          "D18:3",
+          "D18:4",
+          "D18:5",
+          "D18:6",
+          "D18:7",
+          "D18:8",
+          "D18:9",
+          "D18:10",
+          "D18:11",
+          "D18:12",
+          "D25:4",
+          "D25:5",
+          "D30:7",
+          "D30:9",
+          "D30:10",
+          "D30:11",
+          "D30:12",
+          "D30:13"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.1818,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D11:6",
+          "D18:1",
+          "D18:2",
+          "D18:3",
+          "D18:4",
+          "D18:5",
+          "D18:6",
+          "D18:7",
+          "D18:8",
+          "D18:9",
+          "D18:10",
+          "D18:11",
+          "D18:12",
+          "D25:4",
+          "D25:5",
+          "D30:7",
+          "D30:9",
+          "D30:10",
+          "D30:11",
+          "D30:12",
+          "D30:13"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q178",
+    "conversation": 2,
+    "category": "5_adversarial",
+    "question": "What event did Maria participate in to show support for veterans' rights?",
+    "gold": "marching event",
+    "gold_evidence": [
+      "D21:22"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Marching event for veterans' rights",
+        "llm_correct": 0,
+        "token_f1": 0.5714,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D21:22",
+          "D15:15",
+          "D15:3",
+          "D15:17",
+          "D16:6",
+          "D10:12",
+          "D11:18",
+          "D27:2",
+          "D10:11",
+          "D27:14"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D21:22"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:9",
+          "D8:10",
+          "D15:9",
+          "D15:10",
+          "D15:11",
+          "D15:12",
+          "D15:13",
+          "D15:14",
+          "D15:15",
+          "D15:16",
+          "D15:17",
+          "D15:18",
+          "D21:21",
+          "D21:22",
+          "D21:23",
+          "D21:24",
+          "D21:25",
+          "D21:26",
+          "D21:27",
+          "D21:28",
+          "D21:29",
+          "D27:14",
+          "D27:15",
+          "D27:16",
+          "D29:6"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:9",
+          "D8:10",
+          "D15:9",
+          "D15:10",
+          "D15:11",
+          "D15:12",
+          "D15:13",
+          "D15:14",
+          "D15:15",
+          "D15:16",
+          "D15:17",
+          "D15:18",
+          "D21:21",
+          "D21:22",
+          "D21:23",
+          "D21:24",
+          "D21:25",
+          "D21:26",
+          "D21:27",
+          "D21:28",
+          "D21:29",
+          "D27:14",
+          "D27:15",
+          "D27:16"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q179",
+    "conversation": 2,
+    "category": "5_adversarial",
+    "question": "How did the drought impact the homes in John's old area?",
+    "gold": "Lots of homes were ruined.",
+    "gold_evidence": [
+      "D23:1"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D23:1",
+          "D21:4",
+          "D23:2",
+          "D1:10",
+          "D14:13",
+          "D21:8",
+          "D21:6",
+          "D22:1",
+          "D1:12",
+          "D29:10"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D23:2",
+          "D23:1"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D21:8",
+          "D21:9",
+          "D23:1",
+          "D23:2",
+          "D23:3",
+          "D23:4",
+          "D23:5",
+          "D23:6",
+          "D23:7",
+          "D23:8",
+          "D28:11",
+          "D28:12",
+          "D28:13",
+          "D28:14",
+          "D28:15",
+          "D28:16",
+          "D28:17",
+          "D28:18",
+          "D30:9",
+          "D30:10",
+          "D30:11",
+          "D30:12",
+          "D30:13"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D21:8",
+          "D21:9",
+          "D23:1",
+          "D23:2",
+          "D23:3",
+          "D23:4",
+          "D23:5",
+          "D23:6",
+          "D23:7",
+          "D23:8",
+          "D28:11",
+          "D28:12",
+          "D28:13",
+          "D28:14",
+          "D28:15",
+          "D28:16",
+          "D28:17",
+          "D28:18",
+          "D30:9",
+          "D30:10",
+          "D30:11",
+          "D30:12",
+          "D30:13"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q182",
+    "conversation": 2,
+    "category": "5_adversarial",
+    "question": "Why did Maria feel inspired to join the military after the visit to the hospital?",
+    "gold": "seeing the resilience of the veterans",
+    "gold_evidence": [
+      "D24:3"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.2,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D21:23",
+          "D24:2",
+          "D6:13",
+          "D15:15",
+          "D6:11",
+          "D24:1",
+          "D21:21",
+          "D20:7",
+          "D12:14",
+          "D5:8"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.2,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D21:23",
+          "D24:1"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.2,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D21:18",
+          "D21:19",
+          "D21:20",
+          "D21:21",
+          "D21:22",
+          "D21:23",
+          "D21:24",
+          "D21:25",
+          "D21:26",
+          "D21:27",
+          "D21:28",
+          "D21:29",
+          "D24:1",
+          "D24:2",
+          "D24:3",
+          "D24:4",
+          "D27:12",
+          "D27:13"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.2,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D21:18",
+          "D21:19",
+          "D21:20",
+          "D21:21",
+          "D21:22",
+          "D21:23",
+          "D21:24",
+          "D21:25",
+          "D21:26",
+          "D21:27",
+          "D21:28",
+          "D21:29",
+          "D24:1",
+          "D24:2",
+          "D24:3",
+          "D24:4",
+          "D27:12",
+          "D27:13"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q183",
+    "conversation": 2,
+    "category": "5_adversarial",
+    "question": "How did Maria describe her kids' reaction at the military memorial?",
+    "gold": "awestruck and humbled",
+    "gold_evidence": [
+      "D27:11"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D27:10",
+          "D27:12",
+          "D27:9",
+          "D24:2",
+          "D6:15",
+          "D20:5",
+          "D27:14",
+          "D10:14",
+          "D26:5",
+          "D21:1"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D27:9"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D12:9",
+          "D12:10",
+          "D13:17",
+          "D20:7",
+          "D20:8",
+          "D20:9",
+          "D20:10",
+          "D20:11",
+          "D24:1",
+          "D24:2",
+          "D24:3",
+          "D24:4",
+          "D27:8",
+          "D27:9",
+          "D27:10",
+          "D27:11",
+          "D27:12",
+          "D27:13"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D12:9",
+          "D12:10",
+          "D13:17",
+          "D20:7",
+          "D20:8",
+          "D20:9",
+          "D20:10",
+          "D20:11",
+          "D24:1",
+          "D24:2",
+          "D24:3",
+          "D24:4",
+          "D27:8",
+          "D27:9",
+          "D27:10",
+          "D27:11",
+          "D27:12",
+          "D27:13"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q185",
+    "conversation": 2,
+    "category": "5_adversarial",
+    "question": "What happened to Maria's job in August 2023?",
+    "gold": "John lost his job at the mechanical engineering company.",
+    "gold_evidence": [
+      "D28:1"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.1429,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D28:1",
+          "D19:17",
+          "D9:5",
+          "D28:2",
+          "D4:15",
+          "D30:13",
+          "D25:8",
+          "D21:7",
+          "D14:14",
+          "D18:21"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.1429,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D28:1"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.1429,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D17:10",
+          "D17:11",
+          "D17:12",
+          "D17:13",
+          "D17:14",
+          "D17:15",
+          "D17:16",
+          "D21:1",
+          "D21:2",
+          "D21:3",
+          "D21:4",
+          "D28:1",
+          "D28:2",
+          "D28:3",
+          "D28:4",
+          "D28:5",
+          "D28:6",
+          "D28:7",
+          "D28:8",
+          "D32:14",
+          "D32:15",
+          "D32:16",
+          "D32:17"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 1,
+        "token_f1": 0.1429,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D14:9",
+          "D14:10",
+          "D14:11",
+          "D21:1",
+          "D21:2",
+          "D21:3",
+          "D21:4",
+          "D25:8",
+          "D25:9",
+          "D28:1",
+          "D28:2",
+          "D28:3",
+          "D28:4",
+          "D28:5",
+          "D28:6",
+          "D28:7",
+          "D28:8",
+          "D32:14",
+          "D32:15",
+          "D32:16",
+          "D32:17"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q2",
+    "conversation": 2,
+    "category": "1_multi_hop",
+    "question": "What martial arts has John done?",
+    "gold": "Kickboxing, Taekwondo",
+    "gold_evidence": [
+      "D2:28",
+      "D1:4"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Kickboxing and taekwondo",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D25:13",
+          "D25:17",
+          "D1:4",
+          "D2:28",
+          "D24:7",
+          "D21:18",
+          "D22:11",
+          "D25:15",
+          "D10:5",
+          "D10:7"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Kickboxing and Taekwondo",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "Kickboxing and taekwondo",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:1",
+          "D1:2",
+          "D1:3",
+          "D1:4",
+          "D1:5",
+          "D1:6",
+          "D1:7",
+          "D1:8",
+          "D2:27",
+          "D2:28",
+          "D10:6",
+          "D10:7",
+          "D10:8",
+          "D14:12",
+          "D14:13",
+          "D25:10",
+          "D25:11",
+          "D25:12",
+          "D25:13",
+          "D25:14",
+          "D25:15",
+          "D25:16",
+          "D25:17",
+          "D26:9",
+          "D26:10"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Kickboxing and taekwondo",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:1",
+          "D1:2",
+          "D1:3",
+          "D1:4",
+          "D1:5",
+          "D1:6",
+          "D1:7",
+          "D1:8",
+          "D2:27",
+          "D2:28",
+          "D10:6",
+          "D10:7",
+          "D10:8",
+          "D25:10",
+          "D25:11",
+          "D25:12",
+          "D25:13",
+          "D25:14",
+          "D25:15",
+          "D25:16",
+          "D25:17",
+          "D26:9",
+          "D26:10"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q21",
+    "conversation": 2,
+    "category": "1_multi_hop",
+    "question": "What areas of the U.S. has John been to or is planning to go to?",
+    "gold": "Pacific northwest, east coast",
+    "gold_evidence": [
+      "D11:5",
+      "D12:17"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Pacific Northwest, East Coast",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D12:17",
+          "D30:18",
+          "D4:12",
+          "D30:14",
+          "D1:14",
+          "D8:16",
+          "D15:19",
+          "D13:29",
+          "D11:5",
+          "D25:3"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Pacific Northwest, East Coast",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D12:17"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Pacific Northwest, East Coast",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D1:1",
+          "D1:2",
+          "D1:3",
+          "D1:4",
+          "D1:5",
+          "D1:6",
+          "D1:7",
+          "D1:8",
+          "D3:4",
+          "D3:5",
+          "D8:9",
+          "D8:10",
+          "D12:16",
+          "D12:17",
+          "D12:18",
+          "D12:19",
+          "D12:20",
+          "D12:21",
+          "D31:19",
+          "D31:20",
+          "D31:21",
+          "D31:22",
+          "D31:23"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Pacific Northwest, East Coast",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D1:1",
+          "D1:2",
+          "D1:3",
+          "D1:4",
+          "D1:5",
+          "D1:6",
+          "D1:7",
+          "D1:8",
+          "D3:4",
+          "D3:5",
+          "D8:9",
+          "D8:10",
+          "D12:16",
+          "D12:17",
+          "D12:18",
+          "D12:19",
+          "D12:20",
+          "D12:21",
+          "D31:19",
+          "D31:20",
+          "D31:21",
+          "D31:22",
+          "D31:23"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q24",
+    "conversation": 2,
+    "category": "2_temporal",
+    "question": "When did John start boot camp with his family?",
+    "gold": "April.2023",
+    "gold_evidence": [
+      "D13:3"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "April 2023",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D13:3",
+          "D13:15",
+          "D22:11",
+          "D24:3",
+          "D25:19",
+          "D19:26",
+          "D18:10",
+          "D15:15",
+          "D3:11",
+          "D21:6"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "April 2023",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D13:3"
+        ]
+      },
+      "iterative_policy": {
+        "response": "April 2023",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:9",
+          "D8:10",
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D13:1",
+          "D13:2",
+          "D13:3",
+          "D13:4",
+          "D13:5",
+          "D13:6",
+          "D13:7",
+          "D13:8",
+          "D18:3",
+          "D21:5",
+          "D21:6",
+          "D21:7",
+          "D31:19",
+          "D31:20",
+          "D31:21",
+          "D31:22",
+          "D31:23"
+        ]
+      },
+      "grpo_policy": {
+        "response": "April 2023",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:9",
+          "D8:10",
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D13:1",
+          "D13:2",
+          "D13:3",
+          "D13:4",
+          "D13:5",
+          "D13:6",
+          "D13:7",
+          "D13:8",
+          "D31:17",
+          "D31:18",
+          "D31:19",
+          "D31:20",
+          "D31:21",
+          "D31:22",
+          "D31:23"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q28",
+    "conversation": 2,
+    "category": "1_multi_hop",
+    "question": "What causes does John feel passionate about supporting?",
+    "gold": "Veterans, schools, infrastructure",
+    "gold_evidence": [
+      "D15:3",
+      "D12:5",
+      "D9:8",
+      "D1:8"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Domestic abuse support, community impact",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D30:16",
+          "D32:9",
+          "D30:14",
+          "D12:15",
+          "D6:6",
+          "D22:3",
+          "D29:10",
+          "D5:7",
+          "D23:11",
+          "D29:12"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Veterans and positive impact",
+        "llm_correct": 1,
+        "token_f1": 0.2857,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "Veterans and community support",
+        "llm_correct": 1,
+        "token_f1": 0.2857,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D15:9",
+          "D15:10",
+          "D16:9",
+          "D16:10",
+          "D16:11",
+          "D21:26",
+          "D29:17",
+          "D29:18",
+          "D30:14",
+          "D30:15",
+          "D30:16",
+          "D30:17",
+          "D30:18",
+          "D30:19",
+          "D30:20",
+          "D30:21",
+          "D31:17",
+          "D31:18",
+          "D32:9",
+          "D32:10",
+          "D32:11"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Veterans and community support",
+        "llm_correct": 1,
+        "token_f1": 0.2857,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D3:1",
+          "D3:2",
+          "D3:3",
+          "D15:9",
+          "D15:10",
+          "D30:14",
+          "D30:15",
+          "D30:16",
+          "D30:17",
+          "D30:18",
+          "D30:19",
+          "D30:20",
+          "D30:21",
+          "D32:9",
+          "D32:10",
+          "D32:11"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q3",
+    "conversation": 2,
+    "category": "1_multi_hop",
+    "question": "What type of volunteering have John and Maria both done?",
+    "gold": "Volunteering at a homeless shelter",
+    "gold_evidence": [
+      "D3:5",
+      "D2:1"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D28:10",
+          "D16:6",
+          "D12:19",
+          "D16:8",
+          "D3:3",
+          "D7:10",
+          "D27:2",
+          "D32:9",
+          "D16:7",
+          "D9:17"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D7:9",
+          "D7:10",
+          "D12:17",
+          "D12:18",
+          "D12:19",
+          "D12:20",
+          "D12:21",
+          "D21:18",
+          "D21:19",
+          "D21:20",
+          "D21:21",
+          "D28:9",
+          "D28:10",
+          "D28:11",
+          "D28:12",
+          "D28:13",
+          "D28:14",
+          "D28:15",
+          "D28:16",
+          "D28:17",
+          "D28:18",
+          "D32:14",
+          "D32:15",
+          "D32:16",
+          "D32:17"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D7:9",
+          "D7:10",
+          "D9:11",
+          "D9:12",
+          "D9:13",
+          "D9:14",
+          "D9:15",
+          "D9:16",
+          "D9:17",
+          "D9:18",
+          "D12:17",
+          "D12:18",
+          "D12:19",
+          "D12:20",
+          "D12:21",
+          "D28:9",
+          "D28:10",
+          "D28:11",
+          "D28:12",
+          "D28:13",
+          "D28:14",
+          "D28:15",
+          "D28:16",
+          "D28:17",
+          "D28:18"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q32",
+    "conversation": 2,
+    "category": "1_multi_hop",
+    "question": "What outdoor activities has John done with his colleagues?",
+    "gold": "Hiking, mountaineering",
+    "gold_evidence": [
+      "D18:2",
+      "D16:2"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Hiking with colleagues",
+        "llm_correct": 1,
+        "token_f1": 0.4,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D25:3",
+          "D28:13",
+          "D23:11",
+          "D16:1",
+          "D22:11",
+          "D32:3",
+          "D8:8",
+          "D31:19",
+          "D30:18",
+          "D12:23"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Hiking, mountaineering",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "Convention, hiking, mountaineering",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D2:9",
+          "D2:10",
+          "D2:11",
+          "D2:12",
+          "D2:13",
+          "D2:14",
+          "D2:15",
+          "D2:16",
+          "D4:9",
+          "D4:10",
+          "D8:9",
+          "D8:10",
+          "D12:9",
+          "D12:10",
+          "D31:17",
+          "D31:18",
+          "D31:19",
+          "D31:20",
+          "D31:21",
+          "D31:22",
+          "D31:23"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Mountaineering trip with workmates",
+        "llm_correct": 1,
+        "token_f1": 0.3333,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D4:9",
+          "D4:10",
+          "D8:9",
+          "D8:10",
+          "D30:1",
+          "D30:2",
+          "D30:3",
+          "D30:4",
+          "D30:5",
+          "D30:6",
+          "D30:7",
+          "D30:8",
+          "D31:19",
+          "D31:20",
+          "D31:21",
+          "D31:22",
+          "D31:23"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q4",
+    "conversation": 2,
+    "category": "2_temporal",
+    "question": "When did John join the online support group?",
+    "gold": "The week before 1 January 2023",
+    "gold_evidence": [
+      "D3:1"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "24 December 2022",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D3:1",
+          "D27:1",
+          "D21:4",
+          "D13:15",
+          "D4:20",
+          "D28:13",
+          "D8:20",
+          "D21:12",
+          "D12:11",
+          "D29:10"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "2023-01-08",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D3:1"
+        ]
+      },
+      "iterative_policy": {
+        "response": "2023-01-08",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D3:1",
+          "D3:2",
+          "D3:3",
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D10:17",
+          "D10:18",
+          "D13:9",
+          "D13:10",
+          "D13:11",
+          "D14:22",
+          "D14:23",
+          "D26:13",
+          "D26:14",
+          "D26:15",
+          "D26:16",
+          "D26:17",
+          "D31:17",
+          "D31:18"
+        ]
+      },
+      "grpo_policy": {
+        "response": "2023-01-08",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D3:1",
+          "D3:2",
+          "D3:3",
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D10:17",
+          "D10:18",
+          "D13:9",
+          "D13:10",
+          "D13:11",
+          "D31:17",
+          "D31:18"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q40",
+    "conversation": 2,
+    "category": "1_multi_hop",
+    "question": "What are the names of John's children?",
+    "gold": "Kyle, Sara",
+    "gold_evidence": [
+      "D8:4",
+      "D22:7"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Kyle",
+        "llm_correct": 0,
+        "token_f1": 0.6667,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D8:3",
+          "D8:4",
+          "D21:2",
+          "D5:5",
+          "D21:12",
+          "D26:8",
+          "D13:13",
+          "D17:9",
+          "D31:11",
+          "D31:3"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Kyle and not mentioned",
+        "llm_correct": 0,
+        "token_f1": 0.3333,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D8:3",
+          "D17:10",
+          "D17:11",
+          "D17:12",
+          "D17:13",
+          "D17:14",
+          "D17:15",
+          "D17:16"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Kyle and not mentioned",
+        "llm_correct": 0,
+        "token_f1": 0.3333,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D5:9",
+          "D5:10",
+          "D5:11",
+          "D8:1",
+          "D8:2",
+          "D8:3",
+          "D8:4",
+          "D8:5",
+          "D8:6",
+          "D8:7",
+          "D8:8",
+          "D31:17",
+          "D31:18",
+          "D31:19",
+          "D31:20",
+          "D31:21",
+          "D31:22",
+          "D31:23"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Kyle and not mentioned",
+        "llm_correct": 0,
+        "token_f1": 0.3333,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D8:1",
+          "D8:2",
+          "D8:3",
+          "D8:4",
+          "D8:5",
+          "D8:6",
+          "D8:7",
+          "D8:8",
+          "D17:10",
+          "D17:11",
+          "D17:12",
+          "D17:13",
+          "D17:14",
+          "D17:15",
+          "D17:16",
+          "D31:17",
+          "D31:18"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q48",
+    "conversation": 2,
+    "category": "2_temporal",
+    "question": "When did John have his first firefighter call-out?",
+    "gold": "The sunday before 3` July 2023",
+    "gold_evidence": [
+      "D26:4"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "23 July 2023",
+        "llm_correct": 0,
+        "token_f1": 0.4444,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D32:1",
+          "D26:3",
+          "D26:4",
+          "D26:2",
+          "D32:11",
+          "D26:6",
+          "D13:15",
+          "D21:18",
+          "D6:8",
+          "D28:13"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "2023-07-09",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D32:1",
+          "D26:3"
+        ]
+      },
+      "iterative_policy": {
+        "response": "2023-07-09",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D4:9",
+          "D4:10",
+          "D26:1",
+          "D26:2",
+          "D26:3",
+          "D26:4",
+          "D26:5",
+          "D26:6",
+          "D26:7",
+          "D26:8",
+          "D26:9",
+          "D26:10",
+          "D32:1",
+          "D32:2",
+          "D32:3",
+          "D32:4",
+          "D32:5",
+          "D32:6",
+          "D32:7",
+          "D32:8"
+        ]
+      },
+      "grpo_policy": {
+        "response": "2023-07-09",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D26:1",
+          "D26:2",
+          "D26:3",
+          "D26:4",
+          "D26:5",
+          "D26:6",
+          "D26:7",
+          "D26:8",
+          "D26:9",
+          "D26:10",
+          "D32:1",
+          "D32:2",
+          "D32:3",
+          "D32:4",
+          "D32:5",
+          "D32:6",
+          "D32:7",
+          "D32:8"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q5",
+    "conversation": 2,
+    "category": "2_temporal",
+    "question": "When did Maria go to the beach?",
+    "gold": "December 2022",
+    "gold_evidence": [
+      "D3:15"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "June 2023",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D19:21",
+          "D8:5",
+          "D3:14",
+          "D19:22",
+          "D13:30",
+          "D11:4",
+          "D24:10",
+          "D13:22",
+          "D16:11",
+          "D19:23"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "4 May 2023",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D19:22",
+          "D19:23",
+          "D19:24",
+          "D19:25",
+          "D19:26"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D13:20",
+          "D13:21",
+          "D13:22",
+          "D13:23",
+          "D13:30",
+          "D13:31",
+          "D13:32",
+          "D13:33",
+          "D13:34",
+          "D13:35",
+          "D16:9",
+          "D16:10",
+          "D16:11",
+          "D18:9",
+          "D18:10",
+          "D18:11",
+          "D18:12",
+          "D25:1",
+          "D25:2",
+          "D25:3"
+        ]
+      },
+      "grpo_policy": {
+        "response": "November 2022 and May 2023",
+        "llm_correct": 0,
+        "token_f1": 0.2857,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D13:20",
+          "D13:21",
+          "D13:22",
+          "D13:23",
+          "D13:24",
+          "D13:25",
+          "D13:26",
+          "D13:27",
+          "D13:28",
+          "D13:29",
+          "D16:9",
+          "D16:10",
+          "D16:11",
+          "D19:22",
+          "D19:23",
+          "D19:24",
+          "D19:25",
+          "D19:26"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q52",
+    "conversation": 2,
+    "category": "1_multi_hop",
+    "question": "Who have written notes of gratitude to Maria?",
+    "gold": "Cindy, Laura",
+    "gold_evidence": [
+      "D27:8",
+      "D21:19"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Cindy and Laura",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D27:8",
+          "D27:6",
+          "D27:7",
+          "D17:15",
+          "D21:19",
+          "D21:17",
+          "D7:11",
+          "D30:23",
+          "D28:7",
+          "D12:22"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Cindy, a shelter resident",
+        "llm_correct": 0,
+        "token_f1": 0.3333,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "Laura and Cindy",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D7:11",
+          "D7:12",
+          "D7:13",
+          "D7:14",
+          "D7:15",
+          "D7:16",
+          "D7:17",
+          "D21:18",
+          "D21:19",
+          "D21:20",
+          "D21:21",
+          "D23:9",
+          "D23:10",
+          "D23:11",
+          "D23:12",
+          "D23:13",
+          "D23:14",
+          "D26:13",
+          "D26:14",
+          "D26:15",
+          "D26:16",
+          "D26:17",
+          "D28:9",
+          "D28:10",
+          "D30:22",
+          "D30:23"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Laura and Cindy",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D7:11",
+          "D7:12",
+          "D7:13",
+          "D7:14",
+          "D7:15",
+          "D7:16",
+          "D7:17",
+          "D21:18",
+          "D21:19",
+          "D21:20",
+          "D21:21",
+          "D23:9",
+          "D23:10",
+          "D23:11",
+          "D23:12",
+          "D23:13",
+          "D23:14",
+          "D26:13",
+          "D26:14",
+          "D26:15",
+          "D26:16",
+          "D26:17",
+          "D28:9",
+          "D28:10",
+          "D30:22",
+          "D30:23"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q54",
+    "conversation": 2,
+    "category": "2_temporal",
+    "question": "When did Maria take up community work with her church friends?",
+    "gold": "August 4, 2023",
+    "gold_evidence": [
+      "D28:8"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "5 August 2023",
+        "llm_correct": 1,
+        "token_f1": 0.6667,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D14:10",
+          "D11:18",
+          "D28:8",
+          "D25:8",
+          "D9:9",
+          "D29:13",
+          "D23:8",
+          "D32:8",
+          "D6:17",
+          "D23:6"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "2023-08-04",
+        "llm_correct": 1,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "August 4, 2023",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D7:11",
+          "D7:12",
+          "D7:13",
+          "D7:14",
+          "D7:15",
+          "D7:16",
+          "D7:17",
+          "D14:9",
+          "D14:10",
+          "D14:11",
+          "D23:9",
+          "D23:10",
+          "D23:11",
+          "D23:12",
+          "D23:13",
+          "D23:14",
+          "D28:1",
+          "D28:2",
+          "D28:3",
+          "D28:4",
+          "D28:5",
+          "D28:6",
+          "D28:7",
+          "D28:8"
+        ]
+      },
+      "grpo_policy": {
+        "response": "August 4, 2023",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D7:11",
+          "D7:12",
+          "D7:13",
+          "D7:14",
+          "D7:15",
+          "D7:16",
+          "D7:17",
+          "D14:9",
+          "D14:10",
+          "D14:11",
+          "D26:13",
+          "D26:14",
+          "D26:15",
+          "D26:16",
+          "D26:17",
+          "D28:1",
+          "D28:2",
+          "D28:3",
+          "D28:4",
+          "D28:5",
+          "D28:6",
+          "D28:7",
+          "D28:8"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q56",
+    "conversation": 2,
+    "category": "2_temporal",
+    "question": "When did John participate in a 5K charity run?",
+    "gold": "first weekend of August 2023",
+    "gold_evidence": [
+      "D29:2",
+      "D29:4"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "9 August 2023",
+        "llm_correct": 1,
+        "token_f1": 0.5,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D29:4",
+          "D6:4",
+          "D29:9",
+          "D29:10",
+          "D10:11",
+          "D3:5",
+          "D10:10",
+          "D6:1",
+          "D28:11",
+          "D29:5"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "9 August 2023",
+        "llm_correct": 1,
+        "token_f1": 0.5,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D6:4",
+          "D29:4"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Last weekend",
+        "llm_correct": 0,
+        "token_f1": 0.2857,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D6:3",
+          "D6:4",
+          "D6:5",
+          "D21:1",
+          "D21:2",
+          "D21:3",
+          "D21:4",
+          "D29:1",
+          "D29:2",
+          "D29:3",
+          "D29:4",
+          "D29:5",
+          "D29:6",
+          "D29:7",
+          "D29:8",
+          "D32:14",
+          "D32:15",
+          "D32:16",
+          "D32:17"
+        ]
+      },
+      "grpo_policy": {
+        "response": "5 August 2023",
+        "llm_correct": 1,
+        "token_f1": 0.5,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D6:3",
+          "D6:4",
+          "D6:5",
+          "D29:1",
+          "D29:2",
+          "D29:3",
+          "D29:4",
+          "D29:5",
+          "D29:6",
+          "D29:7",
+          "D29:8",
+          "D32:1",
+          "D32:2",
+          "D32:3",
+          "D32:4",
+          "D32:5",
+          "D32:6",
+          "D32:7",
+          "D32:8"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q60",
+    "conversation": 2,
+    "category": "1_multi_hop",
+    "question": "What are Maria's dogs' names?",
+    "gold": "Coco, Shadow",
+    "gold_evidence": [
+      "D30:1",
+      "D31:4"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Shadow and Coco",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D31:3",
+          "D31:4",
+          "D30:1",
+          "D17:10",
+          "D17:4",
+          "D21:2",
+          "D31:8",
+          "D8:3",
+          "D17:2",
+          "D31:2"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Coco and Shadow",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D31:3",
+          "D19:22",
+          "D19:23",
+          "D19:24",
+          "D19:25",
+          "D19:26",
+          "D31:4"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Coco and Shadow",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 0.5,
+        "retrieved_dia_ids": [
+          "D3:1",
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D31:2",
+          "D31:3",
+          "D31:4",
+          "D31:5",
+          "D31:6",
+          "D31:7",
+          "D31:8",
+          "D31:9",
+          "D31:10",
+          "D31:11",
+          "D31:12",
+          "D31:13",
+          "D31:14",
+          "D31:15",
+          "D31:16"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Coco and Shadow",
+        "llm_correct": 1,
+        "token_f1": 0.8,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D30:1",
+          "D30:2",
+          "D30:3",
+          "D30:4",
+          "D30:5",
+          "D30:6",
+          "D30:7",
+          "D30:8",
+          "D31:2",
+          "D31:3",
+          "D31:4",
+          "D31:9",
+          "D31:10",
+          "D31:11",
+          "D31:12",
+          "D31:13",
+          "D31:14",
+          "D31:15",
+          "D31:16"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q70",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What kind of meal did John and his family make together in the photo shared by John?",
+    "gold": "pizza",
+    "gold_evidence": [
+      "D2:24"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Pizza",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:20",
+          "D2:23",
+          "D2:21",
+          "D13:16",
+          "D13:17",
+          "D2:24",
+          "D2:10",
+          "D5:12",
+          "D2:11",
+          "D13:23"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Pizza",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D2:23",
+          "D13:16"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Pizza",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:9",
+          "D2:10",
+          "D2:11",
+          "D2:12",
+          "D2:13",
+          "D2:14",
+          "D2:15",
+          "D2:16",
+          "D2:19",
+          "D2:20",
+          "D2:21",
+          "D2:22",
+          "D2:23",
+          "D2:24",
+          "D2:25",
+          "D2:26",
+          "D13:16",
+          "D16:9",
+          "D16:10",
+          "D16:11",
+          "D31:17",
+          "D31:18"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Pizza",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D2:9",
+          "D2:10",
+          "D2:11",
+          "D2:12",
+          "D2:13",
+          "D2:14",
+          "D2:15",
+          "D2:16",
+          "D2:19",
+          "D2:20",
+          "D2:21",
+          "D2:22",
+          "D2:23",
+          "D2:24",
+          "D2:25",
+          "D2:26",
+          "D13:16",
+          "D16:9",
+          "D16:10",
+          "D16:11",
+          "D31:17",
+          "D31:18"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q74",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "Why did Maria sit with the little girl at the shelter event in February 2023?",
+    "gold": "The girl seemed sad and had no other family",
+    "gold_evidence": [
+      "D5:10"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "To comfort and listen to the girl",
+        "llm_correct": 1,
+        "token_f1": 0.4,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D5:10",
+          "D21:1",
+          "D29:3",
+          "D11:16",
+          "D5:6",
+          "D25:8",
+          "D12:18",
+          "D20:7",
+          "D27:8",
+          "D32:14"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.1429,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.1429,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D11:13",
+          "D11:14",
+          "D11:15",
+          "D11:16",
+          "D11:17",
+          "D11:18",
+          "D11:19",
+          "D11:20",
+          "D21:1",
+          "D21:2",
+          "D21:3",
+          "D21:4",
+          "D29:2",
+          "D32:14",
+          "D32:15",
+          "D32:16",
+          "D32:17"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.1429,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D11:13",
+          "D11:14",
+          "D11:15",
+          "D11:16",
+          "D11:17",
+          "D11:18",
+          "D11:19",
+          "D11:20",
+          "D21:1",
+          "D21:2",
+          "D21:3",
+          "D21:4",
+          "D27:1",
+          "D27:2",
+          "D27:3",
+          "D27:4",
+          "D27:5",
+          "D27:6",
+          "D27:7",
+          "D27:8"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q75",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What did Jean go through before meeting Maria?",
+    "gold": "divorce, job loss, homelessness",
+    "gold_evidence": [
+      "D7:7"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D7:6",
+          "D4:15",
+          "D26:5",
+          "D2:2",
+          "D19:13",
+          "D22:21",
+          "D12:12",
+          "D14:14",
+          "D21:23",
+          "D18:3"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Divorce, job loss, homelessness",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D7:6"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Divorce, job loss, homelessness",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D7:1",
+          "D7:2",
+          "D7:3",
+          "D7:4",
+          "D7:5",
+          "D7:6",
+          "D7:7",
+          "D7:8",
+          "D12:11",
+          "D12:12",
+          "D12:13",
+          "D12:14",
+          "D12:15",
+          "D12:16",
+          "D19:9",
+          "D19:10",
+          "D19:11",
+          "D25:6",
+          "D25:7"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Divorce, job loss, homelessness",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D7:1",
+          "D7:2",
+          "D7:3",
+          "D7:4",
+          "D7:5",
+          "D7:6",
+          "D7:7",
+          "D7:8",
+          "D18:13",
+          "D18:14",
+          "D19:9",
+          "D19:10",
+          "D19:11",
+          "D25:6",
+          "D25:7"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q81",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "Where did Maria get the idea for the castle shadow box in her home?",
+    "gold": "England",
+    "gold_evidence": [
+      "D8:15"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "England trip a few years ago",
+        "llm_correct": 1,
+        "token_f1": 0.2857,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:15",
+          "D8:17",
+          "D24:10",
+          "D8:13",
+          "D8:11",
+          "D21:9",
+          "D32:12",
+          "D1:11",
+          "D25:10",
+          "D4:17"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "England trip",
+        "llm_correct": 1,
+        "token_f1": 0.6667,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:15"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Trip to England",
+        "llm_correct": 1,
+        "token_f1": 0.5,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D4:1",
+          "D4:2",
+          "D4:3",
+          "D4:4",
+          "D4:5",
+          "D4:6",
+          "D4:7",
+          "D4:8",
+          "D4:17",
+          "D8:11",
+          "D8:12",
+          "D8:13",
+          "D8:14",
+          "D8:15",
+          "D8:16",
+          "D21:8",
+          "D21:9",
+          "D31:2",
+          "D31:3",
+          "D31:4"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Trip to England",
+        "llm_correct": 1,
+        "token_f1": 0.5,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D4:17",
+          "D8:11",
+          "D8:12",
+          "D8:13",
+          "D8:14",
+          "D8:15",
+          "D8:16",
+          "D21:5",
+          "D21:6",
+          "D21:7",
+          "D21:8",
+          "D21:9",
+          "D21:10",
+          "D21:11",
+          "D21:12",
+          "D21:13",
+          "D21:14",
+          "D21:15",
+          "D21:16",
+          "D21:17",
+          "D31:2",
+          "D31:3",
+          "D31:4"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q84",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What did Maria participate in last weekend before April 10, 2023?",
+    "gold": "a 5K charity run",
+    "gold_evidence": [
+      "D10:10"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D18:21",
+          "D16:6",
+          "D25:8",
+          "D8:9",
+          "D24:10",
+          "D7:17",
+          "D10:12",
+          "D25:16",
+          "D29:3",
+          "D27:16"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Charity event on February 3, 2023",
+        "llm_correct": 0,
+        "token_f1": 0.2,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "Charity event on February 3, 2023",
+        "llm_correct": 0,
+        "token_f1": 0.2,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D8:9",
+          "D8:10",
+          "D11:13",
+          "D11:14",
+          "D11:15",
+          "D11:16",
+          "D11:17",
+          "D11:18",
+          "D11:19",
+          "D11:20",
+          "D25:1",
+          "D25:2",
+          "D25:3",
+          "D26:4",
+          "D32:14",
+          "D32:15",
+          "D32:16",
+          "D32:17"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Charity event on February 3, 2023",
+        "llm_correct": 0,
+        "token_f1": 0.2,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D8:9",
+          "D8:10",
+          "D11:13",
+          "D11:14",
+          "D11:15",
+          "D11:16",
+          "D11:17",
+          "D11:18",
+          "D11:19",
+          "D11:20",
+          "D25:1",
+          "D25:2",
+          "D25:3",
+          "D29:2",
+          "D32:14",
+          "D32:15",
+          "D32:16",
+          "D32:17"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q86",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What did John do that put a strain on his wallet?",
+    "gold": "His car broke down",
+    "gold_evidence": [
+      "D11:1"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D21:4",
+          "D30:14",
+          "D13:23",
+          "D6:8",
+          "D32:7",
+          "D13:29",
+          "D4:4",
+          "D26:14",
+          "D21:12",
+          "D21:18"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Repairing his broken-down car",
+        "llm_correct": 1,
+        "token_f1": 0.5,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D21:4"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Car broke down last Friday",
+        "llm_correct": 1,
+        "token_f1": 0.6667,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D4:9",
+          "D4:10",
+          "D5:12",
+          "D5:13",
+          "D5:14",
+          "D5:15",
+          "D5:16",
+          "D11:1",
+          "D11:2",
+          "D11:3",
+          "D11:4",
+          "D19:8",
+          "D21:1",
+          "D21:2",
+          "D21:3",
+          "D21:4",
+          "D32:14",
+          "D32:15",
+          "D32:16",
+          "D32:17"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Car broke down last Friday",
+        "llm_correct": 1,
+        "token_f1": 0.6667,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D4:9",
+          "D4:10",
+          "D11:1",
+          "D11:2",
+          "D11:3",
+          "D11:4",
+          "D21:1",
+          "D21:2",
+          "D21:3",
+          "D21:4",
+          "D30:14",
+          "D30:15",
+          "D30:16",
+          "D30:17",
+          "D30:18",
+          "D30:19",
+          "D30:20",
+          "D30:21"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q93",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "How has John's fitness improved since starting boot camps with his family?",
+    "gold": "More energy, gains in strength and endurance",
+    "gold_evidence": [
+      "D13:5"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Gains in strength and endurance",
+        "llm_correct": 1,
+        "token_f1": 0.8333,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D13:3",
+          "D13:15",
+          "D13:4",
+          "D25:17",
+          "D13:5",
+          "D19:2",
+          "D22:11",
+          "D25:19",
+          "D10:7",
+          "D19:4"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Increased energy and strength",
+        "llm_correct": 1,
+        "token_f1": 0.5455,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D13:3",
+          "D13:4"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Increased energy and strength gains",
+        "llm_correct": 1,
+        "token_f1": 0.6667,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:1",
+          "D1:2",
+          "D1:3",
+          "D1:4",
+          "D1:5",
+          "D1:6",
+          "D1:7",
+          "D1:8",
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D13:1",
+          "D13:2",
+          "D13:3",
+          "D13:4",
+          "D13:5",
+          "D13:6",
+          "D13:7",
+          "D13:8",
+          "D21:5",
+          "D21:6",
+          "D21:7"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Increased energy and strength gains",
+        "llm_correct": 1,
+        "token_f1": 0.6667,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D1:1",
+          "D1:2",
+          "D1:3",
+          "D1:4",
+          "D1:5",
+          "D1:6",
+          "D1:7",
+          "D1:8",
+          "D10:6",
+          "D10:7",
+          "D10:8",
+          "D13:1",
+          "D13:2",
+          "D13:3",
+          "D13:4",
+          "D13:5",
+          "D13:6",
+          "D13:7",
+          "D13:8"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q95",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What activity did Maria and her mom do together in May 2023?",
+    "gold": "Made dinner together",
+    "gold_evidence": [
+      "D13:16"
+    ],
+    "discordant_across_arms": true,
+    "arms": {
+      "flat_rag": {
+        "response": "Not mentioned in the conversation",
+        "llm_correct": 0,
+        "token_f1": 0.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D31:18",
+          "D31:22",
+          "D31:20",
+          "D27:16",
+          "D9:5",
+          "D25:8",
+          "D12:16",
+          "D21:11",
+          "D13:10",
+          "D18:21"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Made dinner together",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D31:18"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Made dinner together",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D2:17",
+          "D2:18",
+          "D8:9",
+          "D8:10",
+          "D14:22",
+          "D14:23",
+          "D23:3",
+          "D23:9",
+          "D23:10",
+          "D23:11",
+          "D23:12",
+          "D23:13",
+          "D23:14",
+          "D25:8",
+          "D25:9",
+          "D31:17",
+          "D31:18",
+          "D32:14",
+          "D32:15",
+          "D32:16",
+          "D32:17"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Made dinner together",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": [
+          "D1:1",
+          "D1:2",
+          "D1:3",
+          "D1:4",
+          "D1:5",
+          "D1:6",
+          "D1:7",
+          "D1:8",
+          "D2:17",
+          "D2:18",
+          "D8:9",
+          "D8:10",
+          "D11:13",
+          "D11:14",
+          "D11:15",
+          "D11:16",
+          "D11:17",
+          "D11:18",
+          "D11:19",
+          "D11:20",
+          "D25:8",
+          "D25:9",
+          "D31:17",
+          "D31:18"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q96",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What did Maria do to feel closer to a community and her faith?",
+    "gold": "joined a nearby church",
+    "gold_evidence": [
+      "D14:10"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Joined church and bought cross necklace",
+        "llm_correct": 1,
+        "token_f1": 0.4,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D14:10",
+          "D11:18",
+          "D11:20",
+          "D11:10",
+          "D5:14",
+          "D9:9",
+          "D12:10",
+          "D23:10",
+          "D21:11",
+          "D12:14"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Joined church and bought cross necklace",
+        "llm_correct": 1,
+        "token_f1": 0.4,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D14:10",
+          "D11:20"
+        ]
+      },
+      "iterative_policy": {
+        "response": "Joined a nearby church",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D5:12",
+          "D5:13",
+          "D5:14",
+          "D5:15",
+          "D5:16",
+          "D11:13",
+          "D11:14",
+          "D11:15",
+          "D11:16",
+          "D11:17",
+          "D11:18",
+          "D11:19",
+          "D11:20",
+          "D14:9",
+          "D14:10",
+          "D14:11",
+          "D14:22",
+          "D14:23",
+          "D27:12",
+          "D27:13"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Joined a nearby church",
+        "llm_correct": 1,
+        "token_f1": 1.0,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D5:12",
+          "D5:13",
+          "D5:14",
+          "D5:15",
+          "D5:16",
+          "D11:13",
+          "D11:14",
+          "D11:15",
+          "D11:16",
+          "D11:17",
+          "D11:18",
+          "D11:19",
+          "D11:20",
+          "D14:9",
+          "D14:10",
+          "D14:11",
+          "D32:14",
+          "D32:15",
+          "D32:16",
+          "D32:17"
+        ]
+      }
+    }
+  },
+  {
+    "qid": "c2_q98",
+    "conversation": 2,
+    "category": "4_single_hop",
+    "question": "What did John host for the veterans in May 2023 as part of the project?",
+    "gold": "a small party to share their stories",
+    "gold_evidence": [
+      "D15:13"
+    ],
+    "discordant_across_arms": false,
+    "arms": {
+      "flat_rag": {
+        "response": "Small party for veterans",
+        "llm_correct": 1,
+        "token_f1": 0.3636,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D15:9",
+          "D15:3",
+          "D15:1",
+          "D15:17",
+          "D24:1",
+          "D15:13",
+          "D15:11",
+          "D15:15",
+          "D27:1",
+          "D29:4"
+        ]
+      },
+      "harmonic_rrf": {
+        "response": "Small party for veterans",
+        "llm_correct": 1,
+        "token_f1": 0.3636,
+        "evidence_recall": 0.0,
+        "retrieved_dia_ids": []
+      },
+      "iterative_policy": {
+        "response": "Small party for veterans",
+        "llm_correct": 1,
+        "token_f1": 0.3636,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D8:17",
+          "D8:18",
+          "D8:19",
+          "D8:20",
+          "D15:1",
+          "D15:2",
+          "D15:3",
+          "D15:4",
+          "D15:5",
+          "D15:6",
+          "D15:7",
+          "D15:8",
+          "D15:9",
+          "D15:10",
+          "D15:11",
+          "D15:12",
+          "D15:13",
+          "D15:14",
+          "D15:15",
+          "D15:16",
+          "D15:17",
+          "D15:18"
+        ]
+      },
+      "grpo_policy": {
+        "response": "Small party for veterans",
+        "llm_correct": 1,
+        "token_f1": 0.3636,
+        "evidence_recall": 1.0,
+        "retrieved_dia_ids": [
+          "D15:1",
+          "D15:2",
+          "D15:3",
+          "D15:4",
+          "D15:5",
+          "D15:6",
+          "D15:7",
+          "D15:8",
+          "D15:9",
+          "D15:10",
+          "D15:11",
+          "D15:12",
+          "D15:13",
+          "D15:14",
+          "D15:15",
+          "D15:16",
+          "D15:17",
+          "D15:18",
+          "D24:1",
+          "D24:2"
+        ]
+      }
+    }
+  }
+]

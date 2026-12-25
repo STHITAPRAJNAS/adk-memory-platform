@@ -205,11 +205,12 @@ curl -X POST http://memory.internal:8095/v1/apps/register \
 
 #### 4.2 Connect Agents (Zero DB Credentials Required in Agent Pods)
 
-1. **Google ADK Agent — Zero-Boilerplate Native `CompositeMemoryAdkPlugin` (`pip install "agentic-composite-memory[adk]"`)**:
+1. **Google ADK Agent — Durable `CompositeAdkSessionService` + Zero-Boilerplate `CompositeMemoryAdkPlugin` (`pip install "agentic-composite-memory[adk]"`)**:
    ```python
    from google.adk.agents import LlmAgent
    from google.adk.runners import Runner
    from agentic_composite_memory import (
+       CompositeAdkSessionService,
        CompositeMemoryAdkPlugin,
        RemoteCompositeMemoryService,
        get_adk_memory_tools,
@@ -219,8 +220,14 @@ curl -X POST http://memory.internal:8095/v1/apps/register \
        base_url="http://memory.internal:8095",
        api_key=AGENT_JWT,  # scoped to tenant_id="acme_prod", allowed_apps=["order_concierge"]
    )
-   # Automatically recalls 3-tier memory before model calls, captures ADK tool traces,
-   # and queues turn + trace commits onto the server's managed BackgroundTaskManager!
+   # Durable multi-pod BaseSessionService with rolling working-window compaction,
+   # cross-session `user:*` state, and automatic session -> 4-tier long-term consolidation!
+   session_service = CompositeAdkSessionService(
+       memory,
+       max_verbatim_events=12,
+       auto_consolidate_every_n=4,
+       consolidate_in_background=True,
+   )
    memory_plugin = CompositeMemoryAdkPlugin(
        memory,
        default_app_name="acme_prod:order_concierge",
@@ -240,10 +247,11 @@ curl -X POST http://memory.internal:8095/v1/apps/register \
    )
    ```
 
-2. **LangGraph Agent — Zero-Boilerplate `pre_model_hook` + `post_model_hook` & `BaseStore` (`pip install "agentic-composite-memory[langgraph]"`)**:
+2. **LangGraph Agent — Durable `CompositeLangGraphCheckpointer` + `pre_model_hook` / `post_model_hook` & `BaseStore` (`pip install "agentic-composite-memory[langgraph]"`)**:
    ```python
    from langgraph.prebuilt import create_react_agent
    from agentic_composite_memory import (
+       CompositeLangGraphCheckpointer,
        LangGraphCompositeMemoryStore,
        RemoteCompositeMemoryService,
        create_langgraph_memory_nodes,
@@ -252,13 +260,20 @@ curl -X POST http://memory.internal:8095/v1/apps/register \
 
    memory = RemoteCompositeMemoryService(base_url="http://memory.internal:8095", api_key=AGENT_JWT)
    store = LangGraphCompositeMemoryStore(memory, default_app_name="acme_prod:sre_commander", background_commit=True)
+   checkpointer = CompositeLangGraphCheckpointer(
+       memory,
+       default_app_name="acme_prod:sre_commander",
+       max_verbatim_messages=12,
+       consolidate_every_n_messages=6,
+   )
    hooks = create_langgraph_model_hooks(memory, default_app_name="acme_prod:sre_commander", background_commit=True)
 
-   # Native ReAct wiring: `pre_model_hook` injects 3-tier memory; `post_model_hook` queues turn + paired ToolMessage traces!
+   # Native ReAct wiring: cross-pod checkpointer + 3-tier memory recall & paired ToolMessage trace commits!
    graph = create_react_agent(
        model,
        tools=sre_tools,
        store=store,
+       checkpointer=checkpointer,
        pre_model_hook=hooks.pre_model_hook,
        post_model_hook=hooks.post_model_hook,
    )

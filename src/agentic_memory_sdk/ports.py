@@ -9,6 +9,7 @@ from .models import (
     GraphEdgeMutation,
     GraphFactReadResult,
     GraphVertexUpsert,
+    ManagedSessionRecord,
     OutboxOperation,
     PlatformTenantContext,
     PlaybookRecord,
@@ -218,6 +219,71 @@ class OntologyExtractorAdapter(Protocol):
     ) -> ExtractionPayload: ...
 
 
+@runtime_checkable
+class SessionStoreAdapter(Protocol):
+    """
+    Hexagonal Port for Durable Multi-Pod Active Agent Sessions, Rolling Working-Window
+    Compaction State, Cross-Session User State, and LangGraph Thread Checkpoints.
+    Implementations:
+      - `PostgresSessionStoreAdapter` (PostgreSQL with fail-closed `FORCE ROW LEVEL SECURITY`)
+      - `RedisSessionStoreAdapter` (Redis with native key TTL expiration)
+      - `InMemorySessionStoreAdapter` (Zero-dependency local / test reference store)
+    """
+
+    async def upsert_session(
+        self,
+        tenant_id: str,
+        record: ManagedSessionRecord,
+        ttl_seconds: int | None = None,
+        expected_revision: int | None = None,
+    ) -> ManagedSessionRecord: ...
+
+    async def get_session(
+        self,
+        tenant_id: str,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+    ) -> ManagedSessionRecord | None: ...
+
+    async def list_sessions(
+        self,
+        tenant_id: str,
+        app_name: str,
+        user_id: str | None = None,
+    ) -> list[ManagedSessionRecord]: ...
+
+    async def delete_session(
+        self,
+        tenant_id: str,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+    ) -> bool: ...
+
+    async def get_user_state(
+        self,
+        tenant_id: str,
+        app_name: str,
+        user_id: str,
+    ) -> dict[str, Any]: ...
+
+    async def upsert_user_state(
+        self,
+        tenant_id: str,
+        app_name: str,
+        user_id: str,
+        state_patch: dict[str, Any],
+    ) -> dict[str, Any]: ...
+
+    async def purge_user_sessions(
+        self,
+        tenant_id: str,
+        app_name: str,
+        user_id: str,
+    ) -> int: ...
+
+
 __all__ = [
     "RegistryStoreAdapter",
     "EpisodicStoreAdapter",
@@ -227,5 +293,6 @@ __all__ = [
     "PlaybookStoreAdapter",
     "EmbeddingAdapter",
     "OntologyExtractorAdapter",
+    "SessionStoreAdapter",
     "Any",
 ]

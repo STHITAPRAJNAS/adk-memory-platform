@@ -856,30 +856,127 @@ class HarmonicFrontierExpander:
         *,
         max_parents: int = 10,
         collapse_covered_children: bool = False,
+        query: str = "",
+        max_hydration_tokens: int | None = None,
     ) -> tuple[list[EpisodicRecord], list[str]]:
         """
-        Dereferences `parent_segment_id` links on atomic factual or child turn episodes so callers
-        with `hydrate_parent_segments=True` receive full coherent topical conversation episodes,
-        ranked by corroborating child hit count and score.
+        Dereferences `parent_segment_id` / `parent_segment_ids` links on atomic factual or child turn
+        episodes so callers with `hydrate_parent_segments=True` receive coherent topical conversation
+        episodes, ranked by corroborating child hit count, child score, and submodular marginal
+        query/evidence coverage per token when `max_hydration_tokens` is set.
         """
         if not hasattr(self.seed_store, "get_episodes_by_ids") or not episodes:
             return list(episodes), []
-        existing_ids = {ep.episode_id for ep in episodes}
+
+        non_parent_episodes = [
+            ep for ep in episodes if not ep.metadata.get("is_parent_segment")
+        ]
+        existing_parents = [
+            ep for ep in episodes if ep.metadata.get("is_parent_segment")
+        ]
+        existing_parent_ids = {ep.episode_id for ep in existing_parents}
+
         parent_rank: dict[str, tuple[int, float]] = {}
-        for ep in episodes:
-            pid = ep.metadata.get("parent_segment_id")
-            if isinstance(pid, str) and pid and pid not in existing_ids:
+        for p_ep in existing_parents:
+            parent_rank[p_ep.episode_id] = (1, max(0.6, float(p_ep.score or 0.6)))
+
+        missing_pids: list[str] = []
+        for ep in non_parent_episodes:
+            raw_pids: list[str] = []
+            single_pid = ep.metadata.get("parent_segment_id")
+            if isinstance(single_pid, str) and single_pid:
+                raw_pids.append(single_pid)
+            for m_pid in ep.metadata.get("parent_segment_ids") or []:
+                if isinstance(m_pid, str) and m_pid and m_pid not in raw_pids:
+                    raw_pids.append(m_pid)
+            for pid in raw_pids:
                 cnt, best_sc = parent_rank.get(pid, (0, 0.0))
                 parent_rank[pid] = (cnt + 1, max(best_sc, float(ep.score or 0.0)))
-        active_parents: list[EpisodicRecord] = []
-        if parent_rank:
-            ranked_pids = sorted(
-                parent_rank.keys(),
-                key=lambda pid: parent_rank[pid],
+                if pid not in existing_parent_ids and pid not in missing_pids:
+                    missing_pids.append(pid)
+
+        fetched_active: list[EpisodicRecord] = []
+        if missing_pids:
+            pool_cap = max(1, max_parents * 2 if max_hydration_tokens else max_parents)
+            ranked_missing = sorted(
+                missing_pids,
+                key=lambda pid: parent_rank.get(pid, (0, 0.0)),
                 reverse=True,
-            )[: max(1, max_parents)]
-            parents = await getattr(self.seed_store, "get_episodes_by_ids")(ctx, ranked_pids)
-            active_parents = HarmonicWeightedRRF._filter_active(parents)
+            )[:pool_cap]
+            parents = await getattr(self.seed_store, "get_episodes_by_ids")(ctx, ranked_missing)
+            fetched_active = HarmonicWeightedRRF._filter_active(parents)
+
+        candidate_parents_by_id: dict[str, EpisodicRecord] = {
+            p.episode_id: p for p in existing_parents
+        }
+        for p in fetched_active:
+            candidate_parents_by_id.setdefault(p.episode_id, p)
+
+        active_parents: list[EpisodicRecord] = []
+        if candidate_parents_by_id:
+            if max_hydration_tokens is not None and max_hydration_tokens > 0:
+                q_tokens = {
+                    w.lower()
+                    for w in HarmonicDistiller._meaningful_words(query)
+                    if len(w) >= 3
+                }
+                covered_tokens: set[str] = set()
+                for ep in non_parent_episodes:
+                    if ep.metadata.get("is_atomic_fact") or not collapse_covered_children:
+                        covered_tokens.update(
+                            w.lower() for w in re.findall(r"[A-Za-z0-9_\-]{3,}", ep.content_text)
+                        )
+                remaining = list(candidate_parents_by_id.values())
+                used_tokens = 0
+                while remaining and len(active_parents) < max(1, max_parents):
+                    best_idx = -1
+                    best_density = -1.0
+                    best_cost = 0
+                    for idx, cand_p in enumerate(remaining):
+                        est_cost = max(25, len(cand_p.content_text) // 4)
+                        allow_first = (
+                            not active_parents
+                            and est_cost <= max(int(max_hydration_tokens * 1.4), 320)
+                        )
+                        if used_tokens + est_cost > max_hydration_tokens and not allow_first:
+                            continue
+                        p_toks = {
+                            w.lower()
+                            for w in re.findall(r"[A-Za-z0-9_\-]{3,}", cand_p.content_text)
+                        }
+                        novel_q = len((q_tokens & p_toks) - covered_tokens)
+                        novel_all = len(p_toks - covered_tokens)
+                        c_hits, c_score = parent_rank.get(cand_p.episode_id, (1, 0.5))
+                        gain = (
+                            (2.5 * c_hits)
+                            + (2.0 * c_score)
+                            + (1.8 * novel_q)
+                            + (0.35 * min(8.0, novel_all / 5.0))
+                        )
+                        density = gain / math.pow(float(max(40, est_cost)), 0.65)
+                        if density > best_density:
+                            best_density = density
+                            best_idx = idx
+                            best_cost = est_cost
+                    if best_idx < 0:
+                        break
+                    chosen_p = remaining.pop(best_idx)
+                    active_parents.append(chosen_p)
+                    used_tokens += best_cost
+                    covered_tokens.update(
+                        w.lower()
+                        for w in re.findall(r"[A-Za-z0-9_\-]{3,}", chosen_p.content_text)
+                    )
+            else:
+                ranked_all = sorted(
+                    candidate_parents_by_id.keys(),
+                    key=lambda pid: parent_rank.get(pid, (0, 0.0)),
+                    reverse=True,
+                )
+                active_parents = [
+                    candidate_parents_by_id[pid]
+                    for pid in ranked_all[: max(1, max_parents)]
+                ]
 
         covered_child_ids: set[str] = set()
         if collapse_covered_children:
@@ -887,32 +984,25 @@ class HarmonicFrontierExpander:
                 for cid in p_ep.metadata.get("child_episode_ids") or []:
                     if isinstance(cid, str) and cid:
                         covered_child_ids.add(cid)
-            for ep in episodes:
-                if ep.metadata.get("is_parent_segment"):
-                    for cid in ep.metadata.get("child_episode_ids") or []:
-                        if isinstance(cid, str) and cid:
-                            covered_child_ids.add(cid)
-
-        if not active_parents and not covered_child_ids:
-            return list(episodes), []
 
         hydrated: list[EpisodicRecord] = []
-        for ep in episodes:
+        for ep in non_parent_episodes:
             if (
                 collapse_covered_children
                 and ep.episode_id in covered_child_ids
                 and not ep.metadata.get("is_atomic_fact")
-                and not ep.metadata.get("is_parent_segment")
             ):
                 continue
             hydrated.append(ep)
 
+        kept_ids = {ep.episode_id for ep in hydrated}
         added_ids: list[str] = []
         for p_ep in active_parents:
-            if p_ep.episode_id not in existing_ids:
+            if p_ep.episode_id not in kept_ids:
                 hydrated.append(p_ep.model_copy(update={"score": max(0.55, p_ep.score)}))
-                existing_ids.add(p_ep.episode_id)
-                added_ids.append(p_ep.episode_id)
+                kept_ids.add(p_ep.episode_id)
+                if p_ep.episode_id not in existing_parent_ids:
+                    added_ids.append(p_ep.episode_id)
         return hydrated, added_ids
 
     async def hydrate_adjacent_turns(
@@ -994,11 +1084,14 @@ class IterativePolicyRetriever:
         max_steps: int = 3,
         enable_relaxed_frontier: bool = True,
         policy_llm_fn: Callable[[str], Awaitable[str | dict[str, Any]]] | None = None,
+        grpo_controller: Any = None,
     ):
         self.seed_store = seed_store
         self.embedder = embedder
         self.max_steps = max_steps
         self.policy_llm_fn = policy_llm_fn
+        self.grpo_controller = grpo_controller
+        self._grpo_emb_cache: dict[str, list[float]] = {}
         self.expander = HarmonicFrontierExpander(
             seed_store=seed_store,
             embedder=embedder,
@@ -1166,6 +1259,17 @@ class IterativePolicyRetriever:
         trace: Sequence[PolicyRetrievalStep],
         queried_history: set[str],
     ) -> PolicyRetrievalDecision:
+        if self.grpo_controller is not None:
+            return await self.grpo_controller.decide(
+                user_question=user_question,
+                working_set=working_set,
+                frontier=frontier,
+                step=step,
+                max_steps=self.max_steps,
+                queried_history=queried_history,
+                embedder=self.embedder,
+                emb_cache=self._grpo_emb_cache,
+            )
         if self.policy_llm_fn is not None:
             frontier_text, alias_map = self._format_frontier_with_aliases(frontier)
             prompt = ITERATIVE_POLICY_PROMPT.format(
@@ -1270,6 +1374,7 @@ class IterativePolicyRetriever:
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
         max_parent_segments: int = 10,
+        max_hydration_tokens: int | None = None,
         collapse_covered_children: bool = False,
         hydrate_session_window: bool = False,
         chronological_order: bool = False,
@@ -1468,6 +1573,8 @@ class IterativePolicyRetriever:
                 working_set,
                 max_parents=max_parent_segments,
                 collapse_covered_children=collapse_covered_children,
+                query=query,
+                max_hydration_tokens=max_hydration_tokens,
             )
             if parent_ids:
                 trace.append(
@@ -2833,4 +2940,233 @@ class HarmonicAtomicFactDistiller:
             if len(fallback_out) >= max_facts:
                 break
         return fallback_out
+
+
+class ConceptAbstractionConsolidator:
+    """
+    Concept-Level Primary Abstraction Consolidator.
+
+    Consolidates fragmented or evolving `DistilledAtomicFact` entries within a batch and
+    across sessions when they share the same lead subject entity, zero conflicting alphanumeric
+    identifiers (sibling-ID safety), and high core concept/aspect token overlap.
+    Preserves chronological progression, unions `cue_anchors`, and carries forward all
+    corroborating `parent_segment_ids` and `source_episode_ids`.
+    """
+
+    _EXPLICIT_CODE_RE = re.compile(
+        r"\b(?:[A-Z]{2,}[A-Za-z0-9]*(?:-[A-Za-z0-9]+)+|[A-Za-z]+-\d{2,}|\d{3,})\b"
+    )
+    _TEMPORAL_NOISE = frozenset(
+        {
+            "january",
+            "february",
+            "march",
+            "april",
+            "may",
+            "june",
+            "july",
+            "august",
+            "september",
+            "october",
+            "november",
+            "december",
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+            "sunday",
+            "currently",
+            "recently",
+            "previously",
+            "updated",
+            "update",
+            "status",
+            "detail",
+            "details",
+        }
+    )
+
+    @classmethod
+    def concept_signature(
+        cls,
+        primary_abstraction: str,
+        cues: Sequence[str] = (),
+        fact_text: str = "",
+    ) -> tuple[str, frozenset[str], frozenset[str]]:
+        """Returns `(lead_subject_low, explicit_codes_low, core_aspect_tokens)`."""
+        ents = HarmonicDistiller._extract_candidate_entities(
+            primary_abstraction or fact_text
+        )
+        lead_subj = ents[0].lower() if ents else ""
+        subj_tokens = set(re.findall(r"[a-z0-9_\-]+", lead_subj))
+
+        codes = frozenset(
+            m.group(0).lower()
+            for m in cls._EXPLICIT_CODE_RE.finditer(f"{primary_abstraction} {fact_text}")
+            if not re.fullmatch(r"(?:19|20)\d{2}", m.group(0))  # exclude 4-digit calendar years
+        )
+        raw_abs_words = HarmonicDistiller._meaningful_words(primary_abstraction)
+        aspects = frozenset(
+            w.lower()
+            for w in raw_abs_words
+            if len(w) >= 3
+            and w.lower() not in subj_tokens
+            and w.lower() not in cls._TEMPORAL_NOISE
+            and not re.fullmatch(r"\d+", w)
+        )
+        if len(aspects) < 2 and cues:
+            raw_cue_words = HarmonicDistiller._meaningful_words(
+                f"{primary_abstraction} {' '.join(cues[:2])}"
+            )
+            aspects = frozenset(
+                w.lower()
+                for w in raw_cue_words
+                if len(w) >= 3
+                and w.lower() not in subj_tokens
+                and w.lower() not in cls._TEMPORAL_NOISE
+                and not re.fullmatch(r"\d+", w)
+            )
+        if not lead_subj and raw_abs_words:
+            lead_subj = raw_abs_words[0].lower()
+        return lead_subj, codes, aspects
+
+    @classmethod
+    def concepts_compatible(
+        cls,
+        sig_a: tuple[str, frozenset[str], frozenset[str]],
+        sig_b: tuple[str, frozenset[str], frozenset[str]],
+        *,
+        min_aspect_overlap: float = 0.72,
+    ) -> bool:
+        subj_a, codes_a, asp_a = sig_a
+        subj_b, codes_b, asp_b = sig_b
+        if not subj_a or not subj_b or subj_a != subj_b:
+            return False
+        # Never merge sibling IDs (e.g. ORD-99201 vs ORD-99202)
+        if codes_a and codes_b and codes_a != codes_b:
+            return False
+        if not asp_a or not asp_b:
+            return False
+        overlap = len(asp_a & asp_b) / float(max(1, min(len(asp_a), len(asp_b))))
+        return overlap >= min_aspect_overlap
+
+    @staticmethod
+    def merge_fact_sentences(
+        existing_text: str,
+        new_text: str,
+        *,
+        max_chars: int = 680,
+    ) -> str:
+        ex_clean = existing_text.strip().rstrip(".")
+        nw_clean = new_text.strip()
+        if not ex_clean:
+            return nw_clean
+        if nw_clean.lower().rstrip(".") in ex_clean.lower():
+            return existing_text.strip()
+        if ex_clean.lower() in nw_clean.lower():
+            return nw_clean
+        combined = f"{ex_clean}; {nw_clean}"
+        if len(combined) <= max_chars:
+            return combined
+        return combined[-max_chars:]
+
+    @classmethod
+    def consolidate_staged_batch(
+        cls,
+        staged_facts: Sequence[tuple[list[EpisodicRecord], str | None, int, str, str, list[str]]],
+        *,
+        min_aspect_overlap: float = 0.72,
+    ) -> list[tuple[list[EpisodicRecord], list[str], int, str, str, list[str]]]:
+        """
+        Consolidates intra-batch `(seg_children, parent_id, first_turn_idx, index, fact_text, cues)`
+        tuples into `(merged_children, parent_ids, first_turn_idx, index, merged_fact_text, merged_cues)`.
+        """
+        groups: list[dict[str, Any]] = []
+        for seg_children, parent_id, first_turn_idx, c_idx, c_ft, c_cues in staged_facts:
+            sig = cls.concept_signature(c_idx, c_cues, c_ft)
+            matched_g: dict[str, Any] | None = None
+            for g in groups:
+                if cls.concepts_compatible(
+                    g["sig"], sig, min_aspect_overlap=min_aspect_overlap
+                ):
+                    matched_g = g
+                    break
+            if matched_g is None:
+                groups.append(
+                    {
+                        "sig": sig,
+                        "children": list(seg_children),
+                        "seen_child_ids": {c.episode_id for c in seg_children},
+                        "parent_ids": [parent_id] if parent_id else [],
+                        "first_turn_idx": first_turn_idx,
+                        "index": c_idx,
+                        "fact_text": c_ft,
+                        "cues": list(dict.fromkeys(c_cues))[:6],
+                    }
+                )
+            else:
+                for ch in seg_children:
+                    if ch.episode_id not in matched_g["seen_child_ids"]:
+                        matched_g["children"].append(ch)
+                        matched_g["seen_child_ids"].add(ch.episode_id)
+                if parent_id and parent_id not in matched_g["parent_ids"]:
+                    matched_g["parent_ids"].append(parent_id)
+                matched_g["fact_text"] = cls.merge_fact_sentences(
+                    matched_g["fact_text"], c_ft
+                )
+                matched_g["cues"] = list(
+                    dict.fromkeys([*matched_g["cues"], *c_cues])
+                )[:6]
+
+        return [
+            (
+                g["children"],
+                g["parent_ids"],
+                g["first_turn_idx"],
+                g["index"],
+                g["fact_text"],
+                g["cues"],
+            )
+            for g in groups
+        ]
+
+    @classmethod
+    def find_cross_session_concept_match(
+        cls,
+        *,
+        c_idx: str,
+        c_ft: str,
+        c_cues: Sequence[str],
+        reconciliation_pool: Sequence[EpisodicRecord],
+        min_aspect_overlap: float = 0.72,
+    ) -> EpisodicRecord | None:
+        """
+        Finds the most recent active `is_atomic_fact` episode in `reconciliation_pool` sharing
+        the same core concept abstraction so cross-session updates consolidate rather than fragment.
+        """
+        new_sig = cls.concept_signature(c_idx, c_cues, c_ft)
+        best_ep: EpisodicRecord | None = None
+        best_overlap = 0.0
+        for ep in reconciliation_pool:
+            if not ep.metadata.get("is_atomic_fact"):
+                continue
+            if ep.metadata.get("reconciled_status") in ("SUPERSEDED", "RESOLVED"):
+                continue
+            old_idx = ep.primary_abstraction or str(ep.metadata.get("primary_abstraction") or "")
+            old_cues = ep.cue_anchors or list(ep.metadata.get("cue_anchors") or [])
+            old_sig = cls.concept_signature(old_idx, old_cues, ep.content_text)
+            if not cls.concepts_compatible(
+                new_sig, old_sig, min_aspect_overlap=min_aspect_overlap
+            ):
+                continue
+            ov = len(new_sig[2] & old_sig[2]) / float(
+                max(1, min(len(new_sig[2]), len(old_sig[2])))
+            )
+            if ov >= best_overlap:
+                best_overlap = ov
+                best_ep = ep
+        return best_ep
+
 

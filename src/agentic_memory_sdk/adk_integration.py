@@ -6,8 +6,71 @@ from typing import Any, Sequence
 
 import httpx
 
-from .models import AppMemoryManifest, DomainPackSpec, ExtractionMode, ReasoningTraceStep
+from .models import (
+    ActiveSessionTurn,
+    AppMemoryManifest,
+    DomainPackSpec,
+    ExtractionMode,
+    ExtractionProfile,
+    HydratedPromptResponse,
+    IntentRouteDecision,
+    IntentRouteSpec,
+    ManagedSessionRecord,
+    ReasoningTraceStep,
+    SemanticCacheEntry,
+)
 from .service import BaseMemoryService, Event, MemoryEntry, SearchMemoryResponse, Session, types
+
+# Graceful ADK BaseSessionService import so `CompositeAdkSessionService` is a real Google ADK `BaseSessionService`
+try:
+    from google.adk.sessions.base_session_service import (  # type: ignore
+        BaseSessionService as _AdkSessionServiceBase,
+        GetSessionConfig,
+        ListSessionsResponse,
+    )
+    from google.adk.sessions.state import State as _AdkState  # type: ignore
+
+    HAS_ADK_SESSIONS = True
+except ImportError:
+    HAS_ADK_SESSIONS = False
+
+    class GetSessionConfig:  # type: ignore
+        def __init__(
+            self,
+            num_recent_events: int | None = None,
+            after_timestamp: float | None = None,
+        ):
+            self.num_recent_events = num_recent_events
+            self.after_timestamp = after_timestamp
+
+    class ListSessionsResponse:  # type: ignore
+        def __init__(self, sessions: list[Any] | None = None):
+            self.sessions = list(sessions or [])
+
+    class _AdkState:  # type: ignore
+        TEMP_PREFIX = "temp:"
+
+    class _AdkSessionServiceBase:  # type: ignore
+        async def append_event(self, session: Any, event: Any) -> Any:
+            if getattr(event, "partial", False):
+                return event
+            actions = getattr(event, "actions", None)
+            state_delta = getattr(actions, "state_delta", None) if actions else None
+            if state_delta and hasattr(session, "state"):
+                for k, v in list(state_delta.items()):
+                    if str(k).startswith("temp:"):
+                        session.state[k] = v
+                trimmed = {
+                    k: v for k, v in state_delta.items() if not str(k).startswith("temp:")
+                }
+                actions.state_delta = trimmed
+                for k, v in trimmed.items():
+                    session.state[k] = v
+            session.events.append(event)
+            return event
+
+        async def flush(self) -> None:
+            return None
 
 # Graceful ADK BasePlugin import so `CompositeMemoryAdkPlugin` is a real Google ADK `BasePlugin`
 try:
@@ -241,6 +304,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         custom_metadata: dict[str, Any] | None = None,
         defer_extraction: bool | None = None,
         extraction_mode: ExtractionMode | str | None = None,
+        extraction_profile: ExtractionProfile | str | None = None,
         segment_topically: bool = False,
         extract_atomic_facts: bool = False,
         background: bool = False,
@@ -265,6 +329,11 @@ class RemoteCompositeMemoryService(BaseMemoryService):
             if isinstance(extraction_mode, ExtractionMode)
             else extraction_mode
         )
+        profile_str = (
+            extraction_profile.value
+            if isinstance(extraction_profile, ExtractionProfile)
+            else extraction_profile
+        )
         return await self._request(
             "POST",
             "/v1/memory/events",
@@ -276,6 +345,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "custom_metadata": custom_metadata or {},
                 "defer_extraction": defer_extraction,
                 "extraction_mode": mode_str,
+                "extraction_profile": profile_str,
                 "segment_topically": segment_topically,
                 "extract_atomic_facts": extract_atomic_facts,
                 "background": background,
@@ -404,6 +474,13 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         decompose_query: bool = False,
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
+        topics: Sequence[str] | None = None,
+        entities: Sequence[str] | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        session_id: str | None = None,
+        recency_weight: float | None = None,
+        recency_half_life_days: float | None = None,
     ) -> SearchMemoryResponse:
         resp, _trace = await self.search_memory_with_trace(
             app_name=app_name,
@@ -417,6 +494,13 @@ class RemoteCompositeMemoryService(BaseMemoryService):
             decompose_query=decompose_query,
             enable_relevance_filter=enable_relevance_filter,
             hydrate_parent_segments=hydrate_parent_segments,
+            topics=topics,
+            entities=entities,
+            created_after=created_after,
+            created_before=created_before,
+            session_id=session_id,
+            recency_weight=recency_weight,
+            recency_half_life_days=recency_half_life_days,
         )
         return resp
 
@@ -434,6 +518,13 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         decompose_query: bool = False,
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
+        topics: Sequence[str] | None = None,
+        entities: Sequence[str] | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        session_id: str | None = None,
+        recency_weight: float | None = None,
+        recency_half_life_days: float | None = None,
     ) -> tuple[SearchMemoryResponse, list[dict[str, Any]]]:
         data = await self._request(
             "POST",
@@ -450,6 +541,13 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "decompose_query": decompose_query,
                 "enable_relevance_filter": enable_relevance_filter,
                 "hydrate_parent_segments": hydrate_parent_segments,
+                "topics": list(topics) if topics else None,
+                "entities": list(entities) if entities else None,
+                "created_after": created_after,
+                "created_before": created_before,
+                "session_id": session_id,
+                "recency_weight": recency_weight,
+                "recency_half_life_days": recency_half_life_days,
             },
         )
         entries: list[MemoryEntry] = []
@@ -613,6 +711,296 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "max_hops": max_hops,
             },
         )
+
+    async def hydrate_session_prompt(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        query: str,
+        session_id: str | None = None,
+        max_tokens: int = 2000,
+        max_recent_turns: int = 8,
+        base_system_prompt: str = "You are a helpful enterprise assistant grounded in verified memory.",
+        check_semantic_cache: bool = True,
+        retrieval_strategy: str = "harmonic_rrf",
+        topics: Sequence[str] | None = None,
+        entities: Sequence[str] | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        recency_weight: float | None = None,
+    ) -> HydratedPromptResponse:
+        """Single-call 5-layer token-budgeted prompt hydration over REST (`POST /v1/memory/prompt`)."""
+        data = await self._request(
+            "POST",
+            "/v1/memory/prompt",
+            {
+                "app_name": app_name,
+                "user_id": user_id,
+                "query": query,
+                "session_id": session_id,
+                "max_tokens": max_tokens,
+                "max_recent_turns": max_recent_turns,
+                "base_system_prompt": base_system_prompt,
+                "check_semantic_cache": check_semantic_cache,
+                "retrieval_strategy": retrieval_strategy,
+                "topics": list(topics) if topics else None,
+                "entities": list(entities) if entities else None,
+                "created_after": created_after,
+                "created_before": created_before,
+                "recency_weight": recency_weight,
+            },
+        )
+        return HydratedPromptResponse.model_validate(data)
+
+    async def register_intent_route(
+        self,
+        *,
+        app_name: str,
+        intent_name: str,
+        utterances: list[str],
+        target_handler: str,
+        min_similarity: float = 0.72,
+        metadata: dict[str, Any] | None = None,
+    ) -> IntentRouteSpec:
+        data = await self._request(
+            "POST",
+            "/v1/router/routes",
+            {
+                "app_name": app_name,
+                "intent_name": intent_name,
+                "utterances": utterances,
+                "target_handler": target_handler,
+                "min_similarity": min_similarity,
+                "metadata": metadata or {},
+            },
+        )
+        return IntentRouteSpec.model_validate(data.get("route", data))
+
+    async def classify_intent_and_cache(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        query: str,
+        check_cache: bool = True,
+        playbook_threshold: float = 0.65,
+        cache_threshold: float | None = None,
+    ) -> IntentRouteDecision:
+        data = await self._request(
+            "POST",
+            "/v1/router/classify",
+            {
+                "app_name": app_name,
+                "user_id": user_id,
+                "query": query,
+                "check_cache": check_cache,
+                "playbook_threshold": playbook_threshold,
+                "cache_threshold": cache_threshold,
+            },
+        )
+        return IntentRouteDecision.model_validate(data)
+
+    async def store_semantic_cache(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        query: str,
+        response_text: str,
+        referenced_entities: Sequence[str] = (),
+        ttl_seconds: int | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> SemanticCacheEntry:
+        data = await self._request(
+            "POST",
+            "/v1/cache/store",
+            {
+                "app_name": app_name,
+                "user_id": user_id,
+                "query": query,
+                "response_text": response_text,
+                "referenced_entities": list(referenced_entities),
+                "ttl_seconds": ttl_seconds,
+                "metadata": metadata or {},
+            },
+        )
+        return SemanticCacheEntry.model_validate(data.get("entry", data))
+
+    async def lookup_semantic_cache(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        query: str,
+        similarity_threshold: float | None = None,
+    ) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            "/v1/cache/lookup",
+            {
+                "app_name": app_name,
+                "user_id": user_id,
+                "query": query,
+                "similarity_threshold": similarity_threshold,
+            },
+        )
+
+    async def invalidate_semantic_cache(
+        self,
+        *,
+        app_name: str,
+        user_id: str | None = None,
+        entity_names: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            "/v1/cache/invalidate",
+            {
+                "app_name": app_name,
+                "user_id": user_id,
+                "entity_names": list(entity_names),
+            },
+        )
+
+    async def create_managed_session(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        state: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        ttl_seconds: int | None = None,
+    ) -> ManagedSessionRecord:
+        data = await self._request(
+            "POST",
+            "/v1/sessions",
+            {
+                "app_name": app_name,
+                "user_id": user_id,
+                "state": state or {},
+                "session_id": session_id,
+                "ttl_seconds": ttl_seconds,
+            },
+        )
+        return ManagedSessionRecord.model_validate(data.get("session", data))
+
+    async def get_managed_session(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+    ) -> ManagedSessionRecord | None:
+        from urllib.parse import urlencode
+
+        qs = urlencode({"app_name": app_name, "user_id": user_id})
+        try:
+            data = await self._request("GET", f"/v1/sessions/{session_id}?{qs}")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return None
+            raise
+        return ManagedSessionRecord.model_validate(data.get("session", data))
+
+    async def list_managed_sessions(
+        self,
+        *,
+        app_name: str,
+        user_id: str | None = None,
+    ) -> list[ManagedSessionRecord]:
+        from urllib.parse import urlencode
+
+        params: dict[str, str] = {"app_name": app_name}
+        if user_id is not None:
+            params["user_id"] = user_id
+        data = await self._request("GET", f"/v1/sessions?{urlencode(params)}")
+        return [ManagedSessionRecord.model_validate(s) for s in data.get("sessions", [])]
+
+    async def append_managed_session_turn(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        turn: ActiveSessionTurn,
+        state_update: dict[str, Any] | None = None,
+        max_verbatim_events: int = 12,
+        max_window_tokens: int = 2400,
+        auto_consolidate_every_n: int = 4,
+        consolidate_in_background: bool = False,
+        ttl_seconds: int | None = None,
+        summarizer_llm_fn: Any = None,
+    ) -> ManagedSessionRecord:
+        data = await self._request(
+            "POST",
+            f"/v1/sessions/{session_id}/events",
+            {
+                "app_name": app_name,
+                "user_id": user_id,
+                "turn": turn.model_dump(mode="json"),
+                "state_update": state_update or {},
+                "max_verbatim_events": max_verbatim_events,
+                "max_window_tokens": max_window_tokens,
+                "auto_consolidate_every_n": auto_consolidate_every_n,
+                "consolidate_in_background": consolidate_in_background,
+                "ttl_seconds": ttl_seconds,
+            },
+        )
+        return ManagedSessionRecord.model_validate(data.get("session", data))
+
+    async def consolidate_managed_session(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        background: bool = False,
+    ) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            f"/v1/sessions/{session_id}/consolidate",
+            {"app_name": app_name, "user_id": user_id, "background": background},
+        )
+
+    async def delete_managed_session(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        consolidate_before_delete: bool = True,
+    ) -> bool:
+        from urllib.parse import urlencode
+
+        qs = urlencode(
+            {
+                "app_name": app_name,
+                "user_id": user_id,
+                "consolidate_before_delete": str(consolidate_before_delete).lower(),
+            }
+        )
+        data = await self._request("DELETE", f"/v1/sessions/{session_id}?{qs}")
+        return bool(data.get("deleted", True))
+
+    async def get_managed_user_state(
+        self, *, app_name: str, user_id: str
+    ) -> dict[str, Any]:
+        from urllib.parse import urlencode
+
+        qs = urlencode({"app_name": app_name, "user_id": user_id})
+        data = await self._request("GET", f"/v1/sessions/user-state?{qs}")
+        return dict(data.get("user_state", {}))
+
+    async def upsert_managed_user_state(
+        self, *, app_name: str, user_id: str, state_patch: dict[str, Any]
+    ) -> dict[str, Any]:
+        data = await self._request(
+            "PUT",
+            "/v1/sessions/user-state",
+            {"app_name": app_name, "user_id": user_id, "state_patch": state_patch},
+        )
+        return dict(data.get("user_state", {}))
 
     async def register_domain_pack_from_sql_ddl(
         self,
@@ -1278,6 +1666,23 @@ def get_adk_memory_tools(
         )
         return rec.model_dump()
 
+    async def hydrate_memory_prompt(
+        query: str,
+        session_id: str | None = None,
+        max_tokens: int = 2000,
+        app_name: str = default_app_name,
+        user_id: str = default_user_id,
+    ) -> dict[str, Any]:
+        """Hydrate a single-call token-budgeted 5-layer prompt (Working Blocks + Playbooks + Bi-Temporal Graph + Recency Episodes + Rolling Session)."""
+        res = await getattr(memory_service, "hydrate_session_prompt")(
+            app_name=app_name,
+            user_id=user_id,
+            query=query,
+            session_id=session_id,
+            max_tokens=max_tokens,
+        )
+        return res if isinstance(res, dict) else res.model_dump()
+
     return [
         recall_memory_context,
         commit_memory_episode,
@@ -1286,4 +1691,268 @@ def get_adk_memory_tools(
         edit_working_memory_block,
         record_agent_decision_trace,
         trigger_memory_dream,
+        hydrate_memory_prompt,
     ]
+
+
+class CompositeAdkSessionService(_AdkSessionServiceBase):
+    """
+    Durable Multi-Pod Google ADK `BaseSessionService` (`Runner(session_service=..., memory_service=...)`)
+    backed by `CompositeMemoryService` (PostgreSQL RLS / Redis TTL / InMemory) or `RemoteCompositeMemoryService`.
+
+    Provides:
+      1. Durable cross-pod session & `user:*` state persistence (`create_session`, `get_session`, `list_sessions`, `delete_session`, `get_user_state`, `append_event`).
+      2. Rolling Working-Window Compaction (`max_verbatim_events`, `max_window_tokens`, `inject_rolling_summary_event`).
+      3. Zero-Config Session -> 4-Tier Long-Term Memory Promotion (`auto_consolidate_every_n`, `consolidate_in_background`, `consolidate_on_delete`).
+    """
+
+    def __init__(
+        self,
+        memory_service: Any,
+        *,
+        ttl_seconds: int | None = None,
+        max_verbatim_events: int = 12,
+        max_window_tokens: int = 2400,
+        auto_consolidate_every_n: int = 4,
+        consolidate_in_background: bool = False,
+        consolidate_on_delete: bool = True,
+        inject_rolling_summary_event: bool = True,
+        summarizer_llm_fn: Any = None,
+    ) -> None:
+        self.memory_service = memory_service
+        self.ttl_seconds = ttl_seconds
+        self.max_verbatim_events = max_verbatim_events
+        self.max_window_tokens = max_window_tokens
+        self.auto_consolidate_every_n = auto_consolidate_every_n
+        self.consolidate_in_background = consolidate_in_background
+        self.consolidate_on_delete = consolidate_on_delete
+        self.inject_rolling_summary_event = inject_rolling_summary_event
+        self.summarizer_llm_fn = summarizer_llm_fn
+
+    @staticmethod
+    def _turn_to_adk_event(turn: ActiveSessionTurn) -> Event:
+        if turn.raw_event_json and hasattr(Event, "model_validate"):
+            try:
+                return Event.model_validate(turn.raw_event_json)
+            except Exception:
+                pass
+        return Event(
+            author=turn.author,
+            content=types.Content(
+                role=turn.role or "user",
+                parts=[types.Part.from_text(text=turn.text)],
+            ),
+        )
+
+    @staticmethod
+    def _adk_event_to_turn(event: Event) -> ActiveSessionTurn:
+        text_parts: list[str] = []
+        role = "user"
+        content = getattr(event, "content", None)
+        if content is not None:
+            role = str(getattr(content, "role", None) or "user")
+            for p in getattr(content, "parts", None) or []:
+                if getattr(p, "text", None):
+                    text_parts.append(str(p.text))
+                elif getattr(p, "function_call", None) is not None:
+                    fc = p.function_call
+                    text_parts.append(f"[tool_call:{getattr(fc, 'name', 'tool')}]")
+                elif getattr(p, "function_response", None) is not None:
+                    fr = p.function_response
+                    text_parts.append(f"[tool_result:{getattr(fr, 'name', 'tool')}]")
+        actions = getattr(event, "actions", None)
+        raw_delta = dict(getattr(actions, "state_delta", None) or {}) if actions else {}
+        clean_delta = {
+            k: v for k, v in raw_delta.items() if not str(k).startswith(_AdkState.TEMP_PREFIX)
+        }
+        raw_json: dict[str, Any] | None = None
+        if hasattr(event, "model_dump"):
+            try:
+                raw_json = event.model_dump(mode="json")
+            except Exception:
+                raw_json = None
+        ts = float(getattr(event, "timestamp", None) or 0.0)
+        if ts <= 0.0:
+            import time as _t
+
+            ts = _t.time()
+        ev_id = str(getattr(event, "id", None) or "")
+        kwargs: dict[str, Any] = {
+            "author": str(getattr(event, "author", None) or "user"),
+            "role": role,
+            "text": "\n".join(text_parts),
+            "timestamp": ts,
+            "state_delta": clean_delta,
+            "raw_event_json": raw_json,
+        }
+        if ev_id:
+            kwargs["event_id"] = ev_id
+        return ActiveSessionTurn(**kwargs)
+
+    def _record_to_adk_session(
+        self,
+        rec: ManagedSessionRecord,
+        requested_app_name: str,
+        config: GetSessionConfig | None = None,
+    ) -> Session:
+        turns = list(rec.events)
+        prepend_summary_ev: Event | None = None
+        if (
+            self.inject_rolling_summary_event
+            and rec.compacted_event_count > 0
+            and rec.rolling_summary.strip()
+        ):
+            turns = turns[rec.compacted_event_count :]
+            prepend_summary_ev = Event(
+                author="user",
+                content=types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_text(
+                            text=f"[ROLLING_SESSION_SUMMARY (turns 1..{rec.compacted_event_count})]: {rec.rolling_summary}"
+                        )
+                    ],
+                ),
+            )
+        if config is not None:
+            if getattr(config, "after_timestamp", None) is not None:
+                after_ts = float(config.after_timestamp)  # type: ignore[arg-type]
+                turns = [t for t in turns if t.timestamp >= after_ts]
+                prepend_summary_ev = None
+            if getattr(config, "num_recent_events", None) is not None:
+                n_rec = int(config.num_recent_events)  # type: ignore[arg-type]
+                if n_rec == 0:
+                    turns = []
+                    prepend_summary_ev = None
+                elif n_rec > 0:
+                    turns = turns[-n_rec:]
+
+        hydrated_events = [self._turn_to_adk_event(t) for t in turns]
+        if prepend_summary_ev is not None:
+            hydrated_events.insert(0, prepend_summary_ev)
+
+        sess_kwargs: dict[str, Any] = {
+            "id": rec.session_id,
+            "app_name": requested_app_name,
+            "user_id": rec.user_id,
+            "events": hydrated_events,
+        }
+        if hasattr(Session, "model_fields"):
+            fields_map = getattr(Session, "model_fields", {})
+            if "state" in fields_map:
+                sess_kwargs["state"] = dict(rec.state)
+            if "last_update_time" in fields_map:
+                sess_kwargs["last_update_time"] = rec.last_update_time
+        return Session(**sess_kwargs)
+
+    async def create_session(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        state: dict[str, Any] | None = None,
+        session_id: str | None = None,
+    ) -> Session:
+        rec = await self.memory_service.create_managed_session(
+            app_name=app_name,
+            user_id=user_id,
+            state=state,
+            session_id=session_id,
+            ttl_seconds=self.ttl_seconds,
+        )
+        return self._record_to_adk_session(rec, requested_app_name=app_name)
+
+    async def get_session(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        config: GetSessionConfig | None = None,
+    ) -> Session | None:
+        rec = await self.memory_service.get_managed_session(
+            app_name=app_name,
+            user_id=user_id,
+            session_id=session_id,
+        )
+        if rec is None:
+            return None
+        return self._record_to_adk_session(rec, requested_app_name=app_name, config=config)
+
+    async def list_sessions(
+        self, *, app_name: str, user_id: str | None = None
+    ) -> ListSessionsResponse:
+        recs = await self.memory_service.list_managed_sessions(
+            app_name=app_name, user_id=user_id
+        )
+        lightweight_sessions: list[Session] = []
+        for r in recs:
+            skw: dict[str, Any] = {
+                "id": r.session_id,
+                "app_name": app_name,
+                "user_id": r.user_id,
+                "events": [],
+            }
+            if hasattr(Session, "model_fields") and "last_update_time" in getattr(
+                Session, "model_fields", {}
+            ):
+                skw["last_update_time"] = r.last_update_time
+            lightweight_sessions.append(Session(**skw))
+        return ListSessionsResponse(sessions=lightweight_sessions)
+
+    async def delete_session(
+        self, *, app_name: str, user_id: str, session_id: str
+    ) -> None:
+        await self.memory_service.delete_managed_session(
+            app_name=app_name,
+            user_id=user_id,
+            session_id=session_id,
+            consolidate_before_delete=self.consolidate_on_delete,
+        )
+
+    async def get_user_state(
+        self, *, app_name: str, user_id: str
+    ) -> dict[str, Any]:
+        return await self.memory_service.get_managed_user_state(
+            app_name=app_name, user_id=user_id
+        )
+
+    async def append_event(self, session: Session, event: Event) -> Event:
+        if getattr(event, "partial", False):
+            return event
+        committed = await super().append_event(session, event)
+        turn = self._adk_event_to_turn(committed)
+        persisted_state = {
+            k: v
+            for k, v in (getattr(session, "state", None) or {}).items()
+            if not str(k).startswith(_AdkState.TEMP_PREFIX)
+        }
+        await self.memory_service.append_managed_session_turn(
+            app_name=session.app_name,
+            user_id=session.user_id,
+            session_id=session.id,
+            turn=turn,
+            state_update=persisted_state,
+            max_verbatim_events=self.max_verbatim_events,
+            max_window_tokens=self.max_window_tokens,
+            auto_consolidate_every_n=self.auto_consolidate_every_n,
+            consolidate_in_background=self.consolidate_in_background,
+            ttl_seconds=self.ttl_seconds,
+            summarizer_llm_fn=self.summarizer_llm_fn,
+        )
+        return committed
+
+    async def flush_session_to_memory(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        background: bool = False,
+    ) -> dict[str, Any]:
+        return await self.memory_service.consolidate_managed_session(
+            app_name=app_name,
+            user_id=user_id,
+            session_id=session_id,
+            background=background,
+        )

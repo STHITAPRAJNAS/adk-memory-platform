@@ -232,6 +232,40 @@ CREATE TABLE IF NOT EXISTS platform_background_tasks (
 CREATE INDEX IF NOT EXISTS idx_bg_tasks_tenant_status
     ON platform_background_tasks (tenant_id, status, created_at DESC);
 
+-- 7e. Durable Active Agent Sessions, Rolling Compaction State & Cross-Session User State
+CREATE TABLE IF NOT EXISTS platform_agent_sessions (
+    tenant_id                TEXT NOT NULL,
+    app_name                 TEXT NOT NULL,
+    user_id                  TEXT NOT NULL,
+    session_id               TEXT NOT NULL,
+    state_json               JSONB NOT NULL DEFAULT '{}'::jsonb,
+    events_json              JSONB NOT NULL DEFAULT '[]'::jsonb,
+    rolling_summary          TEXT NOT NULL DEFAULT '',
+    compacted_event_count    INTEGER NOT NULL DEFAULT 0,
+    consolidated_event_count INTEGER NOT NULL DEFAULT 0,
+    revision                 INTEGER NOT NULL DEFAULT 0,
+    created_at_epoch         DOUBLE PRECISION NOT NULL,
+    last_update_epoch        DOUBLE PRECISION NOT NULL,
+    expires_at_epoch         DOUBLE PRECISION,
+    checkpoint_blob_b64      TEXT,
+    PRIMARY KEY (tenant_id, app_name, user_id, session_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_lookup
+    ON platform_agent_sessions (tenant_id, app_name, user_id, last_update_epoch ASC);
+
+ALTER TABLE platform_agent_sessions
+    ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS platform_user_session_state (
+    tenant_id         TEXT NOT NULL,
+    app_name          TEXT NOT NULL,
+    user_id           TEXT NOT NULL,
+    user_state_json   JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at_epoch  DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (tenant_id, app_name, user_id)
+);
+
 ALTER FUNCTION provision_tenant_memory_partitions(TEXT) SECURITY DEFINER;
 
 GRANT USAGE ON SCHEMA public TO platform_app_user;
@@ -257,6 +291,34 @@ ALTER TABLE harmonic_cue_anchors FORCE ROW LEVEL SECURITY;
 
 ALTER TABLE platform_background_tasks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE platform_background_tasks FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE platform_agent_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE platform_agent_sessions FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE platform_user_session_state ENABLE ROW LEVEL SECURITY;
+ALTER TABLE platform_user_session_state FORCE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS agent_sessions_tenant_policy ON platform_agent_sessions;
+CREATE POLICY agent_sessions_tenant_policy ON platform_agent_sessions
+    USING (
+        tenant_id = current_setting('app.tenant_id', true)
+        OR current_setting('app.tenant_id', true) = '*'
+    )
+    WITH CHECK (
+        tenant_id = current_setting('app.tenant_id', true)
+        OR current_setting('app.tenant_id', true) = '*'
+    );
+
+DROP POLICY IF EXISTS user_session_state_tenant_policy ON platform_user_session_state;
+CREATE POLICY user_session_state_tenant_policy ON platform_user_session_state
+    USING (
+        tenant_id = current_setting('app.tenant_id', true)
+        OR current_setting('app.tenant_id', true) = '*'
+    )
+    WITH CHECK (
+        tenant_id = current_setting('app.tenant_id', true)
+        OR current_setting('app.tenant_id', true) = '*'
+    );
 
 DROP POLICY IF EXISTS bg_tasks_tenant_policy ON platform_background_tasks;
 CREATE POLICY bg_tasks_tenant_policy ON platform_background_tasks

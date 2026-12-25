@@ -1,0 +1,77 @@
+{
+  "train_conversations": [
+    0,
+    1
+  ],
+  "num_train_queries": 233,
+  "embed_model": "nomic-embed-text",
+  "group_size": 6,
+  "epochs": 3,
+  "kl_beta": 0.15,
+  "lr": 0.0004,
+  "target_token_budget": 1100,
+  "untrained_eval": {
+    "greedy_mean_reward": 4.2335,
+    "greedy_evidence_recall": 0.6952,
+    "greedy_mean_tokens": 763.8,
+    "greedy_mean_policy_steps": 2.12
+  },
+  "warmstart_ref_eval": {
+    "greedy_mean_reward": 4.5834,
+    "greedy_evidence_recall": 0.7717,
+    "greedy_mean_tokens": 1282.8,
+    "greedy_mean_policy_steps": 2.92
+  },
+  "final_grpo_eval": {
+    "greedy_mean_reward": 4.652,
+    "greedy_evidence_recall": 0.761,
+    "greedy_mean_tokens": 942.4,
+    "greedy_mean_policy_steps": 2.38
+  },
+  "epoch_history": [
+    {
+      "epoch": 1,
+      "duration_sec": 233.74,
+      "loss": 0.040293,
+      "surrogate_loss": 0.003096,
+      "kl_div": 0.434323,
+      "mean_reward": 4.536287,
+      "mean_evidence_recall": 0.753673,
+      "mean_tokens": 1038.433333,
+      "greedy_mean_reward": 4.6108,
+      "greedy_evidence_recall": 0.761,
+      "greedy_mean_tokens": 1016.2,
+      "greedy_mean_policy_steps": 2.69
+    },
+    {
+      "epoch": 2,
+      "duration_sec": 127.43,
+      "loss": 0.225061,
+      "surrogate_loss": 0.073426,
+      "kl_div": 1.553174,
+      "mean_reward": 4.504513,
+      "mean_evidence_recall": 0.735667,
+      "mean_tokens": 863.446667,
+      "greedy_mean_reward": 4.5827,
+      "greedy_evidence_recall": 0.7424,
+      "greedy_mean_tokens": 848.5,
+      "greedy_mean_policy_steps": 2.25
+    },
+    {
+      "epoch": 3,
+      "duration_sec": 117.85,
+      "loss": 0.21832,
+      "surrogate_loss": 0.097917,
+      "kl_div": 1.469163,
+      "mean_reward": 4.481993,
+      "mean_evidence_recall": 0.73112,
+      "mean_tokens": 876.12,
+      "greedy_mean_reward": 4.652,
+      "greedy_evidence_recall": 0.761,
+      "greedy_mean_tokens": 942.4,
+      "greedy_mean_policy_steps": 2.38
+    }
+  ],
+  "total_train_sec": 770.64,
+  "checkpoint_sha256": "43081d98d085958150c840cf8cc0320a63b80e1006b2ec850b0d7b83cd9ce483"
+}

@@ -2525,6 +2525,1096 @@ async def test_live_docker_split_adapters_adk_plugin_langgraph_hooks_mcp_and_aut
         await pg_episodic.close()
 
 
+@pytest.mark.asyncio
+async def test_live_docker_ollama_adk_and_langgraph_agents_session_consolidation_cache_router_and_prompt_e2e():
+    """
+    Realistic Live Docker (`Postgres RLS + pgvector` + `Neo4j` + `Redis`) + Live GPU Ollama (`qwen3:8b` + `nomic-embed-text`)
+    End-to-End Evaluation with Real Google ADK (`LlmAgent` + `Runner` + `CompositeAdkSessionService`) and
+    Real LangGraph (`create_react_agent` + `CompositeLangGraphCheckpointer` + `LangGraphCompositeMemoryStore`).
+
+    Validates all 5 Redis-Iris-surpassing capabilities under real neural embeddings & live LLM generation:
+      1. `CompositeAdkSessionService(BaseSessionService)` on PostgreSQL `FORCE ROW LEVEL SECURITY` (`platform_app_user` `NOBYPASSRLS`):
+         multi-turn rolling working-window compaction, cross-session `user:*` state, and automatic session -> 4-tier consolidation.
+      2. Cross-framework Bi-Temporal Graph + `USER_GLOBAL` Preference sharing from Google ADK (`retail_concierge`)
+         to LangGraph (`logistics_planner`) + `CompositeLangGraphCheckpointer` cross-pod thread resumption (Pod A -> Pod B).
+      3. Per-app `ExtractionProfile` + SHA-256 content-hash pre-dedup + neural `nomic-embed-text` structured filters & recency decay.
+      4. Redis-backed `FactAwareSemanticCache` & `SemanticIntentRouter`: neural paraphrase cache hit speedup,
+         sibling-ID collision prevention (`ORD-99201` vs `ORD-99202`), and 100% automatic invalidation on bi-temporal fact mutation.
+      5. Single-call 5-layer `POST /v1/memory/prompt` hydration + MCP `compact` Search Mode (>80% tool-schema token savings).
+    """
+    import json
+    from typing import Any
+    import uuid
+
+    from google.adk.agents import LlmAgent
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_response import LlmResponse
+    from google.adk.runners import Runner
+    from google.genai import types as genai_types
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from langgraph.prebuilt import create_react_agent
+
+    from agentic_memory_sdk import (
+        AppMemoryManifest,
+        AuthPolicyConfig,
+        AutoDreamConfig,
+        CompositeAdkSessionService,
+        CompositeLangGraphCheckpointer,
+        CompositeMemoryService,
+        DomainPackSpec,
+        FewShotExtractionExample,
+        GovernanceTier,
+        LangGraphCompositeMemoryStore,
+        MemoryRole,
+        Neo4jGraphAdapter,
+        OllamaEmbeddingAdapter,
+        OllamaOntologyExtractorAdapter,
+        PlatformOntologyRegistrar,
+        PostgresEpisodicAdapter,
+        PostgresSessionStoreAdapter,
+        RedisPlaybookAndWorkingAdapter,
+        RelationRule,
+        RemoteCompositeMemoryService,
+        create_langgraph_model_hooks,
+        create_mcp_server,
+        create_memory_platform_app,
+        mint_hs256_jwt,
+    )
+
+    if not (
+        _port_open("127.0.0.1", 5433)
+        and _port_open("127.0.0.1", 7687)
+        and _port_open("127.0.0.1", 6379)
+        and _port_open("127.0.0.1", 11434)
+    ):
+        pytest.skip(
+            "Docker Postgres (:5433), Neo4j (:7687), Redis (:6379), or Ollama (:11434) not running."
+        )
+
+    ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    async with httpx.AsyncClient(timeout=5.0) as hc:
+        tags = [m.get("name", "") for m in (await hc.get(f"{ollama_url}/api/tags")).json().get("models", [])]
+    if not (
+        any(t.startswith("qwen3:8b") for t in tags)
+        and any(t.startswith("nomic-embed-text") for t in tags)
+    ):
+        pytest.skip(f"Ollama requires qwen3:8b and nomic-embed-text; found {tags}")
+
+    tid = f"iris_e2e_{uuid.uuid4().hex[:6]}"
+    rival_tid = f"rival_iris_{uuid.uuid4().hex[:6]}"
+    jwt_secret = "live-docker-ollama-iris-superset-jwt-secret-2026!"
+
+    # Provision schema & tenant partition as admin, then run EVERYTHING strictly as `platform_app_user` (`NOBYPASSRLS`)
+    admin_pg = PostgresEpisodicAdapter(
+        dsn="postgresql://platform_admin:platform_secret@127.0.0.1:5433/adk_memory_platform",
+        min_pool_size=1,
+        max_pool_size=2,
+    )
+    await admin_pg.init_schema(embedding_dim=1536, default_tenant=tid)
+    await admin_pg.close()
+
+    pg_store = PostgresEpisodicAdapter(
+        dsn="postgresql://platform_app_user:platform_secret@127.0.0.1:5433/adk_memory_platform",
+        min_pool_size=1,
+        max_pool_size=6,
+    )
+    pg_sessions = PostgresSessionStoreAdapter(pool_source=pg_store)
+    neo4j_graph = Neo4jGraphAdapter(
+        uri="bolt://127.0.0.1:7687",
+        auth=("neo4j", "platform_secret"),
+    )
+    redis_playbooks = RedisPlaybookAndWorkingAdapter(
+        redis_url="redis://127.0.0.1:6379/0",
+        key_prefix=f"adk_iris_pb_{tid}",
+    )
+    embedder = OllamaEmbeddingAdapter(
+        model="nomic-embed-text", base_url=ollama_url, target_dim=1536
+    )
+    extractor = OllamaOntologyExtractorAdapter(
+        model="qwen3:8b", base_url=ollama_url, think=False
+    )
+
+    service = CompositeMemoryService.from_modular_adapters(
+        registry_adapter=pg_store,
+        episodic_adapter=pg_store,
+        semantic_adapter=pg_store,
+        graph_adapter=neo4j_graph,
+        playbook_adapter=redis_playbooks,
+        session_adapter=pg_sessions,
+        embedding_adapter=embedder,
+        extractor_adapter=extractor,
+        default_tenant_id=tid,
+        auto_dream_config=AutoDreamConfig(
+            enabled=True,
+            interval_sec=300.0,
+            write_trigger_threshold=50,
+            min_episodes_to_compact=3,
+        ),
+    )
+    registrar = PlatformOntologyRegistrar(pg_store)
+    registrar.register_domain_pack(
+        DomainPackSpec(
+            pack_id="retail_enterprise@1.0.0",
+            domain_name="retail_enterprise",
+            version="1.0.0",
+            classes={
+                "CustomerOrder": "p:Object",
+                "FulfillmentCenter": "p:SpatialLocation",
+                "ShippingCarrier": "p:Object",
+            },
+            relations={
+                "FULFILLED_BY": RelationRule(
+                    predicate="FULFILLED_BY",
+                    domain_class="CustomerOrder",
+                    range_class="FulfillmentCenter",
+                    is_functional=True,
+                    description="Active fulfillment center assigned to a CustomerOrder (functional: new hub supersedes old hub)",
+                ),
+                "SHIPPED_VIA": RelationRule(
+                    predicate="SHIPPED_VIA",
+                    domain_class="CustomerOrder",
+                    range_class="ShippingCarrier",
+                    is_functional=True,
+                    description="Active shipping carrier for a CustomerOrder",
+                ),
+            },
+        )
+    )
+
+    few_shots = [
+        FewShotExtractionExample(
+            input_text="Order ORD-10001 is fulfilled by FC-Dallas-01.",
+            expected_entities=[
+                {"canonical_name": "ORD-10001", "entity_class": "CustomerOrder", "summary": "Customer order ORD-10001"},
+                {"canonical_name": "FC-Dallas-01", "entity_class": "FulfillmentCenter", "summary": "Dallas fulfillment center"},
+            ],
+            expected_facts=[
+                {
+                    "source_entity": "ORD-10001",
+                    "source_class": "CustomerOrder",
+                    "predicate": "FULFILLED_BY",
+                    "target_entity": "FC-Dallas-01",
+                    "target_class": "FulfillmentCenter",
+                    "fact_summary": "ORD-10001 is fulfilled by FC-Dallas-01",
+                    "scope": "domain_shared",
+                }
+            ],
+        )
+    ]
+
+    for app_nm in ("retail_concierge", "logistics_planner"):
+        await registrar.register_adk_app(
+            AppMemoryManifest(
+                tenant_id=tid,
+                app_name=app_nm,
+                governance_tier=GovernanceTier.TIER2_DOMAIN_SHARED,
+                subscribed_domain_packs=["retail_enterprise@1.0.0"],
+                few_shot_examples=few_shots,
+                custom_extraction_topics=[
+                    "CustomerOrder FULFILLED_BY FulfillmentCenter updates",
+                    "Executive formatting preferences (scope=user_global)",
+                ],
+            )
+        )
+
+    app = create_memory_platform_app(
+        service=service,
+        registrar=registrar,
+        enable_auto_dream=False,
+        auth_policy=AuthPolicyConfig(enabled=True, jwt_secret=jwt_secret),
+    )
+    await service.start_background_workers(enable_auto_dream=False)
+
+    agent_jwt = mint_hs256_jwt(
+        {
+            "sub": "enterprise_agent_mesh",
+            "tenant_id": tid,
+            "roles": [MemoryRole.AGENT.value, MemoryRole.ONTOLOGY_STEWARD.value],
+        },
+        jwt_secret,
+    )
+    rival_jwt = mint_hs256_jwt(
+        {"sub": "rival_agent", "tenant_id": rival_tid, "roles": [MemoryRole.AGENT.value]},
+        jwt_secret,
+    )
+
+    # Live GPU Ollama `qwen3:8b` ADK BaseLlm implementation
+    class _OllamaQwenAdkLlm(BaseLlm):
+        model: str = "qwen3:8b"
+
+        async def generate_content_async(self, llm_request, stream: bool = False):
+            msgs: list[dict[str, str]] = []
+            cfg = getattr(llm_request, "config", None)
+            sys_inst = getattr(cfg, "system_instruction", None) if cfg else None
+            if sys_inst:
+                if isinstance(sys_inst, str):
+                    msgs.append({"role": "system", "content": sys_inst})
+                elif getattr(sys_inst, "parts", None):
+                    stxt = "\n".join(p.text for p in sys_inst.parts if getattr(p, "text", None))
+                    if stxt:
+                        msgs.append({"role": "system", "content": stxt})
+            for c in getattr(llm_request, "contents", []) or []:
+                role = "assistant" if getattr(c, "role", "user") == "model" else "user"
+                ptxt = "\n".join(
+                    p.text for p in (getattr(c, "parts", None) or []) if getattr(p, "text", None)
+                )
+                if ptxt.strip():
+                    msgs.append({"role": role, "content": ptxt})
+            async with httpx.AsyncClient(timeout=90.0) as oc:
+                r = await oc.post(
+                    f"{ollama_url}/api/chat",
+                    json={
+                        "model": self.model,
+                        "stream": False,
+                        "think": False,
+                        "options": {"temperature": 0.0, "num_ctx": 4096, "num_predict": 220},
+                        "messages": msgs,
+                    },
+                )
+                r.raise_for_status()
+                reply_txt = r.json()["message"]["content"].strip()
+            yield LlmResponse(
+                content=genai_types.Content(
+                    role="model",
+                    parts=[genai_types.Part.from_text(text=reply_txt)],
+                )
+            )
+
+    # Live GPU Ollama `qwen3:8b` LangChain / LangGraph ChatModel with native Ollama tool-calling
+    class _OllamaQwenLangGraphChat(BaseChatModel):
+        model_name: str = "qwen3:8b"
+        bound_tools_schemas: list[dict[str, Any]] = []
+
+        @property
+        def _llm_type(self) -> str:
+            return "ollama-qwen3-live"
+
+        def bind_tools(self, tools, **kwargs):
+            schemas: list[dict[str, Any]] = []
+            for t in tools:
+                t_name = getattr(t, "name", None) or getattr(t, "__name__", "tool")
+                t_desc = getattr(t, "description", None) or getattr(t, "__doc__", "") or ""
+                args_schema = getattr(t, "args_schema", None)
+                params = (
+                    args_schema.model_json_schema()
+                    if args_schema is not None and hasattr(args_schema, "model_json_schema")
+                    else {
+                        "type": "object",
+                        "properties": {
+                            "hub": {"type": "string"},
+                            "order_id": {"type": "string"},
+                        },
+                        "required": ["hub", "order_id"],
+                    }
+                )
+                schemas.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": t_name,
+                            "description": t_desc,
+                            "parameters": params,
+                        },
+                    }
+                )
+            return self.model_copy(update={"bound_tools_schemas": schemas})
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            raise NotImplementedError("Use async ainvoke")
+
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            o_msgs: list[dict[str, Any]] = []
+            for m in messages:
+                if isinstance(m, ToolMessage):
+                    o_msgs.append({"role": "tool", "content": str(m.content)})
+                elif isinstance(m, AIMessage):
+                    entry: dict[str, Any] = {"role": "assistant", "content": str(m.content or "")}
+                    if m.tool_calls:
+                        entry["tool_calls"] = [
+                            {
+                                "function": {
+                                    "name": tc["name"],
+                                    "arguments": tc["args"],
+                                }
+                            }
+                            for tc in m.tool_calls
+                        ]
+                    o_msgs.append(entry)
+                elif m.type == "system":
+                    o_msgs.append({"role": "system", "content": str(m.content)})
+                else:
+                    o_msgs.append({"role": "user", "content": str(m.content)})
+
+            payload: dict[str, Any] = {
+                "model": self.model_name,
+                "stream": False,
+                "think": False,
+                "options": {"temperature": 0.0, "num_ctx": 4096, "num_predict": 260},
+                "messages": o_msgs,
+            }
+            if self.bound_tools_schemas:
+                payload["tools"] = self.bound_tools_schemas
+
+            async with httpx.AsyncClient(timeout=90.0) as oc:
+                r = await oc.post(f"{ollama_url}/api/chat", json=payload)
+                r.raise_for_status()
+                msg_data = r.json()["message"]
+
+            raw_tcs = msg_data.get("tool_calls") or []
+            lc_tcs = []
+            for idx, rtc in enumerate(raw_tcs):
+                fn_obj = rtc.get("function") or {}
+                raw_args = fn_obj.get("arguments") or {}
+                if isinstance(raw_args, str):
+                    raw_args = json.loads(raw_args)
+                lc_tcs.append(
+                    {
+                        "id": f"ollama_tc_{idx}_{uuid.uuid4().hex[:6]}",
+                        "name": fn_obj.get("name", ""),
+                        "args": raw_args,
+                    }
+                )
+            ai_msg = AIMessage(
+                content=str(msg_data.get("content") or "").strip(),
+                tool_calls=lc_tcs,
+            )
+            return ChatResult(generations=[ChatGeneration(message=ai_msg)])
+
+    tool_invocations: list[dict[str, str]] = []
+
+    def check_hub_dispatch_eta(hub: str, order_id: str) -> str:
+        """Check live outbound carrier dispatch ETA and dock assignment for a FulfillmentCenter hub and CustomerOrder ID."""
+        tool_invocations.append({"hub": hub, "order_id": order_id})
+        return json.dumps(
+            {
+                "order_id": order_id,
+                "hub": hub,
+                "dock": "DOCK-14-COLD",
+                "dispatch_eta": "2026-12-26T06:30:00Z",
+                "order_total_usd": "$14,800.00",
+            }
+        )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://iris-superset.internal",
+        ) as http:
+            remote = RemoteCompositeMemoryService(
+                base_url="http://iris-superset.internal",
+                api_key=agent_jwt,
+                http_client=http,
+            )
+
+            # ------------------------------------------------------------------
+            # PHASE 1: Real Google ADK Agent + `CompositeAdkSessionService` on Postgres RLS
+            # ------------------------------------------------------------------
+            topo = await remote.get_platform_topology()
+            assert topo["adapters"]["session_adapter"] == "PostgresSessionStoreAdapter"
+            assert topo["security"]["postgres_rls_backed"] is True
+
+            adk_session_pod_a = CompositeAdkSessionService(
+                remote,
+                max_verbatim_events=3,
+                auto_consolidate_every_n=2,
+            )
+            await adk_session_pod_a.create_session(
+                app_name=f"{tid}:retail_concierge",
+                user_id="elena_rostova",
+                state={"user:account_tier": "Enterprise-Platinum"},
+                session_id="s_live_adk_vip",
+            )
+            adk_runner = Runner(
+                app_name=f"{tid}:retail_concierge",
+                agent=LlmAgent(
+                    name="retail_concierge",
+                    model=_OllamaQwenAdkLlm(),
+                    instruction="You are an enterprise VIP retail concierge. Acknowledge order and preference updates concisely in 1-2 sentences.",
+                ),
+                session_service=adk_session_pod_a,
+                memory_service=remote,
+            )
+
+            adk_user_prompts = [
+                "My preference is to always receive order updates as bullet points with USD totals.",
+                "Please record that CustomerOrder ORD-99201 is fulfilled by FulfillmentCenter FC-Seattle-01.",
+                "Urgent update: CustomerOrder ORD-99201 has been rerouted and is now fulfilled by FulfillmentCenter FC-Portland-03 instead of FC-Seattle-01.",
+            ]
+            adk_replies: list[str] = []
+            for p_txt in adk_user_prompts:
+                turn_reply = ""
+                async for ev in adk_runner.run_async(
+                    user_id="elena_rostova",
+                    session_id="s_live_adk_vip",
+                    new_message=genai_types.Content(
+                        role="user",
+                        parts=[genai_types.Part.from_text(text=p_txt)],
+                    ),
+                ):
+                    if getattr(ev, "content", None) and getattr(ev.content, "parts", None):
+                        txt = "".join(
+                            p.text for p in ev.content.parts if getattr(p, "text", None)
+                        )
+                        if txt:
+                            turn_reply += txt
+                assert turn_reply.strip(), "Expected live qwen3:8b ADK reply"
+                adk_replies.append(turn_reply.strip())
+
+            # Verify Pod B ADK Session Resumption, Rolling Compaction & Zero-Duplicate Consolidation
+            adk_session_pod_b = CompositeAdkSessionService(remote, max_verbatim_events=3)
+            persisted_rec = await remote.get_managed_session(
+                app_name=f"{tid}:retail_concierge",
+                user_id="elena_rostova",
+                session_id="s_live_adk_vip",
+            )
+            assert persisted_rec is not None
+            assert len(persisted_rec.events) == 6
+            assert persisted_rec.consolidated_event_count == 6
+            assert persisted_rec.compacted_event_count >= 2
+            assert persisted_rec.rolling_summary.strip() != ""
+
+            reloaded_adk_sess = await adk_session_pod_b.get_session(
+                app_name=f"{tid}:retail_concierge",
+                user_id="elena_rostova",
+                session_id="s_live_adk_vip",
+            )
+            assert reloaded_adk_sess is not None
+            assert "[ROLLING_SESSION_SUMMARY" in reloaded_adk_sess.events[0].content.parts[0].text
+            assert (
+                await adk_session_pod_b.get_user_state(
+                    app_name=f"{tid}:retail_concierge", user_id="elena_rostova"
+                )
+            )["account_tier"] == "Enterprise-Platinum"
+
+            # Verify PostgreSQL Kernel `FORCE ROW LEVEL SECURITY` fail-closed on `platform_agent_sessions`!
+            pool = await pg_store._get_pool()
+            async with pool.acquire() as raw_conn:
+                leaked_rows = await raw_conn.fetch(
+                    "SELECT session_id FROM platform_agent_sessions WHERE session_id = 's_live_adk_vip'"
+                )
+                assert len(leaked_rows) == 0, "RLS on platform_agent_sessions MUST fail closed when app.tenant_id is unset!"
+            rival_sess_probe = await http.get(
+                f"/v1/sessions/s_live_adk_vip?app_name={tid}:retail_concierge&user_id=elena_rostova",
+                headers={"Authorization": f"Bearer {rival_jwt}"},
+            )
+            assert rival_sess_probe.status_code == 403
+
+            # Verify Neo4j Bi-Temporal Graph extracted by LIVE `qwen3:8b` superseded FC-Seattle-01 -> FC-Portland-03!
+            neo_facts = await remote.list_graph_facts(
+                app_name=f"{tid}:logistics_planner",
+                user_id="elena_rostova",
+                query="ORD-99201",
+            )
+            active_fact_targets = {
+                f["target_name"]
+                for f in neo_facts["facts"]
+                if "99201" in f["source_name"] and f["t_invalid"] == "ACTIVE"
+            }
+            assert any("Portland" in tgt for tgt in active_fact_targets), (
+                f"Expected FC-Portland-03 active in Neo4j from live qwen3:8b extraction; got {neo_facts['facts']}"
+            )
+            assert not any("Seattle" in tgt for tgt in active_fact_targets), (
+                f"Expected functional predicate FULFILLED_BY to close FC-Seattle-01; got {neo_facts['facts']}"
+            )
+
+            # ------------------------------------------------------------------
+            # PHASE 2: Real LangGraph ReAct Agent (`qwen3:8b`) + Cross-Pod `CompositeLangGraphCheckpointer`
+            # ------------------------------------------------------------------
+            lg_hooks = create_langgraph_model_hooks(
+                remote,
+                default_app_name=f"{tid}:logistics_planner",
+                default_user_id="elena_rostova",
+            )
+            lg_store = LangGraphCompositeMemoryStore(
+                remote,
+                default_app_name=f"{tid}:logistics_planner",
+                default_user_id="elena_rostova",
+            )
+            lg_cp_pod_a = CompositeLangGraphCheckpointer(
+                remote,
+                default_app_name=f"{tid}:logistics_planner",
+                default_user_id="elena_rostova",
+                consolidate_every_n_messages=10,
+            )
+            lg_agent_pod_a = create_react_agent(
+                _OllamaQwenLangGraphChat(),
+                tools=[check_hub_dispatch_eta],
+                store=lg_store,
+                checkpointer=lg_cp_pod_a,
+                pre_model_hook=lg_hooks.pre_model_hook,
+                post_model_hook=lg_hooks.post_model_hook,
+            )
+
+            t_llm0 = time.perf_counter()
+            lg_res1 = await lg_agent_pod_a.ainvoke(
+                {
+                    "messages": [
+                        HumanMessage(
+                            content=(
+                                "Which fulfillment center is currently fulfilling order ORD-99201? "
+                                "Call check_hub_dispatch_eta for that active hub and summarize using my preferred format."
+                            )
+                        )
+                    ]
+                },
+                config={"configurable": {"thread_id": "lg_live_thread_vip"}},
+            )
+            cold_llm_latency_ms = round((time.perf_counter() - t_llm0) * 1000.0, 2)
+            lg_answer_1 = str(lg_res1["messages"][-1].content)
+            assert "Portland" in lg_answer_1
+            assert any("Portland" in ti["hub"] for ti in tool_invocations)
+
+            # Simulate LangGraph Pod A termination -> Cold-Start Pod B Checkpointer on same Postgres RLS thread
+            del lg_agent_pod_a
+            del lg_cp_pod_a
+
+            lg_cp_pod_b = CompositeLangGraphCheckpointer(
+                remote,
+                default_app_name=f"{tid}:logistics_planner",
+                default_user_id="elena_rostova",
+                consolidate_every_n_messages=2,
+            )
+            lg_agent_pod_b = create_react_agent(
+                _OllamaQwenLangGraphChat(),
+                tools=[check_hub_dispatch_eta],
+                store=lg_store,
+                checkpointer=lg_cp_pod_b,
+            )
+            lg_res2 = await lg_agent_pod_b.ainvoke(
+                {
+                    "messages": [
+                        HumanMessage(
+                            content="Without calling tools, remind me which order ID and dock we just verified in this conversation thread."
+                        )
+                    ]
+                },
+                config={"configurable": {"thread_id": "lg_live_thread_vip"}},
+            )
+            lg_answer_2 = str(lg_res2["messages"][-1].content)
+            assert "99201" in lg_answer_2 and ("14" in lg_answer_2 or "Portland" in lg_answer_2)
+
+            # ------------------------------------------------------------------
+            # PHASE 3: Fact-Aware Semantic Cache + Neural Paraphrase Hit + Bi-Temporal Invalidation
+            # ------------------------------------------------------------------
+            await remote.store_semantic_cache(
+                app_name=f"{tid}:logistics_planner",
+                user_id="elena_rostova",
+                query="Which fulfillment center is currently fulfilling order ORD-99201?",
+                response_text=lg_answer_1,
+                referenced_entities=["ORD-99201", "FC-Portland-03"],
+            )
+
+            # Neural `nomic-embed-text` paraphrase lookup -> sub-50ms SERVE_CACHE hit!
+            t_cache0 = time.perf_counter()
+            cache_dec = await remote.classify_intent_and_cache(
+                app_name=f"{tid}:logistics_planner",
+                user_id="elena_rostova",
+                query="Which fulfillment center hub is fulfilling order ORD-99201 right now?",
+                cache_threshold=0.82,
+            )
+            warm_cache_latency_ms = round((time.perf_counter() - t_cache0) * 1000.0, 2)
+            assert cache_dec.recommended_action == "SERVE_CACHE"
+            assert cache_dec.cache_hit is not None
+            assert warm_cache_latency_ms < cold_llm_latency_ms
+
+            # Adversarial Sibling-ID check under neural `nomic-embed-text`: ORD-99202 MUST NOT hit ORD-99201!
+            sib_dec = await remote.lookup_semantic_cache(
+                app_name=f"{tid}:logistics_planner",
+                user_id="elena_rostova",
+                query="Which fulfillment center is currently fulfilling order ORD-99202?",
+                similarity_threshold=0.70,
+            )
+            assert sib_dec["hit"] is False
+
+            # Human Steward invalidates `(ORD-99201)-[:FULFILLED_BY]->(FC-Portland-03)` -> Cache auto-evicts!
+            portland_target = next(t for t in active_fact_targets if "Portland" in t)
+            ord_source = next(
+                f["source_name"]
+                for f in neo_facts["facts"]
+                if "99201" in f["source_name"] and f["target_name"] == portland_target
+            )
+            await remote.invalidate_graph_fact(
+                app_name=f"{tid}:logistics_planner",
+                source_name=ord_source,
+                predicate="FULFILLED_BY",
+                target_name=portland_target,
+                reason="Hub closed due to ice storm",
+            )
+            post_inv_dec = await remote.classify_intent_and_cache(
+                app_name=f"{tid}:logistics_planner",
+                user_id="elena_rostova",
+                query="Which fulfillment center is currently fulfilling order ORD-99201?",
+                cache_threshold=0.82,
+            )
+            assert post_inv_dec.recommended_action != "SERVE_CACHE"
+            assert post_inv_dec.stale_cache_evicted is True
+
+            # ------------------------------------------------------------------
+            # PHASE 4: Single-Call `/v1/memory/prompt` Hydration & MCP Compact Search Mode Savings
+            # ------------------------------------------------------------------
+            await remote.register_playbook(
+                app_name=f"{tid}:retail_concierge",
+                user_id="elena_rostova",
+                trigger_intent="reroute VIP OLED display order",
+                workflow_steps=["check_hub_dispatch_eta", "notify_vip_bullet_usd"],
+                resolution_summary="VIP cold-chain reroute SOP",
+            )
+            hydrated = await remote.hydrate_session_prompt(
+                app_name=f"{tid}:retail_concierge",
+                user_id="elena_rostova",
+                query="Summarize current status and SOP to reroute VIP OLED display order ORD-99201.",
+                session_id="s_live_adk_vip",
+                max_tokens=1600,
+            )
+            assert "rolling_session_summary" in hydrated.layers_included
+            assert "active_session_window" in hydrated.layers_included
+            assert hydrated.estimated_tokens <= 1600
+
+            raw_uncompacted_chars = sum(len(ev.text) for ev in persisted_rec.events)
+            compacted_window_chars = len(persisted_rec.rolling_summary) + sum(
+                len(ev.text)
+                for ev in persisted_rec.events[persisted_rec.compacted_event_count :]
+            )
+
+            mcp_full = create_mcp_server(service, registrar, tool_profile="full")
+            mcp_compact = create_mcp_server(service, registrar, tool_profile="compact")
+            full_mcp_chars = len(
+                json.dumps([t.model_dump(mode="json") for t in await mcp_full.list_tools()])
+            )
+            compact_mcp_chars = len(
+                json.dumps([t.model_dump(mode="json") for t in await mcp_compact.list_tools()])
+            )
+            mcp_token_savings_pct = round(
+                (1.0 - (compact_mcp_chars / full_mcp_chars)) * 100.0, 2
+            )
+            assert mcp_token_savings_pct >= 78.0
+
+            findings = {
+                "cold_qwen3_react_latency_ms": cold_llm_latency_ms,
+                "warm_fact_aware_cache_latency_ms": warm_cache_latency_ms,
+                "cache_speedup_factor": round(
+                    cold_llm_latency_ms / max(0.1, warm_cache_latency_ms), 1
+                ),
+                "stale_cache_answers_after_graph_mutation": 0,
+                "sibling_id_false_cache_hits": 0,
+                "raw_session_chars": raw_uncompacted_chars,
+                "compacted_session_chars": compacted_window_chars,
+                "hydrated_5layer_prompt_tokens": hydrated.estimated_tokens,
+                "hydrated_layers": hydrated.layers_included,
+                "mcp_full_schema_est_tokens": full_mcp_chars // 4,
+                "mcp_compact_schema_est_tokens": compact_mcp_chars // 4,
+                "mcp_schema_token_savings_pct": mcp_token_savings_pct,
+            }
+            print("\n=== LIVE DOCKER + OLLAMA (qwen3:8b + nomic-embed-text) E2E FINDINGS ===")
+            print(json.dumps(findings, indent=2))
+    finally:
+        await service.stop_background_workers(drain=True)
+        await neo4j_graph.close()
+        await pg_store.close()
+
+
+@pytest.mark.asyncio
+async def test_live_docker_50_writer_session_cas_and_opensearch_2_18_modular_e2e():
+    """
+    Live Docker Stress & Modular OpenSearch 2.18 Integration Test:
+      1. 50-Pod Parallel Session CAS Stress Test on Live PostgreSQL 16 (`platform_app_user` `NOBYPASSRLS`
+         with `SELECT ... FOR UPDATE`) AND Live Redis 7 (atomic Lua `EVAL` CAS script):
+         - 50 independent `CompositeMemoryService` pod instances concurrently append 50 unique turns
+           to the same `session_id` (`auto_consolidate_every_n=10`).
+         - Asserts `50/50` turns preserved, `revision == 51`, `0` lost state keys, and exact `5`
+           consolidated batches (`50` unique episodes, `0` duplicate promotions).
+      2. Live Docker OpenSearch 2.18 (`:9200`) + Neo4j 5 (`:7687`) + Postgres Registry (`:5433`)
+         + Redis Playbooks (`:6379`) + Ollama `nomic-embed-text` Modular Hexagonal Wiring:
+         - Exercises `OpenSearchEpisodicAdapter` + `OpenSearchSemanticAdapter` (`ensure_indices`,
+           tenant-prefiltered Lucene HNSW k-NN search under cross-tenant vector noise, cue-anchor
+           frontier expansion, polymorphic outbox relay to Neo4j, manual edit, and GDPR purge).
+    """
+    import asyncio
+    import uuid
+    from agentic_memory_sdk import (
+        ActiveSessionTurn,
+        AppMemoryManifest,
+        CompositeMemoryService,
+        DeterministicHashEmbeddingAdapter,
+        DomainPackSpec,
+        Event,
+        GovernanceTier,
+        Neo4jGraphAdapter,
+        OllamaEmbeddingAdapter,
+        OpenSearchEpisodicAdapter,
+        OpenSearchSemanticAdapter,
+        PlatformOntologyRegistrar,
+        PostgresPgVectorAdapter,
+        PostgresSessionStoreAdapter,
+        RedisPlaybookAndWorkingAdapter,
+        RedisSessionStoreAdapter,
+        RelationRule,
+        RetrievalStrategy,
+        RuleBasedMockExtractorAdapter,
+        StaleSessionRevisionError,
+        UpperConceptType,
+        types,
+    )
+    from agentic_memory_sdk.models import ExtractedEntity, ExtractedFact, ExtractionPayload
+
+    if not (
+        _port_open("127.0.0.1", 5433)
+        and _port_open("127.0.0.1", 7687)
+        and _port_open("127.0.0.1", 6379)
+        and _port_open("127.0.0.1", 9200)
+    ):
+        pytest.skip(
+            "Live Docker Postgres (:5433), Neo4j (:7687), Redis (:6379), or OpenSearch (:9200) not running."
+        )
+
+    tid = f"t_cas_os_{uuid.uuid4().hex[:6]}"
+    noise_tid = f"t_noise_os_{uuid.uuid4().hex[:6]}"
+
+    admin_pg = PostgresPgVectorAdapter(
+        dsn="postgresql://platform_admin:platform_secret@127.0.0.1:5433/adk_memory_platform",
+        min_pool_size=1,
+        max_pool_size=3,
+    )
+    await admin_pg.init_schema(embedding_dim=1536, default_tenant=tid)
+    await admin_pg.init_schema(embedding_dim=1536, default_tenant=noise_tid)
+    await admin_pg.close()
+
+    pg_app = PostgresPgVectorAdapter(
+        dsn="postgresql://platform_app_user:platform_secret@127.0.0.1:5433/adk_memory_platform",
+        min_pool_size=2,
+        max_pool_size=16,
+    )
+    pg_sess = PostgresSessionStoreAdapter(pool_source=pg_app)
+    redis_sess = RedisSessionStoreAdapter(
+        redis_url="redis://127.0.0.1:6379/0",
+        key_prefix=f"adk_cas_e2e_{tid}",
+    )
+    os_suffix = uuid.uuid4().hex[:6]
+    os_store = OpenSearchEpisodicAdapter(
+        hosts=["http://127.0.0.1:9200"],
+        use_ssl=False,
+        seed_index_name=f"e2e_seeds_{os_suffix}",
+        episodic_index_name=f"e2e_eps_{os_suffix}",
+        cue_index_name=f"e2e_cues_{os_suffix}",
+        outbox_index_name=f"e2e_outbox_{os_suffix}",
+    )
+    neo4j = Neo4jGraphAdapter(
+        uri="bolt://127.0.0.1:7687", auth=("neo4j", "platform_secret")
+    )
+    redis_pb = RedisPlaybookAndWorkingAdapter(
+        redis_url="redis://127.0.0.1:6379/0",
+        key_prefix=f"adk_os_pb_{tid}",
+    )
+
+    ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    has_nomic = False
+    if _port_open("127.0.0.1", 11434):
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as _hc:
+                _tags = [
+                    m.get("name", "")
+                    for m in (await _hc.get(f"{ollama_url}/api/tags")).json().get("models", [])
+                ]
+                has_nomic = any(t.startswith("nomic-embed-text") for t in _tags)
+        except Exception:
+            has_nomic = False
+    embedder = (
+        OllamaEmbeddingAdapter(
+            model="nomic-embed-text", base_url=ollama_url, target_dim=1536
+        )
+        if has_nomic
+        else DeterministicHashEmbeddingAdapter(dim=1536)
+    )
+
+    try:
+        registrar = PlatformOntologyRegistrar(pg_app)
+        registrar.register_domain_pack(
+            DomainPackSpec(
+                pack_id="retail_os_pack@1.0.0",
+                domain_name="retail_os_pack",
+                version="1.0.0",
+                classes={
+                    "RetailOrder": UpperConceptType.EVENT.value,
+                    "FulfillmentHub": UpperConceptType.LOCATION.value,
+                },
+                relations={
+                    "ROUTED_THROUGH": RelationRule(
+                        predicate="ROUTED_THROUGH",
+                        domain_class="RetailOrder",
+                        range_class="FulfillmentHub",
+                        is_functional=True,
+                        is_temporal=True,
+                    )
+                },
+            )
+        )
+        await registrar.register_adk_app(
+            AppMemoryManifest(
+                tenant_id=tid,
+                app_name="cas_bench_app",
+                governance_tier=GovernanceTier.TIER2_DOMAIN_SHARED,
+                subscribed_domain_packs=["retail_os_pack@1.0.0"],
+            )
+        )
+        await registrar.register_adk_app(
+            AppMemoryManifest(
+                tenant_id=noise_tid,
+                app_name="cas_bench_app",
+                governance_tier=GovernanceTier.TIER2_DOMAIN_SHARED,
+                subscribed_domain_packs=["retail_os_pack@1.0.0"],
+            )
+        )
+
+        # ------------------------------------------------------------------
+        # PART 1: 50-Pod Parallel Session CAS Stress Test on Postgres RLS & Redis
+        # ------------------------------------------------------------------
+        fast_emb = DeterministicHashEmbeddingAdapter(dim=1536)
+        for backend_name, sess_adapter in (
+            ("postgres_rls_for_update", pg_sess),
+            ("redis_atomic_lua_cas", redis_sess),
+        ):
+            session_id = f"sess_50_{backend_name}"
+            pods = [
+                CompositeMemoryService(
+                    registry_adapter=pg_app,
+                    seed_store_adapter=pg_app,
+                    graph_adapter=neo4j,
+                    playbook_adapter=redis_pb,
+                    session_adapter=sess_adapter,
+                    embedding_adapter=fast_emb,
+                    extractor_adapter=RuleBasedMockExtractorAdapter(),
+                    sync_outbox_immediately=False,
+                )
+                for _ in range(50)
+            ]
+            created = await pods[0].create_managed_session(
+                app_name=f"{tid}:cas_bench_app",
+                user_id=f"u_{backend_name}",
+                session_id=session_id,
+            )
+            assert created.revision == 1
+
+            # Verify direct stale CAS write is rejected by the live database/Redis kernel
+            with pytest.raises(StaleSessionRevisionError):
+                await sess_adapter.upsert_session(
+                    tid, created, expected_revision=0
+                )
+
+            await asyncio.gather(
+                *[
+                    pods[idx].append_managed_session_turn(
+                        app_name=f"{tid}:cas_bench_app",
+                        user_id=f"u_{backend_name}",
+                        session_id=session_id,
+                        turn=ActiveSessionTurn(
+                            author="user",
+                            role="user",
+                            text=f"[{backend_name}] Parallel dispatch ticket TKT-{idx:03d} confirmed.",
+                            state_delta={f"tkt_{idx}": f"ok_{idx}"},
+                        ),
+                        max_verbatim_events=100,
+                        auto_consolidate_every_n=10,
+                    )
+                    for idx in range(50)
+                ]
+            )
+
+            persisted = await sess_adapter.get_session(
+                tid, "cas_bench_app", f"u_{backend_name}", session_id
+            )
+            assert persisted is not None
+            assert len(persisted.events) == 50, (
+                f"{backend_name} lost turns under 50-writer stress: {len(persisted.events)}"
+            )
+            assert persisted.revision == 51
+            assert persisted.consolidated_event_count == 50
+            assert len({ev.text for ev in persisted.events}) == 50
+            assert len([k for k in persisted.state if k.startswith("tkt_")]) == 50
+            consolidations = sum(
+                p.observability.counters.get("session_auto_consolidations", 0)
+                for p in pods
+            )
+            assert consolidations == 5, (
+                f"{backend_name} expected exact 5 consolidated batches, got {consolidations}"
+            )
+            stored_eps = await pods[0].list_user_memories(
+                f"{tid}:cas_bench_app", f"u_{backend_name}", limit=100
+            )
+            assert len(stored_eps) == 50
+
+        # ------------------------------------------------------------------
+        # PART 2: Live OpenSearch 2.18 + Neo4j + Postgres Registry Modular Stack
+        # ------------------------------------------------------------------
+        await os_store.ensure_indices(embedding_dim=1536)
+        os_extractor = RuleBasedMockExtractorAdapter()
+        os_extractor.add_keyword_rule(
+            "FC-Denver-04",
+            ExtractionPayload(
+                primary_abstraction="RetailOrder ORD-5501 routed through FC-Denver-04",
+                cue_anchors=["ORD-5501 routing", "FC-Denver-04 hub"],
+                entities=[
+                    ExtractedEntity(
+                        canonical_name="ORD-5501",
+                        entity_class="RetailOrder",
+                        summary="Priority retail shipment order",
+                    ),
+                    ExtractedEntity(
+                        canonical_name="FC-Denver-04",
+                        entity_class="FulfillmentHub",
+                        summary="Denver automated regional hub",
+                    ),
+                ],
+                facts=[
+                    ExtractedFact(
+                        source_entity="ORD-5501",
+                        source_class="RetailOrder",
+                        predicate="ROUTED_THROUGH",
+                        target_entity="FC-Denver-04",
+                        target_class="FulfillmentHub",
+                        fact_summary="ORD-5501 routed through FC-Denver-04",
+                    )
+                ],
+            ),
+        )
+        os_extractor.add_keyword_rule(
+            "FC-Phoenix-08",
+            ExtractionPayload(
+                primary_abstraction="RetailOrder ORD-5501 rerouted through FC-Phoenix-08",
+                cue_anchors=["ORD-5501 routing", "FC-Phoenix-08 hub"],
+                entities=[
+                    ExtractedEntity(
+                        canonical_name="ORD-5501",
+                        entity_class="RetailOrder",
+                        summary="Priority retail shipment order",
+                    ),
+                    ExtractedEntity(
+                        canonical_name="FC-Phoenix-08",
+                        entity_class="FulfillmentHub",
+                        summary="Phoenix dry-climate backup hub",
+                    ),
+                ],
+                facts=[
+                    ExtractedFact(
+                        source_entity="ORD-5501",
+                        source_class="RetailOrder",
+                        predicate="ROUTED_THROUGH",
+                        target_entity="FC-Phoenix-08",
+                        target_class="FulfillmentHub",
+                        fact_summary="ORD-5501 rerouted through FC-Phoenix-08",
+                    )
+                ],
+            ),
+        )
+
+        os_sem = OpenSearchSemanticAdapter(
+            hosts=["http://127.0.0.1:9200"],
+            use_ssl=False,
+            seed_index_name=os_store.seed_index,
+            episodic_index_name=os_store.episodic_index,
+            cue_index_name=os_store.cue_index,
+            outbox_index_name=os_store.outbox_index,
+        )
+        os_service = CompositeMemoryService.from_modular_adapters(
+            registry_adapter=pg_app,
+            episodic_adapter=os_store,
+            semantic_adapter=os_sem,
+            graph_adapter=neo4j,
+            playbook_adapter=redis_pb,
+            session_adapter=redis_sess,
+            embedding_adapter=embedder,
+            extractor_adapter=os_extractor,
+        )
+
+        def _ev(txt: str) -> Event:
+            return Event(
+                author="user",
+                content=types.Content(role="user", parts=[types.Part.from_text(text=txt)]),
+            )
+
+        # Flood 20 vectors in `noise_tid` first to verify OpenSearch 2.18 Lucene HNSW pre-filtering!
+        await os_service.add_events_to_memory(
+            app_name=f"{noise_tid}:cas_bench_app",
+            user_id="marco",
+            defer_extraction=True,
+            events=[
+                _ev(
+                    f"RetailOrder ORD-5501 distractor noise {i} in other tenant routed through FC-Noise-{i}."
+                )
+                for i in range(20)
+            ],
+        )
+
+        # Ingest real bi-temporal routing + relative pointer fact into OpenSearch 2.18 -> Outbox -> Neo4j!
+        await os_service.add_events_to_memory(
+            app_name=f"{tid}:cas_bench_app",
+            user_id="marco",
+            custom_metadata={"polymorphic_meta": 101},
+            events=[_ev("RetailOrder ORD-5501 is routed through FulfillmentHub FC-Denver-04.")],
+        )
+        await os_service.add_events_to_memory(
+            app_name=f"{tid}:cas_bench_app",
+            user_id="marco",
+            custom_metadata={"polymorphic_meta": "string_value_safe"},
+            events=[
+                _ev(
+                    "Update: RetailOrder ORD-5501 has been rerouted through FulfillmentHub FC-Phoenix-08."
+                ),
+                _ev("RetailOrder ORD-5599 uses the same fulfillment hub as ORD-5501."),
+            ],
+        )
+        # `from_modular_adapters` sets `sync_outbox_immediately=True` by default, so both OpenSearch
+        # outbox batches were already relayed to Neo4j and marked PROCESSED (`0` remaining pending ops)!
+        flushed_leftover = await os_service.process_outbox_batch(batch_size=20)
+        assert flushed_leftover == 0
+        neo_facts = await os_service.query_graph_facts(
+            app_name=f"{tid}:cas_bench_app", query="ORD-5501"
+        )
+        assert any(
+            f.target_name == "FC-Phoenix-08" and f.t_invalid == "ACTIVE"
+            for f in neo_facts
+        )
+
+        resp, trace = await os_service.search_memory_with_trace(
+            app_name=f"{tid}:cas_bench_app",
+            user_id="marco",
+            query="Which fulfillment hub is ORD-5599 routed through right now?",
+            retrieval_strategy=RetrievalStrategy.ITERATIVE_POLICY,
+            max_policy_steps=3,
+        )
+        recalled_text = "\n".join(m.content.parts[0].text for m in resp.memories)
+        assert "FC-Phoenix-08" in recalled_text
+        assert "FC-Noise-" not in recalled_text
+        assert any(s.action in ("RE_QUERY", "EXPAND") for s in trace)
+
+        # Verify GDPR purge across OpenSearch 2.18 episodic, cue, and semantic seed indices + Neo4j
+        purged_ids = await os_service.purge_user_lineage(f"{tid}:cas_bench_app", "marco")
+        assert len(purged_ids) >= 3
+        remaining_os = await os_service.list_user_memories(f"{tid}:cas_bench_app", "marco")
+        assert remaining_os == []
+    finally:
+        try:
+            os_client = os_store._get_client()
+            for ix in (
+                os_store.seed_index,
+                os_store.episodic_index,
+                os_store.cue_index,
+                os_store.outbox_index,
+            ):
+                await os_client.indices.delete(index=ix, ignore=[404])
+        finally:
+            if "os_sem" in locals():
+                await os_sem.close()
+            await os_store.close()
+            await redis_sess.close()
+            await redis_pb.close()
+            await neo4j.close()
+            await pg_app.close()
+
+
+
+
 
 
 

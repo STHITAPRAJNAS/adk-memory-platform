@@ -20,9 +20,14 @@ from .adapters import (
     RedisPlaybookAndWorkingAdapter,
     RedisRegistryAdapter,
     RedisSemanticAdapter,
+    RedisSessionStoreAdapter,
     RedisUnifiedAdapter,
+    InMemorySessionStoreAdapter,
+    PostgresSessionStoreAdapter,
+    StaleSessionRevisionError,
 )
 from .adk_integration import (
+    CompositeAdkSessionService,
     CompositeMemoryAdkPlugin,
     RemoteCompositeMemoryService,
     create_adk_memory_callbacks,
@@ -31,6 +36,7 @@ from .adk_integration import (
 )
 from .background_tasks import BackgroundTaskManager
 from .langgraph_integration import (
+    CompositeLangGraphCheckpointer,
     CompositeMemoryChatMessageHistory,
     LangGraphCompositeMemoryStore,
     LangGraphMemoryNodes,
@@ -66,6 +72,7 @@ from .harmonic import (
     MEMORY_RELEVANCE_FILTER_PROMPT,
     QUERY_DECOMPOSE_PROMPT_TEMPLATE,
     SEGMENTATION_PROMPT_TEMPLATE,
+    ConceptAbstractionConsolidator,
     DistilledAtomicFact,
     HarmonicAtomicFactDistiller,
     HarmonicDistiller,
@@ -77,6 +84,24 @@ from .harmonic import (
     IterativePolicyRetriever,
     TopicalConversationSegmenter,
 )
+try:
+    from .grpo_policy import (
+        GRPOPolicyNetwork,
+        GRPORetrievalController,
+        GRPORewardConfig,
+        GRPOTrainer,
+        GRPOTrainingExample,
+        GRPOTrajectory,
+        GRPOTrajectoryStepRecord,
+    )
+except ImportError:  # Optional `[rl]` extra (`torch`)
+    GRPOPolicyNetwork = None  # type: ignore[assignment,misc]
+    GRPORetrievalController = None  # type: ignore[assignment,misc]
+    GRPORewardConfig = None  # type: ignore[assignment,misc]
+    GRPOTrainer = None  # type: ignore[assignment,misc]
+    GRPOTrainingExample = None  # type: ignore[assignment,misc]
+    GRPOTrajectory = None  # type: ignore[assignment,misc]
+    GRPOTrajectoryStepRecord = None  # type: ignore[assignment,misc]
 from .llm_extractors import (
     BedrockEmbeddingAdapter,
     BedrockOntologyExtractorAdapter,
@@ -92,6 +117,7 @@ from .llm_extractors import (
     build_ollama_json_llm_fn,
 )
 from .models import (
+    ActiveSessionTurn,
     AppMemoryManifest,
     AutoDreamConfig,
     AutoDreamReport,
@@ -106,6 +132,7 @@ from .models import (
     ExtractedFact,
     ExtractionMode,
     ExtractionPayload,
+    ExtractionProfile,
     FewShotExtractionExample,
     GovernanceTier,
     GraphEdgeMutation,
@@ -113,6 +140,10 @@ from .models import (
     GraphVertexUpsert,
     HarmonicCueAnchorRecord,
     HarmonicQueryMode,
+    HydratedPromptResponse,
+    IntentRouteDecision,
+    IntentRouteSpec,
+    ManagedSessionRecord,
     MemoryRetentionPolicy,
     MemoryRevisionRecord,
     MemoryScope,
@@ -126,6 +157,7 @@ from .models import (
     ReconciliationDecision,
     RelationRule,
     RetrievalStrategy,
+    SemanticCacheEntry,
     TopicalSegment,
     UpperConceptType,
     WorkingMemoryBlock,
@@ -140,7 +172,9 @@ from .ports import (
     PlaybookStoreAdapter,
     RegistryStoreAdapter,
     SemanticStoreAdapter,
+    SessionStoreAdapter,
 )
+from .semantic_cache import FactAwareSemanticCache, SemanticIntentRouter
 from .security import (
     ApiRateLimiter,
     AuthPolicyConfig,
@@ -283,11 +317,13 @@ __all__ = [
     "DeterministicHashEmbeddingAdapter",
     "RuleBasedMockExtractorAdapter",
     "CompositeMemoryService",
+    "CompositeAdkSessionService",
     "CompositeMemoryAdkPlugin",
     "create_adk_memory_callbacks",
     "RemoteCompositeMemoryService",
     "non_blocking_memory_commit_callback",
     "get_adk_memory_tools",
+    "CompositeLangGraphCheckpointer",
     "LangGraphCompositeMemoryStore",
     "LangGraphMemoryNodes",
     "LangGraphModelHooks",
@@ -295,6 +331,28 @@ __all__ = [
     "create_langgraph_model_hooks",
     "get_langgraph_memory_tools",
     "CompositeMemoryChatMessageHistory",
+    "FactAwareSemanticCache",
+    "SemanticIntentRouter",
+    "SessionStoreAdapter",
+    "InMemorySessionStoreAdapter",
+    "PostgresSessionStoreAdapter",
+    "RedisSessionStoreAdapter",
+    "StaleSessionRevisionError",
+    "ExtractionProfile",
+    "ActiveSessionTurn",
+    "ManagedSessionRecord",
+    "IntentRouteSpec",
+    "IntentRouteDecision",
+    "SemanticCacheEntry",
+    "HydratedPromptResponse",
+    "ConceptAbstractionConsolidator",
+    "GRPOPolicyNetwork",
+    "GRPORetrievalController",
+    "GRPORewardConfig",
+    "GRPOTrainer",
+    "GRPOTrainingExample",
+    "GRPOTrajectory",
+    "GRPOTrajectoryStepRecord",
     "create_memory_platform_app",
     "MemoryMcpServerTools",
     "create_mcp_server",

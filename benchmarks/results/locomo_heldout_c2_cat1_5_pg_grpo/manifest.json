@@ -1,0 +1,49 @@
+{
+  "dataset": {
+    "name": "LoCoMo (locomo10.json)",
+    "url": "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json",
+    "sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4"
+  },
+  "source_sha256": {
+    "src/agentic_memory_sdk/harmonic.py": "3749000567cb0ef408ac117935f5b50dcb862bf81f0741ab4558407b27bbfd76",
+    "src/agentic_memory_sdk/grpo_policy.py": "ecd085d3a621a9ac05cab0203a45ea44603db0211b89e3d0c645276ade74245a",
+    "src/agentic_memory_sdk/service.py": "528cf827beec895581ad02da401c04f7086f5ead74f175594b7fb1393072c294",
+    "src/agentic_memory_sdk/governance.py": "47510c2505369f7410bc138c28ac49be243338c744311790a24a6a834d40f574",
+    "src/agentic_memory_sdk/adapters/in_memory.py": "a2345087af478afe8de1b85b5b64b9378a5fd0440ebf5f655b9d9cd1ff78ea54",
+    "src/agentic_memory_sdk/adapters/postgres_pgvector.py": "13f2f5963f4675db9c1643b8f5dcd2d90df31550a32911908065b073f24e5ece",
+    "src/agentic_memory_sdk/llm_extractors.py": "e5ca475b8d898e234463a651245590dd3c54d74ad2be3085354a49099d9246a2",
+    "benchmarks/locomo_ablation.py": "fe9c57570bb83d2e078c0f7bc08589e8999a0de0431b9870e4698908dd493e8b",
+    "benchmarks/stats.py": "dc29b651c50445fd104bb10196ad5402094dc6b9e9b0941d8f3a68c6383b7bde"
+  },
+  "config": {
+    "backend": "postgres",
+    "embedding_model": "nomic-embed-text",
+    "answer_model": "qwen3:8b",
+    "judge_model": "qwen2.5:14b",
+    "policy_model": null,
+    "fact_distiller_model": "qwen3:8b",
+    "segment_topically": true,
+    "hydrate_parent_segments": true,
+    "max_parent_segments": 10,
+    "max_hydration_tokens": 900,
+    "consolidate_concepts": true,
+    "grpo_checkpoint": "benchmarks/models/grpo_locomo_c0_c1.pt",
+    "grpo_checkpoint_sha256": "43081d98d085958150c840cf8cc0320a63b80e1006b2ec850b0d7b83cd9ce483",
+    "cot_answer": true,
+    "composite_model": null,
+    "composite_max_k": 16,
+    "extractor_model": null,
+    "think": false,
+    "retrieval_only": false,
+    "top_k": 10,
+    "policy_max_steps": 3,
+    "include_adversarial": true,
+    "start_conversation": 2,
+    "limit_conversations": 1,
+    "limit_questions": 0,
+    "audit_sample_size": 50,
+    "temperature": 0.0,
+    "seed": 42,
+    "num_ctx": 4096
+  }
+}

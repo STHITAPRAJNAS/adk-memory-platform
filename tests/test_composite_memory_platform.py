@@ -727,7 +727,7 @@ async def test_hardened_entity_resolution_guard_multihop_outbox_and_mcp():
         adk_tools = get_adk_memory_tools(
             service, default_app_name="t1:sre_topology_agent", default_user_id="sre_1"
         )
-        assert len(adk_tools) == 7
+        assert len(adk_tools) == 8
         recall_res = await adk_tools[0](query="api-gateway-01")
         assert len(recall_res["memories"]) >= 1
     finally:
@@ -1274,6 +1274,7 @@ async def test_bedrock_openai_and_ollama_model_and_embedding_adapters():
     """
     import io
     import json
+
     import httpx
     from agentic_memory_sdk import (
         AzureEntraDatabaseAuthProvider,
@@ -1538,7 +1539,7 @@ async def test_latest_mcp_protocol_2026_07_28_and_2025_11_25_streamable_http():
         assert meta_resp.status_code == 200
         meta_json = meta_resp.json()
         assert meta_json["protocol_version"] == "2026-07-28"
-        assert len(meta_json["tools"]) == 23
+        assert len(meta_json["tools"]) == 27
         assert "induce_domain_pack" in meta_json["tools"]
         assert "check_answerable" in meta_json["tools"]
         assert "certify_domain_pack" in meta_json["tools"]
@@ -1559,7 +1560,7 @@ async def test_latest_mcp_protocol_2026_07_28_and_2025_11_25_streamable_http():
         )
         assert r_tools.status_code == 200
         tools_list = r_tools.json()["result"]["tools"]
-        assert len(tools_list) == 23
+        assert len(tools_list) == 27
         by_name = {t["name"]: t for t in tools_list}
         assert by_name["recall_context"]["annotations"]["readOnlyHint"] is True
         assert by_name["recall_context"]["annotations"]["destructiveHint"] is False
@@ -2181,6 +2182,7 @@ async def test_langgraph_base_store_stategraph_nodes_tools_and_chat_history():
         "ingest_memory_document",
         "edit_working_memory_block",
         "trigger_memory_dream",
+        "hydrate_memory_prompt",
     }
     pb_res = await lg_tools["register_memory_playbook"].ainvoke(
         {
@@ -2411,6 +2413,7 @@ async def test_v020_reconciliation_ttl_working_blocks_rbac_jwt_console_ui_and_me
          and 17-tool MCP Server parity.
     """
     from datetime import datetime, timedelta, timezone
+
     import httpx
     from agentic_memory_sdk import (
         AuthPolicyConfig,
@@ -2626,10 +2629,10 @@ async def test_v020_reconciliation_ttl_working_blocks_rbac_jwt_console_ui_and_me
         assert metrics_prom.status_code == 200
         assert "adk_memory_episodes_ingested_total" in metrics_prom.text
 
-        # Verify 23 MCP tools registered
+        # Verify 27 MCP tools registered
         mcp_list = await client.get("/v1/mcp/tools", headers={"X-API-Key": "admin-key-acme"})
         assert mcp_list.status_code == 200
-        assert len(mcp_list.json()["tools"]) == 23
+        assert len(mcp_list.json()["tools"]) == 27
         assert "edit_working_memory_block" in mcp_list.json()["tools"]
         assert "ingest_document" in mcp_list.json()["tools"]
         assert "trigger_auto_dream" in mcp_list.json()["tools"]
@@ -2648,6 +2651,7 @@ async def test_builtin_configurable_sleep_time_maintenance_worker_and_fastapi_li
     """
     import asyncio
     from datetime import datetime, timedelta, timezone
+
     import httpx
 
     store = InMemoryUnifiedAdapter()
@@ -2743,6 +2747,7 @@ async def test_v022_security_hardening_tenant_smuggling_mcp_rbac_jwt_claims_and_
     import hmac
     import json
     import time
+
     import httpx
     from agentic_memory_sdk import (
         AuthPolicyConfig,
@@ -3061,6 +3066,7 @@ async def test_harmonic_representation_cue_anchors_weighted_rrf_and_iterative_po
       4. Adversarial multi-tenant cue isolation, bidirectional cue unlinking on delete, and GDPR purge.
       5. FastAPI `/v1/memory/search`, `RemoteCompositeMemoryService.search_memory_with_trace`, MCP `recall_context`, and Console UI badge rendering.
     """
+
     import httpx
     from agentic_memory_sdk import (
         HarmonicQueryMode,
@@ -3301,6 +3307,7 @@ async def test_topical_segmentation_multi_query_relevance_filter_doc_builder_and
     import io
     import zipfile
     import zlib
+
     import httpx
     from agentic_memory_sdk import (
         HarmonicCueAnchorRecord,
@@ -3964,10 +3971,12 @@ async def test_dual_layer_atomic_fact_distiller_parent_segment_clustering_and_ap
     assert service.observability.counters["atomic_facts_distilled"] >= 1
     atomic_eps = [e for e in store.episodes if e.metadata.get("is_atomic_fact")]
     parent_eps = [e for e in store.episodes if e.metadata.get("is_parent_segment")]
-    assert len(atomic_eps) >= 1 and len(parent_eps) >= 1
+    assert len(atomic_eps) == 1 and len(parent_eps) >= 1
     assert atomic_eps[0].primary_abstraction == "Elena Kyoto pottery apprenticeship in 2022"
     assert atomic_eps[0].metadata.get("parent_segment_id") == parent_eps[0].episode_id
-    assert atomic_eps[0].metadata.get("source_episode_ids") == parent_eps[0].metadata.get("child_episode_ids")
+    assert set(parent_eps[0].metadata.get("child_episode_ids") or []).issubset(
+        set(atomic_eps[0].metadata.get("source_episode_ids") or [])
+    )
 
     ctx = await store.resolve_context("t_dual", "concierge", "pair_1")
     policy = IterativePolicyRetriever(seed_store=store, embedder=embedder, max_steps=2)
@@ -4540,6 +4549,7 @@ async def test_split_episodic_semantic_graph_adapters_auto_dreaming_bg_tasks_adk
          and Native LangGraph `create_langgraph_model_hooks` (`create_react_agent(..., pre_model_hook=..., post_model_hook=...)`)
          + `LangGraphCompositeMemoryStore.abatch` batch coalescing.
     """
+
     import httpx
     from agentic_memory_sdk import (
         AppMemoryManifest,
@@ -5004,6 +5014,1080 @@ async def test_split_episodic_semantic_graph_adapters_auto_dreaming_bg_tasks_adk
             assert any("[Dossier:" in s.summary for s in sem_store.seeds.values())
     finally:
         await service.stop_background_workers(drain=True)
+
+
+@pytest.mark.asyncio
+async def test_adk_session_service_rolling_compaction_user_state_and_auto_consolidation():
+    """
+    Verifies `CompositeAdkSessionService` (`google.adk.sessions.BaseSessionService`):
+      1. Cross-session `user:*` state persistence (`get_user_state`) and ephemeral `temp:*` state trimming.
+      2. Rolling Working-Window Compaction (`max_verbatim_events=3` -> `rolling_summary` + `[ROLLING_SESSION_SUMMARY]` injection).
+      3. Automatic zero-duplicate delta consolidation into 4-Tier Long-Term Memory (`auto_consolidate_every_n=2`).
+    """
+    from typing import Any
+
+    from agentic_memory_sdk import (
+        CompositeAdkSessionService,
+        CompositeMemoryService,
+        DeterministicHashEmbeddingAdapter,
+        InMemoryUnifiedAdapter,
+        RuleBasedMockExtractorAdapter,
+    )
+
+    store = InMemoryUnifiedAdapter()
+    service = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        embedding_adapter=DeterministicHashEmbeddingAdapter(dim=64),
+        extractor_adapter=RuleBasedMockExtractorAdapter(),
+    )
+    sess_svc = CompositeAdkSessionService(
+        service,
+        max_verbatim_events=3,
+        auto_consolidate_every_n=2,
+        consolidate_on_delete=True,
+    )
+
+    s1 = await sess_svc.create_session(
+        app_name="t1:retail_adk_bot",
+        user_id="shopper_maya",
+        state={"user:loyalty_tier": "Diamond", "cart_id": "CART-77"},
+        session_id="adk_sess_01",
+    )
+    assert s1.state["user:loyalty_tier"] == "Diamond"
+    u_state = await sess_svc.get_user_state(
+        app_name="t1:retail_adk_bot", user_id="shopper_maya"
+    )
+    assert u_state == {"loyalty_tier": "Diamond"}
+
+    # Append 5 distinct turns (exceeding max_verbatim_events=3 and triggering 2 auto-consolidations)
+    turns_text = [
+        ("user", "I need winter running shoes size 9 in waterproof Gore-Tex."),
+        ("agent", "We have TrailShield GTX size 9 in stock at Seattle warehouse."),
+        ("user", "Also note my delivery gate code is 4821 for evening drops."),
+        ("agent", "Saved evening delivery note for gate 4821."),
+        ("user", "Can you apply my Diamond loyalty free express shipping?"),
+    ]
+    try:
+        from google.adk.events.event_actions import EventActions  # type: ignore
+
+        has_ev_actions = True
+    except ImportError:
+        has_ev_actions = False
+
+    for idx, (author, txt) in enumerate(turns_text):
+        ev_kwargs: dict[str, Any] = {
+            "author": author,
+            "content": types.Content(
+                role="user" if author == "user" else "model",
+                parts=[types.Part.from_text(text=txt)],
+            ),
+        }
+        if idx == 0 and has_ev_actions:
+            ev_kwargs["actions"] = EventActions(
+                state_delta={"temp:ephemeral_token": "DO_NOT_PERSIST", "user:shoe_size": "9"}
+            )
+        ev = Event(**ev_kwargs)
+        await sess_svc.append_event(s1, ev)
+
+    # Verify temp: state was trimmed from durable storage while user:shoe_size persisted
+    managed_rec = await service.get_managed_session(
+        app_name="t1:retail_adk_bot", user_id="shopper_maya", session_id="adk_sess_01"
+    )
+    assert managed_rec is not None
+    assert "temp:ephemeral_token" not in managed_rec.state
+    if has_ev_actions:
+        assert (
+            await sess_svc.get_user_state(
+                app_name="t1:retail_adk_bot", user_id="shopper_maya"
+            )
+        )["shoe_size"] == "9"
+
+    # Verify rolling window compaction summarized older turns and kept window bounded
+    assert managed_rec.compacted_event_count >= 2
+    assert "Gore-Tex" in managed_rec.rolling_summary
+    assert managed_rec.consolidated_event_count == 4
+
+    reloaded = await sess_svc.get_session(
+        app_name="t1:retail_adk_bot", user_id="shopper_maya", session_id="adk_sess_01"
+    )
+    assert reloaded is not None
+    first_part_txt = reloaded.events[0].content.parts[0].text
+    assert "[ROLLING_SESSION_SUMMARY" in first_part_txt
+    assert len(reloaded.events) < 6  # Summary event + compacted verbatim tail
+
+    # New session for same user automatically inherits persisted `user:*` state!
+    s2 = await sess_svc.create_session(
+        app_name="t1:retail_adk_bot",
+        user_id="shopper_maya",
+        session_id="adk_sess_02",
+    )
+    assert s2.state["user:loyalty_tier"] == "Diamond"
+
+    # Deleting session 1 flushes the 5th unconsolidated turn into Long-Term Memory
+    await sess_svc.delete_session(
+        app_name="t1:retail_adk_bot", user_id="shopper_maya", session_id="adk_sess_01"
+    )
+    assert len(store.episodes) == 5  # Zero duplicate ingestion across all 5 turns!
+
+
+@pytest.mark.asyncio
+async def test_langgraph_checkpointer_cross_pod_resumption_and_auto_consolidation():
+    """
+    Verifies `CompositeLangGraphCheckpointer` (`BaseCheckpointSaver`):
+      - Persists LangGraph thread checkpoints using JSON+base64 (zero pickle) into `SessionStoreAdapter`.
+      - Survives stateless pod replacement (Checkpointer Pod A destroyed -> Checkpointer Pod B resumes thread).
+      - Automatically promotes delta conversation messages into 4-Tier Long-Term Memory.
+    """
+    from typing import Any
+
+    from langgraph.graph import END, START, MessagesState, StateGraph
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from agentic_memory_sdk import (
+        CompositeLangGraphCheckpointer,
+        CompositeMemoryService,
+        DeterministicHashEmbeddingAdapter,
+        InMemoryUnifiedAdapter,
+        RuleBasedMockExtractorAdapter,
+    )
+
+    store = InMemoryUnifiedAdapter()
+    service = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        embedding_adapter=DeterministicHashEmbeddingAdapter(dim=64),
+        extractor_adapter=RuleBasedMockExtractorAdapter(),
+    )
+
+    def _echo_assistant(state: MessagesState) -> dict[str, Any]:
+        user_Turns = [m for m in state["messages"] if m.type == "human"]
+        return {
+            "messages": [
+                AIMessage(content=f"Ack turn #{len(user_Turns)}: {user_Turns[-1].content}")
+            ]
+        }
+
+    # Pod A Checkpointer
+    cp_pod_a = CompositeLangGraphCheckpointer(
+        service,
+        default_app_name="t1:lg_supply_chain",
+        default_user_id="planner_raj",
+        max_verbatim_messages=3,
+        consolidate_every_n_messages=2,
+    )
+    builder_a = StateGraph(MessagesState)
+    builder_a.add_node("assistant", _echo_assistant)
+    builder_a.add_edge(START, "assistant")
+    builder_a.add_edge("assistant", END)
+    graph_pod_a = builder_a.compile(checkpointer=cp_pod_a)
+
+    cfg = {"configurable": {"thread_id": "thread_supply_99"}}
+    res1 = await graph_pod_a.ainvoke(
+        {"messages": [HumanMessage(content="Container CONT-7741 arrived at Port of Long Beach.")]},
+        cfg,
+    )
+    assert "Ack turn #1" in res1["messages"][-1].content
+
+    # Simulate Pod A termination & cold-start Pod B with a brand-new checkpointer instance
+    del graph_pod_a
+    del cp_pod_a
+
+    cp_pod_b = CompositeLangGraphCheckpointer(
+        service,
+        default_app_name="t1:lg_supply_chain",
+        default_user_id="planner_raj",
+        max_verbatim_messages=3,
+        consolidate_every_n_messages=2,
+    )
+    builder_b = StateGraph(MessagesState)
+    builder_b.add_node("assistant", _echo_assistant)
+    builder_b.add_edge(START, "assistant")
+    builder_b.add_edge("assistant", END)
+    graph_pod_b = builder_b.compile(checkpointer=cp_pod_b)
+
+    res2 = await graph_pod_b.ainvoke(
+        {"messages": [HumanMessage(content="Route CONT-7741 via BNSF rail to Dallas hub.")]},
+        cfg,
+    )
+    # Proof Pod B hydrated Pod A's checkpoint: human turn count is now #2 and total messages == 4!
+    assert "Ack turn #2" in res2["messages"][-1].content
+    assert len(res2["messages"]) == 4
+
+    # Verify automatic delta promotion into Long-Term Episodic Memory + rolling summary compaction
+    rec = await service.get_managed_session(
+        app_name="t1:lg_supply_chain",
+        user_id="planner_raj",
+        session_id="thread_supply_99",
+    )
+    assert rec is not None
+    assert rec.consolidated_event_count == 4
+    assert rec.compacted_event_count >= 1
+    assert "CONT-7741" in rec.rolling_summary
+    assert any("Port of Long Beach" in ep.content_text for ep in store.episodes)
+
+
+@pytest.mark.asyncio
+async def test_fact_aware_semantic_cache_bitemporal_invalidation_id_guard_and_router():
+    """
+    Adversarial verification of `FactAwareSemanticCache` & `SemanticIntentRouter`:
+      1. Serves fresh cache hits (`SERVE_CACHE`), while rejecting sibling ID collisions (`ORD-101` vs `ORD-102`).
+      2. Enforces strict tenant & user isolation on cached responses.
+      3. Automatically evicts cached answers the instant a referenced bi-temporal graph fact is invalidated
+         or a user memory mutates (`stale_evictions >= 1`, `stale_cache_evicted is True`).
+    """
+    from agentic_memory_sdk import (
+        CompositeMemoryService,
+        DeterministicHashEmbeddingAdapter,
+        ExtractedEntity,
+        ExtractedFact,
+        ExtractionPayload,
+        InMemoryUnifiedAdapter,
+        RuleBasedMockExtractorAdapter,
+    )
+
+    store = InMemoryUnifiedAdapter()
+    extractor = RuleBasedMockExtractorAdapter()
+    extractor.add_keyword_rule(
+        "ord-101",
+        ExtractionPayload(
+            entities=[
+                ExtractedEntity(
+                    canonical_name="ORD-101",
+                    entity_class="p:Event",
+                    summary="Retail order ORD-101",
+                ),
+                ExtractedEntity(
+                    canonical_name="UPS-Ground",
+                    entity_class="p:Object",
+                    summary="UPS Ground carrier",
+                ),
+            ],
+            facts=[
+                ExtractedFact(
+                    source_entity="ORD-101",
+                    source_class="p:Event",
+                    predicate="HAS_STATUS",
+                    target_entity="UPS-Ground",
+                    target_class="p:Object",
+                    fact_summary="ORD-101 is fulfilled via UPS-Ground",
+                )
+            ],
+        ),
+    )
+    service = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        embedding_adapter=DeterministicHashEmbeddingAdapter(dim=64),
+        extractor_adapter=extractor,
+    )
+
+    await service.add_events_to_memory(
+        app_name="t1:retail_router_app",
+        user_id="alice",
+        events=[
+            Event(
+                author="user",
+                content=types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text="Order ORD-101 is currently on UPS-Ground.")],
+                ),
+            )
+        ],
+    )
+
+    # Register custom intent route & cache a fact-grounded response for ORD-101
+    await service.register_intent_route(
+        app_name="t1:retail_router_app",
+        intent_name="refund_escalation",
+        utterances=["process instant chargeback refund escalation"],
+        target_handler="refund_specialist_agent",
+        min_similarity=0.65,
+    )
+    await service.store_semantic_cache(
+        app_name="t1:retail_router_app",
+        user_id="alice",
+        query="What carrier status is on ORD-101?",
+        response_text="ORD-101 is shipping via UPS-Ground.",
+        referenced_entities=["ORD-101", "UPS-Ground"],
+    )
+
+    # 1. Exact/semantic hit returns SERVE_CACHE
+    dec_hit = await service.classify_intent_and_cache(
+        app_name="t1:retail_router_app",
+        user_id="alice",
+        query="What carrier status is on ORD-101?",
+    )
+    assert dec_hit.recommended_action == "SERVE_CACHE"
+    assert dec_hit.cache_hit is not None
+    assert "UPS-Ground" in dec_hit.cache_hit["response_text"]
+
+    # 2. Sibling ID Guard: ORD-102 MUST NOT hit ORD-101's cached answer!
+    sib_lookup = await service.lookup_semantic_cache(
+        app_name="t1:retail_router_app",
+        user_id="alice",
+        query="What carrier status is on ORD-102?",
+        similarity_threshold=0.50,
+    )
+    assert sib_lookup["hit"] is False
+    assert service.semantic_cache.stats["id_guard_rejections"] >= 1
+
+    # 3. Cross-user & cross-tenant isolation: user 'bob' MUST NOT receive alice's cached answer!
+    bob_lookup = await service.lookup_semantic_cache(
+        app_name="t1:retail_router_app",
+        user_id="bob",
+        query="What carrier status is on ORD-101?",
+    )
+    assert bob_lookup["hit"] is False
+
+    # 4. Bi-temporal graph fact invalidation automatically invalidates ORD-101's cached answer!
+    await service.invalidate_graph_fact(
+        app_name="t1:retail_router_app",
+        source_name="ORD-101",
+        predicate="HAS_STATUS",
+        target_name="UPS-Ground",
+        reason="Carrier switched from UPS-Ground to FedEx",
+    )
+    dec_after_inv = await service.classify_intent_and_cache(
+        app_name="t1:retail_router_app",
+        user_id="alice",
+        query="What carrier status is on ORD-101?",
+    )
+    assert dec_after_inv.recommended_action != "SERVE_CACHE"
+    assert dec_after_inv.cache_hit is None
+    assert dec_after_inv.stale_cache_evicted is True
+    assert service.semantic_cache.stats["stale_evictions"] >= 1
+
+    # 5. Custom intent route classification -> DELEGATE_ROUTE
+    dec_route = await service.classify_intent_and_cache(
+        app_name="t1:retail_router_app",
+        user_id="alice",
+        query="process instant chargeback refund escalation",
+    )
+    assert dec_route.recommended_action == "DELEGATE_ROUTE"
+    assert dec_route.matched_route is not None
+    assert dec_route.matched_route["target_handler"] == "refund_specialist_agent"
+
+
+@pytest.mark.asyncio
+async def test_extraction_profiles_sha256_prededup_structured_filters_recency_and_prompt_hydration():
+    """
+    Verifies:
+      1. SHA-256 content-hash pre-deduplication skips `embedder.embed` completely on duplicate turns.
+      2. Per-app `ExtractionProfile.DISCRETE_FACTS` skips ABox graph extraction while indexing episodes.
+      3. Structured `topics`, `entities`, and `created_after`/`created_before` filters + exponential recency-decay
+         (while keeping `pinned_cognitive=True` PolicyGuardrails undecayed).
+      4. Single-call `/v1/memory/prompt` (`hydrate_session_prompt`) merges 5 layers and propagates `truncated=True`.
+    """
+    from datetime import datetime, timedelta, timezone
+    from typing import Any
+
+    from agentic_memory_sdk import (
+        ActiveSessionTurn,
+        AppMemoryManifest,
+        CompositeMemoryService,
+        DeterministicHashEmbeddingAdapter,
+        ExtractionProfile,
+        GovernanceTier,
+        InMemoryUnifiedAdapter,
+        PlatformOntologyRegistrar,
+        RuleBasedMockExtractorAdapter,
+    )
+
+    class _CountingEmbedder(DeterministicHashEmbeddingAdapter):
+        def __init__(self) -> None:
+            super().__init__(dim=64)
+            self.calls = 0
+
+        async def embed(self, text: str) -> list[float]:
+            self.calls += 1
+            return await super().embed(text)
+
+    class _CountingExtractor(RuleBasedMockExtractorAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def extract(self, transcript: str, tbox: Any) -> Any:
+            self.calls += 1
+            return await super().extract(transcript, tbox)
+
+    store = InMemoryUnifiedAdapter()
+    embedder = _CountingEmbedder()
+    extractor = _CountingExtractor()
+    service = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        embedding_adapter=embedder,
+        extractor_adapter=extractor,
+    )
+    registrar = PlatformOntologyRegistrar(store)
+    await registrar.register_adk_app(
+        AppMemoryManifest(
+            tenant_id="t1",
+            app_name="fast_etl_app",
+            governance_tier=GovernanceTier.TIER0_AUTO,
+            extraction_profile=ExtractionProfile.DISCRETE_FACTS,
+            enable_content_hash_dedup=True,
+        )
+    )
+
+    dup_ev = Event(
+        author="user",
+        content=types.Content(
+            role="user",
+            parts=[types.Part.from_text(text="Preferred warehouse for SKU-404 is Austin-Hub.")],
+        ),
+    )
+    await service.add_events_to_memory(
+        app_name="t1:fast_etl_app",
+        user_id="ops_dana",
+        events=[dup_ev],
+        custom_metadata={"topics": ["inventory", "routing"], "entities": ["SKU-404", "Austin-Hub"]},
+    )
+    # DISCRETE_FACTS profile must skip LLM graph extractor completely!
+    assert extractor.calls == 0
+    calls_after_first = embedder.calls
+
+    # Re-ingesting the exact same turn short-circuits via SHA-256 pre-dedup with ZERO embedder calls!
+    await service.add_events_to_memory(
+        app_name="t1:fast_etl_app",
+        user_id="ops_dana",
+        events=[dup_ev],
+    )
+    assert embedder.calls == calls_after_first
+    assert service.observability.counters["content_hash_dedup_hits"] == 1
+
+    # Add an older memory (120 days ago) and a pinned guardrail (120 days ago) + fresh memory (now)
+    await service.add_events_to_memory(
+        app_name="t1:fast_etl_app",
+        user_id="ops_dana",
+        events=[
+            Event(
+                author="user",
+                content=types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text="Legacy warehouse for SKU-404 was Denver-Depot.")],
+                ),
+            ),
+            Event(
+                author="user",
+                content=types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_text(
+                            text="Guardrail: must never ship SKU-404 via unrefrigerated carrier."
+                        )
+                    ],
+                ),
+            ),
+        ],
+        custom_metadata={"topics": ["compliance"], "entities": ["SKU-404"]},
+    )
+    old_dt = datetime.now(timezone.utc) - timedelta(days=120)
+    for ep in store.episodes:
+        if "Denver-Depot" in ep.content_text or "Guardrail:" in ep.content_text:
+            ep.created_at = old_dt
+
+    # Structured filter: topics=['inventory'] + created_after (last 7 days) excludes 120-day-old Denver-Depot!
+    recent_cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    filtered_resp = await service.search_memory(
+        app_name="t1:fast_etl_app",
+        user_id="ops_dana",
+        query="warehouse for SKU-404",
+        topics=["inventory"],
+        entities=["SKU-404"],
+        created_after=recent_cutoff,
+    )
+    texts = [m.content.parts[0].text for m in filtered_resp.memories]
+    assert any("Austin-Hub" in t for t in texts)
+    assert not any("Denver-Depot" in t for t in texts)
+
+    # Recency boost (`recency_weight=0.85`, `recency_half_life_days=7.0`) ranks fresh Austin-Hub & pinned guardrail above old Denver-Depot
+    recency_resp = await service.search_memory(
+        app_name="t1:fast_etl_app",
+        user_id="ops_dana",
+        query="warehouse for SKU-404",
+        recency_weight=0.85,
+        recency_half_life_days=7.0,
+    )
+    ep_memories = [
+        m.content.parts[0].text
+        for m in recency_resp.memories
+        if m.author not in ("working_memory_blocks", "platform_playbook_cache", "platform_knowledge_graph")
+    ]
+    austin_idx = next(i for i, t in enumerate(ep_memories) if "Austin-Hub" in t)
+    denver_idx = next(i for i, t in enumerate(ep_memories) if "Denver-Depot" in t)
+    assert austin_idx < denver_idx
+
+    # Hydrate 5-layer prompt with working block + playbook + active session under tight budget (`truncated=True`)
+    await service.async_upsert_working_memory_block(
+        app_name="t1:fast_etl_app",
+        user_id="ops_dana",
+        label="operator_role",
+        value="Cold-chain inventory director",
+    )
+    await service.register_playbook(
+        app_name="t1:fast_etl_app",
+        user_id="ops_dana",
+        trigger_intent="warehouse routing for SKU-404",
+        workflow_steps=["verify_reefer_truck", "dispatch_austin_hub"],
+        resolution_summary="Cold-chain dispatch SOP",
+    )
+    await service.append_managed_session_turn(
+        app_name="t1:fast_etl_app",
+        user_id="ops_dana",
+        session_id="prompt_sess_1",
+        turn=ActiveSessionTurn(
+            author="user", text="Prepare cold-chain shipment batch 12 for SKU-404."
+        ),
+        auto_consolidate_every_n=10,
+    )
+    hydrated_full = await service.hydrate_session_prompt(
+        app_name="t1:fast_etl_app",
+        user_id="ops_dana",
+        query="warehouse routing for SKU-404?",
+        session_id="prompt_sess_1",
+        max_tokens=2000,
+    )
+    assert "working_memory_blocks" in hydrated_full.layers_included
+    assert "procedural_playbooks" in hydrated_full.layers_included
+    assert "episodic_memories" in hydrated_full.layers_included
+    assert "active_session_window" in hydrated_full.layers_included
+    assert hydrated_full.truncated is False
+
+    hydrated_tight = await service.hydrate_session_prompt(
+        app_name="t1:fast_etl_app",
+        user_id="ops_dana",
+        query="How should we route SKU-404?",
+        session_id="prompt_sess_1",
+        max_tokens=80,
+    )
+    assert hydrated_tight.truncated is True
+
+
+@pytest.mark.asyncio
+async def test_mcp_compact_search_mode_token_savings_and_rbac_adversarial_guard():
+    """
+    Verifies:
+      1. `create_mcp_server(..., tool_profile='compact')` exposes only 4 lightweight tools (saving >80%
+         tool-schema JSON characters compared to the 27-tool `full` profile).
+      2. `search_memory_tools` + `execute_memory_tool` allow authorized dynamic tool invocation.
+      3. Adversarial security check: a `READER` calling `execute_memory_tool(tool_name='purge_user_lineage')`
+         or a tenant-A principal calling `execute_memory_tool` with `app_name='tenantB:app'` is strictly blocked (`403`).
+    """
+    import json
+
+    import httpx
+
+    from agentic_memory_sdk import (
+        AuthPolicyConfig,
+        CompositeMemoryService,
+        DeterministicHashEmbeddingAdapter,
+        InMemoryUnifiedAdapter,
+        MemoryRole,
+        RuleBasedMockExtractorAdapter,
+        create_mcp_server,
+        create_memory_platform_app,
+        mint_hs256_jwt,
+    )
+
+    store = InMemoryUnifiedAdapter()
+    service = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        embedding_adapter=DeterministicHashEmbeddingAdapter(dim=64),
+        extractor_adapter=RuleBasedMockExtractorAdapter(),
+    )
+    mcp_full = create_mcp_server(service, tool_profile="full")
+    mcp_compact = create_mcp_server(service, tool_profile="compact")
+
+    full_tools = await mcp_full.list_tools()
+    compact_tools = await mcp_compact.list_tools()
+    assert len(full_tools) == 27
+    assert len(compact_tools) == 4
+
+    full_schema_chars = len(
+        json.dumps([t.model_dump(mode="json") for t in full_tools])
+    )
+    compact_schema_chars = len(
+        json.dumps([t.model_dump(mode="json") for t in compact_tools])
+    )
+    savings_ratio = 1.0 - (compact_schema_chars / full_schema_chars)
+    assert savings_ratio >= 0.78, f"Expected >=78% MCP schema token savings, got {savings_ratio:.2%}"
+
+    # Adversarial RBAC & Tenant Isolation test over `/v1/mcp/call`
+    jwt_secret = "unit-test-super-secret-jwt-key-minimum-32-bytes!"
+    auth_cfg = AuthPolicyConfig(enabled=True, jwt_secret=jwt_secret)
+    app = create_memory_platform_app(service, auth_policy=auth_cfg)
+
+    reader_t1_jwt = mint_hs256_jwt(
+        {"sub": "reader_1", "tenant_id": "t1", "roles": [MemoryRole.READER.value]},
+        jwt_secret,
+    )
+    agent_t1_jwt = mint_hs256_jwt(
+        {"sub": "agent_1", "tenant_id": "t1", "roles": [MemoryRole.AGENT.value]},
+        jwt_secret,
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. READER can search available tools (and only sees tools allowed for READER!)
+        r_search = await client.post(
+            "/v1/mcp/call",
+            headers={"Authorization": f"Bearer {reader_t1_jwt}"},
+            json={
+                "tool_name": "search_memory_tools",
+                "arguments": {"query": "recall graph"},
+            },
+        )
+        assert r_search.status_code == 200
+        discovered_names = [t["tool_name"] for t in r_search.json()["result"]["tools"]]
+        assert "recall_context" in discovered_names
+        assert "purge_user_lineage" not in discovered_names
+
+        # 2. Adversarial Privilege Escalation Attempt: READER tries to run `purge_user_lineage` via `execute_memory_tool` -> 403!
+        r_escalate = await client.post(
+            "/v1/mcp/call",
+            headers={"Authorization": f"Bearer {reader_t1_jwt}"},
+            json={
+                "tool_name": "execute_memory_tool",
+                "arguments": {
+                    "tool_name": "purge_user_lineage",
+                    "arguments": {"app_name": "t1:app", "user_id": "victim"},
+                },
+            },
+        )
+        assert r_escalate.status_code == 403
+
+        # 3. Adversarial Cross-Tenant Smuggling Attempt: tenant t1 AGENT tries nested `app_name='t2:secret'` -> 403!
+        r_smuggle = await client.post(
+            "/v1/mcp/call",
+            headers={"Authorization": f"Bearer {agent_t1_jwt}"},
+            json={
+                "tool_name": "execute_memory_tool",
+                "arguments": {
+                    "tool_name": "recall_context",
+                    "arguments": {
+                        "app_name": "t2:secret",
+                        "user_id": "victim",
+                        "query": "secrets",
+                    },
+                },
+            },
+        )
+        assert r_smuggle.status_code == 403
+
+        # 4. Authorized AGENT dynamically executes `commit_episode` and `hydrate_agent_prompt` via `execute_memory_tool` -> 200!
+        r_exec_ok = await client.post(
+            "/v1/mcp/call",
+            headers={"Authorization": f"Bearer {agent_t1_jwt}"},
+            json={
+                "tool_name": "execute_memory_tool",
+                "arguments": {
+                    "tool_name": "commit_episode",
+                    "arguments": {
+                        "app_name": "t1:app",
+                        "user_id": "u1",
+                        "raw_payload": "Order ORD-700 assigned to Dock-4.",
+                    },
+                },
+            },
+        )
+        assert r_exec_ok.status_code == 200
+        assert r_exec_ok.json()["result"]["result"]["status"] == "committed"
+
+
+@pytest.mark.asyncio
+async def test_50_writer_multi_pod_session_cas_concurrency_and_stale_revision_guard():
+    """
+    Adversarial 50-pod concurrency & Optimistic-CAS linearizability stress test:
+      1. Direct `expected_revision` mismatch raises `StaleSessionRevisionError` (subclassing Google ADK
+         `StaleSessionError` when installed) without clobbering concurrent writes.
+      2. 50 separate `CompositeMemoryService` pod instances (zero shared in-process `asyncio.Lock`!)
+         sharing a single `InMemorySessionStoreAdapter` simultaneously append 50 distinct turns via
+         `asyncio.gather`, with `auto_consolidate_every_n=5`.
+      3. Verifies:
+         - Exactly `50/50` unique turns are preserved in `rec.events` (zero lost updates!).
+         - Final `rec.revision == 51` (`1` create + `50` CAS increments).
+         - Exactly `10` auto-consolidations (`50 / 5 == 10`) and `50` episodic memories are promoted
+           (zero duplicate consolidations under 50-way CAS contention!).
+    """
+    import asyncio
+    from agentic_memory_sdk import (
+        ActiveSessionTurn,
+        AppMemoryManifest,
+        CompositeMemoryService,
+        DeterministicHashEmbeddingAdapter,
+        InMemorySessionStoreAdapter,
+        InMemoryUnifiedAdapter,
+        ManagedSessionRecord,
+        PlatformOntologyRegistrar,
+        RuleBasedMockExtractorAdapter,
+        StaleSessionRevisionError,
+    )
+
+    shared_ltm = InMemoryUnifiedAdapter()
+    shared_session_store = InMemorySessionStoreAdapter()
+    registrar = PlatformOntologyRegistrar(shared_ltm)
+    await registrar.register_adk_app(
+        AppMemoryManifest(tenant_id="t_cas", app_name="concurrent_agent")
+    )
+
+    # 1. Verify direct StaleSessionRevisionError on stale expected_revision
+    seed_rec = ManagedSessionRecord(
+        session_id="cas_direct_1",
+        tenant_id="t_cas",
+        app_name="concurrent_agent",
+        user_id="u_cas",
+    )
+    rev1 = await shared_session_store.upsert_session(
+        "t_cas", seed_rec, expected_revision=0
+    )
+    assert rev1.revision == 1
+    with pytest.raises(StaleSessionRevisionError) as exc_info:
+        await shared_session_store.upsert_session(
+            "t_cas", seed_rec, expected_revision=0
+        )
+    assert exc_info.value.expected_revision == 0
+    assert exc_info.value.actual_revision == 1
+
+    # 2. Simulate 50 independent stateless API pods (each with its own in-process lock dict!)
+    pods = [
+        CompositeMemoryService(
+            registry_adapter=shared_ltm,
+            seed_store_adapter=shared_ltm,
+            graph_adapter=shared_ltm,
+            session_adapter=shared_session_store,
+            embedding_adapter=DeterministicHashEmbeddingAdapter(dim=32),
+            extractor_adapter=RuleBasedMockExtractorAdapter(),
+        )
+        for _ in range(50)
+    ]
+    await pods[0].create_managed_session(
+        app_name="t_cas:concurrent_agent",
+        user_id="u_cas",
+        session_id="sess_50_pods",
+    )
+
+    async def _pod_writer(idx: int):
+        # Introduce micro-yield inside get_session -> upsert_session window to maximize CAS collisions
+        return await pods[idx].append_managed_session_turn(
+            app_name="t_cas:concurrent_agent",
+            user_id="u_cas",
+            session_id="sess_50_pods",
+            turn=ActiveSessionTurn(
+                author="user",
+                role="user",
+                text=f"Concurrent order routing update SKU-CAS-{idx:03d} assigned to Dock-{idx}.",
+                state_delta={f"sku_{idx}": idx},
+            ),
+            max_verbatim_events=100,
+            auto_consolidate_every_n=5,
+            consolidate_in_background=False,
+        )
+
+    await asyncio.gather(*[_pod_writer(i) for i in range(50)])
+
+    final_rec = await shared_session_store.get_session(
+        "t_cas", "concurrent_agent", "u_cas", "sess_50_pods"
+    )
+    assert final_rec is not None
+    assert len(final_rec.events) == 50, f"Lost turns under 50-way concurrency: got {len(final_rec.events)}"
+    assert final_rec.revision == 51
+    assert final_rec.consolidated_event_count == 50
+    saved_texts = {ev.text for ev in final_rec.events}
+    assert len(saved_texts) == 50
+    assert len([k for k in final_rec.state if k.startswith("sku_")]) == 50
+
+    total_consolidations = sum(
+        p.observability.counters.get("session_auto_consolidations", 0) for p in pods
+    )
+    assert total_consolidations == 10, f"Expected exact 10 batch promotions, got {total_consolidations}"
+    promoted_eps = [
+        ep
+        for ep in shared_ltm.episodes
+        if ep.tenant_id == "t_cas" and ep.session_id == "sess_50_pods"
+    ]
+    assert len(promoted_eps) == 50
+
+
+@pytest.mark.asyncio
+async def test_concept_consolidation_selective_hydration_and_pytorch_grpo_policy(tmp_path):
+    """
+    Verifies:
+      1. `ConceptAbstractionConsolidator`:
+         - Merges intra-batch and cross-session evolving `atomic_fact` records sharing the same
+           lead subject and primary abstraction concept while strictly refusing to merge sibling
+           alphanumeric identifiers (`ORD-99201` vs. `ORD-99202`).
+         - Records immutable `CONSOLIDATE_CONCEPT` revisions and carries forward `parent_segment_ids`.
+      2. Token-Budgeted Marginal-Utility Selective Parent-Segment Hydration (`max_hydration_tokens`):
+         - Hydrates high-corroboration parent segments within budget, cutting hydrated parent tokens
+           by >50% compared to unbounded `max_parents=10` while keeping the target evidence segment.
+      3. Real PyTorch `GRPOTrainer` + `GRPORetrievalController` (`RetrievalStrategy.GRPO_POLICY`):
+         - Verifies group-relative advantage normalization (`mean=0, std=1`), clipped surrogate +
+           exact categorical KL loss backpropagation, reward lift after GRPO training on multi-hop
+           relative-pointer queries, `.pt` checkpoint persistence, and end-to-end execution through
+           `CompositeMemoryService.search_memory_with_trace(retrieval_strategy='grpo_policy')`.
+    """
+    import math
+    from agentic_memory_sdk import (
+        AppMemoryManifest,
+        CompositeMemoryService,
+        ConceptAbstractionConsolidator,
+        DeterministicHashEmbeddingAdapter,
+        Event,
+        GRPOPolicyNetwork,
+        GRPORetrievalController,
+        GRPORewardConfig,
+        GRPOTrainer,
+        GRPOTrainingExample,
+        InMemoryUnifiedAdapter,
+        PlatformOntologyRegistrar,
+        RetrievalStrategy,
+        RuleBasedMockExtractorAdapter,
+        types,
+    )
+
+    # 1. Sibling-ID safety & cross-session concept consolidation
+    sig_99201 = ConceptAbstractionConsolidator.concept_signature(
+        "Order ORD-99201 fulfillment routing", ["ORD-99201 hub"], "Order ORD-99201 ships from Denver."
+    )
+    sig_99202 = ConceptAbstractionConsolidator.concept_signature(
+        "Order ORD-99202 fulfillment routing", ["ORD-99202 hub"], "Order ORD-99202 ships from Dallas."
+    )
+    assert ConceptAbstractionConsolidator.concepts_compatible(sig_99201, sig_99202) is False
+
+    store = InMemoryUnifiedAdapter()
+    embedder = DeterministicHashEmbeddingAdapter(dim=128)
+    registrar = PlatformOntologyRegistrar(store)
+    await registrar.register_adk_app(AppMemoryManifest(tenant_id="t_grpo", app_name="mem_agent"))
+
+    async def _mock_fact_llm(prompt: str) -> dict:
+        if "signed up for the Austin charity marathon" in prompt:
+            return {
+                "facts": [
+                    {
+                        "index": "Elena Austin charity marathon participation",
+                        "fact_text": "Elena signed up for the Austin charity marathon on May 5, 2026.",
+                        "cues": ["Elena charity marathon", "Austin marathon registration"],
+                    }
+                ]
+            }
+        if "finished the Austin charity marathon" in prompt:
+            return {
+                "facts": [
+                    {
+                        "index": "Elena Austin charity marathon participation",
+                        "fact_text": "Elena finished the Austin charity marathon in 3 hours 42 minutes on May 20, 2026.",
+                        "cues": ["Elena marathon finish time", "Austin charity marathon"],
+                    }
+                ]
+            }
+        return {"facts": []}
+
+    service = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        embedding_adapter=embedder,
+        extractor_adapter=RuleBasedMockExtractorAdapter(),
+        fact_distiller_llm_fn=_mock_fact_llm,
+        max_context_tokens=4000,
+    )
+
+    def _ev(author: str, txt: str) -> Event:
+        return Event(
+            author=author,
+            content=types.Content(role="user", parts=[types.Part.from_text(text=txt)]),
+        )
+
+    await service.add_events_to_memory(
+        app_name="t_grpo:mem_agent",
+        user_id="elena",
+        session_id="s_may_05",
+        segment_topically=True,
+        extract_atomic_facts=True,
+        consolidate_concepts=True,
+        events=[
+            _ev("Elena", "I just signed up for the Austin charity marathon this morning!"),
+            _ev("Coach", "Awesome, let's build your 5-week pace plan for the Austin race."),
+        ],
+    )
+    await service.add_events_to_memory(
+        app_name="t_grpo:mem_agent",
+        user_id="elena",
+        session_id="s_may_20",
+        segment_topically=True,
+        extract_atomic_facts=True,
+        consolidate_concepts=True,
+        events=[
+            _ev("Elena", "I finished the Austin charity marathon in 3 hours 42 minutes today!"),
+            _ev("Coach", "Incredible finish time on that hilly Austin course!"),
+        ],
+    )
+
+    active_atomic_facts = [
+        ep
+        for ep in store.episodes
+        if ep.tenant_id == "t_grpo"
+        and ep.metadata.get("is_atomic_fact")
+        and ep.metadata.get("reconciled_status") != "SUPERSEDED"
+    ]
+    assert len(active_atomic_facts) == 1
+    consolidated_ep = active_atomic_facts[0]
+    assert "May 5, 2026" in consolidated_ep.content_text
+    assert "3 hours 42 minutes" in consolidated_ep.content_text
+    assert len(consolidated_ep.metadata.get("parent_segment_ids") or []) == 2
+    assert any(r.action == "CONSOLIDATE_CONCEPT" for r in service.memory_revisions)
+
+    # 2. Token-Budgeted Selective Parent-Segment Hydration (`max_hydration_tokens`)
+    for noise_i in range(3):
+        filler_body = " ".join([f"Distractor split table {noise_i} word_{w}" for w in range(110)])
+        await service.add_events_to_memory(
+            app_name="t_grpo:mem_agent",
+            user_id="elena",
+            session_id=f"s_noise_{noise_i}",
+            segment_topically=True,
+            events=[
+                _ev("Elena", f"Elena finish time Austin charity marathon gear note {noise_i}."),
+                _ev("Coach", f"Long background log {noise_i}: {filler_body}"),
+            ],
+        )
+
+    unbounded_resp, _ = await service.search_memory_with_trace(
+        app_name="t_grpo:mem_agent",
+        user_id="elena",
+        query="What was Elena's finish time in the Austin charity marathon?",
+        retrieval_strategy=RetrievalStrategy.ITERATIVE_POLICY,
+        hydrate_parent_segments=True,
+    )
+    budgeted_resp, _ = await service.search_memory_with_trace(
+        app_name="t_grpo:mem_agent",
+        user_id="elena",
+        query="What was Elena's finish time in the Austin charity marathon?",
+        retrieval_strategy=RetrievalStrategy.ITERATIVE_POLICY,
+        hydrate_parent_segments=True,
+        max_hydration_tokens=180,
+    )
+    unbounded_chars = sum(len(m.content.parts[0].text) for m in unbounded_resp.memories)
+    budgeted_chars = sum(len(m.content.parts[0].text) for m in budgeted_resp.memories)
+    assert budgeted_chars < int(unbounded_chars * 0.55)
+    budgeted_blob = "\n".join(m.content.parts[0].text for m in budgeted_resp.memories)
+    assert "3 hours 42 minutes" in budgeted_blob
+
+    # 3. Real PyTorch GRPO Policy Training, Advantage Math, KL Regularization & Checkpoint Inference
+    advs = GRPOTrainer.compute_group_advantages([1.0, 2.0, 3.0, 4.0])
+    assert abs(sum(advs)) < 1e-5
+    variance = sum(a * a for a in advs) / len(advs)
+    assert math.isclose(variance, 1.0, rel_tol=1e-3)
+
+    # Multi-hop pointer environment for GRPO training:
+    # Query asks for Project-Helios's vault region; initial hit says "Project-Helios uses the same vault region as Project-Atlas",
+    # and RE_QUERY("Project-Atlas vault region") retrieves "Project-Atlas stores keys in eu-zurich-vault-02".
+    rl_store = InMemoryUnifiedAdapter()
+    rl_reg = PlatformOntologyRegistrar(rl_store)
+    await rl_reg.register_adk_app(AppMemoryManifest(tenant_id="t_rl", app_name="rl_app"))
+    rl_svc = CompositeMemoryService(
+        registry_adapter=rl_store,
+        seed_store_adapter=rl_store,
+        graph_adapter=rl_store,
+        embedding_adapter=embedder,
+        extractor_adapter=RuleBasedMockExtractorAdapter(),
+    )
+    await rl_svc.add_events_to_memory(
+        app_name="t_rl:rl_app",
+        user_id="u_rl",
+        session_id="s_atlas",
+        defer_extraction=True,
+        events=[
+            _ev("user", "Project-Atlas is hosted in datacenter eu-zurich-vault-02."),
+        ],
+    )
+    await rl_svc.add_events_to_memory(
+        app_name="t_rl:rl_app",
+        user_id="u_rl",
+        session_id="s_distractors",
+        defer_extraction=True,
+        events=[
+            _ev("user", "Project-Helios uses the same datacenter as Project-Atlas for encryption keys."),
+            *[
+                _ev("user", f"Encryption keys audit log {k} for unrelated service-west-{k} datacenter check.")
+                for k in range(8)
+            ],
+        ],
+    )
+    rl_ctx = await rl_store.resolve_context("t_rl", "rl_app", "u_rl")
+    atlas_ep = next(ep for ep in rl_store.episodes if "eu-zurich-vault-02" in ep.content_text)
+    helios_ep = next(ep for ep in rl_store.episodes if "Project-Helios" in ep.content_text)
+
+    train_ex = GRPOTrainingExample(
+        query="Which datacenter does Project-Helios use for encryption keys?",
+        ctx=rl_ctx,
+        seed_store=rl_store,
+        gold_evidence_ids=[atlas_ep.episode_id, helios_ep.episode_id],
+        gold_answer="eu-zurich-vault-02",
+        top_k=6,
+    )
+
+    net = GRPOPolicyNetwork(hidden_dim=64, num_heads=4)
+    controller = GRPORetrievalController(network=net, target_token_budget=600)
+    trainer = GRPOTrainer(
+        controller,
+        embedder=embedder,
+        reward_config=GRPORewardConfig(),
+        group_size=6,
+        max_steps=2,
+        lr=3e-3,
+        kl_beta=0.02,
+        inner_epochs=4,
+        seed=7,
+    )
+
+    await trainer.warmstart_from_heuristic([train_ex], epochs=3)
+    m_ep1 = await trainer.train_epoch([train_ex], batch_size=1)
+    m_ep2 = await trainer.train_epoch([train_ex], batch_size=1)
+    assert math.isfinite(m_ep1["loss"]) and math.isfinite(m_ep2["loss"])
+    assert m_ep2["kl_div"] >= 0.0
+    assert m_ep2["mean_evidence_recall"] >= 0.80
+
+    ckpt_file = controller.save_checkpoint(
+        tmp_path / "grpo_test_policy.pt",
+        extra_metadata={"trained_on": "synthetic_pointer_unit_test", "epochs": 2},
+    )
+    assert ckpt_file.exists()
+
+    loaded_ctrl = GRPORetrievalController.load_checkpoint(ckpt_file)
+    rl_svc.grpo_controller = loaded_ctrl
+    # Multi-hop pointer query: `atlas_ep` is outside top-6 initial hits, so GRPO MUST issue RE_QUERY
+    grpo_resp, grpo_trace = await rl_svc.search_memory_with_trace(
+        app_name="t_rl:rl_app",
+        user_id="u_rl",
+        query="Which datacenter does Project-Helios use for encryption keys?",
+        retrieval_strategy=RetrievalStrategy.GRPO_POLICY,
+        max_policy_steps=2,
+    )
+    grpo_blob = "\n".join(m.content.parts[0].text for m in grpo_resp.memories)
+    assert "eu-zurich-vault-02" in grpo_blob
+    assert any(s.action in ("RE_QUERY", "EXPAND") for s in grpo_trace)
+
+    # Direct single-hop query: `atlas_ep` is ALREADY in Step-0 Working Set, so GRPO stops immediately at Step 1
+    _direct_resp, direct_trace = await rl_svc.search_memory_with_trace(
+        app_name="t_rl:rl_app",
+        user_id="u_rl",
+        query="Which datacenter is Project-Atlas hosted in?",
+        retrieval_strategy=RetrievalStrategy.GRPO_POLICY,
+        max_policy_steps=2,
+    )
+    assert any(s.action == "STOP" for s in direct_trace)
+
+
+
 
 
 

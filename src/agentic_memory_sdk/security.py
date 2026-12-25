@@ -351,6 +351,10 @@ class AuthPolicyConfig:
             "inspect_background_tasks",
             "inspect_graph_facts",
             "inspect_ontology_overflow",
+            "hydrate_agent_prompt",
+            "classify_intent_and_cache",
+            "search_memory_tools",
+            "execute_memory_tool",
         ):
             return MemoryRole.READER
         # Default-deny safe fallback for any unknown tool
@@ -394,15 +398,24 @@ class AuthPolicyConfig:
         if p.startswith("/mcp/http") or p.startswith("/mcp/sse") or p == "/v1/mcp/call":
             return MemoryRole.READER
         # Explicitly read-only POST query routes
-        if p.endswith("/v1/memory/search") or p.endswith("/v1/memory/check-answerable"):
+        if (
+            p.endswith("/v1/memory/search")
+            or p.endswith("/v1/memory/check-answerable")
+            or p.endswith("/v1/memory/prompt")
+            or p.endswith("/v1/router/classify")
+            or p.endswith("/v1/cache/lookup")
+        ):
             return MemoryRole.READER
-        # Agent Data-Plane & Managed Background Task routes
+        # Agent Data-Plane, Sessions, Semantic Cache/Router & Managed Background Task routes
         if any(
             seg in p
             for seg in (
                 "/v1/memory/events",
                 "/v1/memory/documents",
                 "/v1/memory/blocks",
+                "/v1/sessions",
+                "/v1/router",
+                "/v1/cache",
                 "/v1/traces",
                 "/v1/playbooks",
                 "/v1/tasks",

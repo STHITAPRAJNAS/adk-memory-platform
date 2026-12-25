@@ -14,6 +14,8 @@ from agentic_memory_sdk import (
     models,
     ontology_loader,
     ports,
+    security,
+    semantic_cache,
     server,
     service,
 )
@@ -32,7 +34,16 @@ for _sub_name, _sub_mod in (
     ("models", models),
     ("ontology_loader", ontology_loader),
     ("ports", ports),
+    ("security", security),
+    ("semantic_cache", semantic_cache),
     ("server", server),
     ("service", service),
 ):
     sys.modules[f"{__name__}.{_sub_name}"] = _sub_mod
+
+try:
+    from agentic_memory_sdk import grpo_policy as _grpo_policy_mod
+
+    sys.modules[f"{__name__}.grpo_policy"] = _grpo_policy_mod
+except ImportError:
+    pass

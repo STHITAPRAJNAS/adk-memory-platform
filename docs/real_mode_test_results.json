@@ -1,5 +1,5 @@
 {
-  "verified_at": "2026-12-24T21:35:41Z",
+  "verified_at": "2026-12-25T09:52:31Z",
   "surfaces_verified": [
     "1. Google ADK A2A Multi-Agent Mesh (:8090 platform_concierge -> :8091 sre_specialist & :8092 crm_specialist)",
     "2. Centralized FastAPI Memory Platform API (:8095 /v1/apps/register, /v1/memory/*, /v1/domains/packs/review, /v1/maintenance/run, /v1/audit/ontology)",
@@ -64,34 +64,34 @@
     ],
     "episodic_memories": [
       {
-        "episode_id": "8b87651f-b3c9-45d3-8ec9-ea8d576600db",
+        "episode_id": "a31e7e91-ef3d-4aa0-b9b5-5dfcf6ef9b85",
         "tenant_id": "t1",
         "app_name": "sre_specialist",
         "user_id": "sre_operator",
         "namespace": "app:t1:sre_specialist",
         "author": "sre_specialist",
         "content_text": "Remember: checkout-api is deployed in us-east-1 and reads from aurora-payments-01",
-        "created_at": "2026-12-24T21:35:36.650744+00:00"
+        "created_at": "2026-12-25T09:52:28.567853+00:00"
       },
       {
-        "episode_id": "3e9525d4-2426-4a1c-8c55-5042b00aaf5b",
+        "episode_id": "ff9f4acb-4b7d-4d49-aaa9-8c203ae1c5cb",
         "tenant_id": "t1",
         "app_name": "sre_specialist",
         "user_id": "sre_operator",
         "namespace": "app:t1:sre_specialist",
         "author": "sre_specialist",
         "content_text": "Remember: We failed checkout-api over to us-west-2 using experimental-chaos-mesh",
-        "created_at": "2026-12-24T21:35:37.346171+00:00"
+        "created_at": "2026-12-25T09:52:29.400931+00:00"
       },
       {
-        "episode_id": "9d89bcf0-c625-4a2d-b693-aef3bf5d07a2",
+        "episode_id": "3e8ed352-fa18-4c51-92f5-a1f3a0ff0a4d",
         "tenant_id": "t1",
         "app_name": "crm_specialist",
         "user_id": "crm_account_exec",
         "namespace": "app:t1:crm_specialist",
         "author": "crm_specialist",
         "content_text": "Remember: Acme-Corp upgraded to Enterprise-Platinum",
-        "created_at": "2026-12-24T21:35:39.109087+00:00"
+        "created_at": "2026-12-25T09:52:30.237236+00:00"
       }
     ],
     "graph_seed_index": [
@@ -222,7 +222,7 @@
         "t_valid": "2026-01-15T00:00:00Z",
         "t_invalid": "2026-11-01T00:00:00Z",
         "confidence": 0.95,
-        "source_episode_id": "8b87651f-b3c9-45d3-8ec9-ea8d576600db"
+        "source_episode_id": "a31e7e91-ef3d-4aa0-b9b5-5dfcf6ef9b85"
       },
       {
         "source": "checkout-api",
@@ -232,7 +232,7 @@
         "t_valid": "2026-01-15T00:00:00Z",
         "t_invalid": "ACTIVE",
         "confidence": 0.95,
-        "source_episode_id": "8b87651f-b3c9-45d3-8ec9-ea8d576600db"
+        "source_episode_id": "a31e7e91-ef3d-4aa0-b9b5-5dfcf6ef9b85"
       },
       {
         "source": "checkout-api",
@@ -242,7 +242,7 @@
         "t_valid": "2026-11-01T00:00:00Z",
         "t_invalid": "ACTIVE",
         "confidence": 0.9,
-        "source_episode_id": "3e9525d4-2426-4a1c-8c55-5042b00aaf5b"
+        "source_episode_id": "ff9f4acb-4b7d-4d49-aaa9-8c203ae1c5cb"
       },
       {
         "source": "checkout-api",
@@ -252,7 +252,7 @@
         "t_valid": "2026-11-01T00:00:00Z",
         "t_invalid": "ACTIVE",
         "confidence": 0.96,
-        "source_episode_id": "3e9525d4-2426-4a1c-8c55-5042b00aaf5b"
+        "source_episode_id": "ff9f4acb-4b7d-4d49-aaa9-8c203ae1c5cb"
       },
       {
         "source": "Acme-Corp",
@@ -262,7 +262,7 @@
         "t_valid": "2026-11-05T00:00:00Z",
         "t_invalid": "ACTIVE",
         "confidence": 0.95,
-        "source_episode_id": "9d89bcf0-c625-4a2d-b693-aef3bf5d07a2"
+        "source_episode_id": "3e8ed352-fa18-4c51-92f5-a1f3a0ff0a4d"
       }
     ],
     "procedural_reasoning_trace_steps": 2
@@ -282,13 +282,13 @@
         ],
         "resolution_summary": "Standard Route53 + Aurora failover playbook for checkout-api",
         "success_count": 2,
-        "updated_at": "2026-12-24T21:35:40.137429+00:00"
+        "updated_at": "2026-12-25T09:52:30.767641+00:00"
       }
     ]
   },
   "ontology_steward_audit_log": [
     {
-      "audit_id": "aud_0151dd2c8f2d",
+      "audit_id": "aud_22298098fd1a",
       "tenant_id": "platform",
       "target_id": "customer_crm@v2.0",
       "action": "REGISTER_DOMAIN_PACK",
@@ -331,10 +331,10 @@
       ],
       "triggered_by": "domain_steward",
       "source_episode_ids": [],
-      "timestamp": "2026-12-24T21:35:31.632735+00:00"
+      "timestamp": "2026-12-25T09:52:25.162981+00:00"
     },
     {
-      "audit_id": "aud_1e3796ca795f",
+      "audit_id": "aud_872eb91c8b9c",
       "tenant_id": "platform",
       "target_id": "clinical_trials@v1.0",
       "action": "REGISTER_DOMAIN_PACK",
@@ -377,10 +377,10 @@
       ],
       "triggered_by": "domain_steward",
       "source_episode_ids": [],
-      "timestamp": "2026-12-24T21:35:31.632735+00:00"
+      "timestamp": "2026-12-25T09:52:25.163511+00:00"
     },
     {
-      "audit_id": "aud_6b3eccb1b364",
+      "audit_id": "aud_63eeda66b4f5",
       "tenant_id": "platform",
       "target_id": "retail_omnichannel@1.0.0",
       "action": "REGISTER_DOMAIN_PACK",
@@ -452,10 +452,10 @@
       ],
       "triggered_by": "domain_steward",
       "source_episode_ids": [],
-      "timestamp": "2026-12-24T21:35:31.632735+00:00"
+      "timestamp": "2026-12-25T09:52:25.163511+00:00"
     },
     {
-      "audit_id": "aud_0d591e1686cf",
+      "audit_id": "aud_21a37e524523",
       "tenant_id": "platform",
       "target_id": "sre_infra@v1.2",
       "action": "REGISTER_DOMAIN_PACK",
@@ -518,10 +518,10 @@
       ],
       "triggered_by": "domain_steward",
       "source_episode_ids": [],
-      "timestamp": "2026-12-24T21:35:31.632735+00:00"
+      "timestamp": "2026-12-25T09:52:25.164049+00:00"
     },
     {
-      "audit_id": "aud_43a9564be28b",
+      "audit_id": "aud_7da102ac5c34",
       "tenant_id": "platform",
       "target_id": "finops@v1.0",
       "action": "LLM_REVIEW_AND_REFINE",
@@ -549,7 +549,7 @@
       ],
       "triggered_by": "ontology_intelligence_steward",
       "source_episode_ids": [],
-      "timestamp": "2026-12-24T21:35:40.162935+00:00"
+      "timestamp": "2026-12-25T09:52:30.788769+00:00"
     }
   ]
 }

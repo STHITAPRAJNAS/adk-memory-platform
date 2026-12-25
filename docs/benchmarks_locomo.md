@@ -1,4 +1,4 @@
-# LoCoMo Public Benchmark: Flat RAG vs. Dual-Fidelity RRF vs. Iterative Frontier Policy
+# LoCoMo Public Benchmark: Flat RAG vs. Dual-Fidelity RRF vs. Iterative & GRPO Policies
 
 This page reports paired retrieval ablations on the **unmodified public LoCoMo dataset** (`snap-research/locomo` `locomo10.json`, SHA-256 verified) using live local Ollama neural embeddings (`nomic-embed-text`), a live `qwen3:8b` answerer, an **independent `qwen2.5:14b` judge** (plus human-audited 50-question stratified samples), and the production **PostgreSQL 16 (`pgvector` HNSW + FTS + fail-closed `platform_app_user` RLS)** storage backend.
 
@@ -13,6 +13,8 @@ We evaluate and report **both production operating modes** of `agentic-composite
 >    - **Single-pass `harmonic_rrf` (`top-K = 15`) reaches `70.40%` (`+3.83 pp` over `flat_rag`, 95 wins vs. 70 losses, $p = 0.0614$)** and **Token F1 `0.4488`** (`+0.0117`) while using **fewer prompt tokens than `flat_rag` (`1,010` vs. `1,043`)** because compact pronoun- and date-resolved atomic facts pack higher factual density per slot (at the expected cost of lower unhydrated verbatim-turn `dia_id` recall, `0.4014` vs. `0.7106`).
 > 2. **Tier A — Zero-LLM Fast-Path Ingestion & Retrieval (`0` LLM calls during ingestion and `0` LLM calls during retrieval, `top-K = 10`, all 8 held-out `conversations 2..9`, `n = 1,307` unseen paired questions):**
 >    - **`iterative_policy` beats `flat_rag` by `+5.28 pp` (`63.96%` vs. `58.68%`, 146 wins vs. 77 losses, exact McNemar $p = 4 \times 10^{-6}$)**, lifting **Token F1 from `0.4252` to `0.4582`** and **Evidence Recall@K by `+8.40 pp` (`0.7224` vs. `0.6384`, 133 wins vs. 27 losses, $p < 10^{-17}$)** at `445.4 ms` SQL retrieval latency and **`11.45 ms`/turn atomic ACID write cost** (`21.8×` fewer reconciliation SQL reads via single-fetch batch pools).
+> 3. **Tier C — PyTorch `grpo_policy` + Concept Consolidation + Token-Budgeted Hydration across Categories 1–5 (`include_adversarial=True`, `consolidate_concepts=True`, `max_hydration_tokens=900`, `top-K = 10`, held-out `conversation 2`, `n = 193` unseen questions):**
+>    - **`grpo_policy` (`GRPORetrievalController`, trained strictly on disjoint Conversations 0–1) reaches `72.54%` Judge Accuracy (`+6.74 pp` over `flat_rag` at `65.80%` [31W/18L, $p = 0.0854$] and `+2.07 pp` over `iterative_policy` at `70.47%` [9W/5L])**, **`#1` Evidence Recall@10 (`0.7396`)**, and **`80.49%` Category 5 Adversarial Abstention (`+7.32 pp` over `flat_rag`)**, while cutting prompt tokens by **`-58.1%` (`3,759 -> 1,573.4` tokens)** via submodular token-budgeted hydration (`max_hydration_tokens=900`) and learned early `STOP` (`66.3%` Step-1 early stop, `-54.8%` fewer `EXPAND` hops).
 
 ---
 
@@ -72,6 +74,33 @@ Every category win and metric tradeoff is reported symmetrically:
 
 ---
 
+## 2b. Tier C: PyTorch GRPO Policy, Concept Consolidation & Token-Budgeted Hydration Across Categories 1–5 (`conversation 2`, `n = 193`, PostgreSQL RLS, `qwen2.5:14b` Judge)
+
+To directly address Tier B's `3.60×` prompt-token overhead (`3,758.6` tokens) and evaluate **Category 5 Adversarial Abstention** (false-premise questions whose premise contradicts or never appears in memory), we trained a `GRPOPolicyNetwork` (`benchmarks/models/grpo_locomo_c0_c1.pt`, SHA-256 `43081d98d0859581...`) via Group Relative Policy Optimization (`benchmarks/train_grpo_policy.py`, $G = 6$ rollouts/query, clipped importance ratios, exact categorical $\mathbb{D}_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$) **strictly on LoCoMo Conversations 0 & 1 (`233` queries)**, and evaluated unseen held-out **Conversation 2 (`n = 193` across Categories 1–5)** with `consolidate_concepts=True` (`ConceptAbstractionConsolidator`) and `max_hydration_tokens=900` ([`benchmarks/results/locomo_heldout_c2_cat1_5_pg_grpo/`](../benchmarks/results/locomo_heldout_c2_cat1_5_pg_grpo/report.md)):
+
+### Overall Performance (`top-K = 10`, Categories 1–5 Including Adversarial Abstention)
+
+| Arm | `qwen2.5:14b` Judge Acc. | Wilson 95% CI | Token F1 | Evidence Recall@10 | Ctx Items | Prompt Tokens | Postgres Retrieval ms |
+| :--- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| `flat_rag` (CoT, `top-K = 10`) | 65.80% | [58.86, 72.13] | 0.4095 | 0.7153 | 10.00 | **871.7** | **114.65** |
+| `harmonic_rrf` (CoT, `top-K = 10`) | 70.47% | [63.68, 76.45] | 0.3787 | 0.3365 | 10.00 | 877.5 | 303.44 |
+| `iterative_policy` (`max_hydration_tokens=900`) | 70.47% | [63.68, 76.45] | **0.4199** | 0.7243 | 14.39 | 1,679.4 | 873.69 |
+| **`grpo_policy` (`GRPORetrievalController`)** | **72.54%** | [65.85, 78.35] | 0.4126 | **0.7396** | **12.84** | **1,573.4** | 939.93 |
+
+### Per-Category Breakdown (`qwen2.5:14b` Judge Accuracy Across All 5 Categories)
+
+| Category | $n$ | `flat_rag` | `harmonic_rrf` | `iterative_policy` | `grpo_policy` | `grpo_policy` vs. `flat_rag` |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| 1 — multi-hop | 31 | 54.84% | **58.06%** | **58.06%** | **58.06%** | `+3.22 pp` |
+| 2 — temporal | 27 | 55.56% | **70.37%** | **70.37%** | **70.37%** | **`+14.81 pp`** |
+| 3 — open-domain | 8 | 12.50% | **25.00%** | **25.00%** | **25.00%** | **`+12.50 pp`** |
+| 4 — single-hop | 86 | 74.42% | 72.09% | 76.74% | **79.07%** | **`+4.65 pp`** (`+2.33 pp` vs. `iterative_policy`) |
+| 5 — adversarial abstention | 41 | 73.17% | **85.37%** | 75.61% | 80.49% | **`+7.32 pp`** (`+4.88 pp` vs. `iterative_policy`) |
+
+- **58.1% Prompt Token Reduction + Learned Early Stop:** Submodular marginal-utility-per-token parent hydration (`max_hydration_tokens=900`) cuts `iterative_policy` prompt tokens from `3,758.6` down to `1,679.4` (`-55.3%`), and `grpo_policy` trims a further `106` tokens (`1,573.4` tokens, `-58.1%` total) by firing `STOP` on **`128 / 193` (`66.3%`)** queries (`EXPAND: 255` vs. `564` on `iterative_policy`, a **`-54.8%` reduction in frontier expansion hops**) while improving accuracy to **`72.54%` (`+6.74 pp` over `flat_rag`, 31W/18L, exact McNemar $p = 0.08543`)** and Evidence Recall@10 to **`0.7396` (`#1`)**.
+
+---
+
 ## 3. Tier A: Zero-LLM Fast-Path Mode (`conversations 2..9`, `n = 1,307`, PostgreSQL RLS, `qwen2.5:14b` Judge)
 
 For latency-critical or zero-LLM-ingestion budgets (`extract_atomic_facts=False`, `0` LLM calls at ingestion and `0` LLM calls at retrieval), we evaluated all **8 unseen held-out conversations (`conversations 2..9`, `n = 1,307` paired questions = `3,921` arm evaluations)** at `top-K = 10` using `ANSWER_PROMPT`. Zero answer errors, zero judge parse failures, and zero empty answers occurred.
@@ -123,7 +152,7 @@ For latency-critical or zero-LLM-ingestion budgets (`extract_atomic_facts=False`
 - **Historical `v0.4.0` Regression (Resolved):** In `v0.4.0` ([`locomo_full_v040/`](../benchmarks/results/locomo_full_v040/report.md), `n = 1,540`, `qwen2.5:7b`), overwriting `ep.embedding` with a 9-word regex truncation caused `harmonic_rrf` (`29.68%`, recall `0.196`) and `iterative_policy` (`34.87%`, recall `0.251`) to lose sharply to `flat_rag` (`59.61%`, recall `0.644`). Dual-Fidelity Indexing, Okapi BM25, calibrated RRF over-retrieval, `±1` neighbor hydration, and Dual-Layer Atomic-Fact + Parent-Segment clustering resolved that regression.
 - **Within-Run Paired Scope:** Local `qwen2.5:14b` judging and local `qwen3:8b` (`think=false`) answering differ in calibration from proprietary cloud frontier models (e.g., GPT-4.1 / GPT-4o / Gemini 2.5 Pro); **absolute percentages are for paired within-run comparison across arms under identical prompts and `top-K`**, not cross-paper leaderboard comparison against cloud-LLM pipelines using weak `k = 1` RAG baselines.
 - **Tier-1 Episodic Isolation:** Tier-2 bi-temporal ontology graph extraction and Tier-3 procedural playbooks were disabled (`NoOpExtractor`) so this benchmark strictly isolates Tier-1 conversational memory; full 3-tier PostgreSQL RLS + Neo4j + Redis + `qwen3:8b` extraction is verified in [`tests/test_a2a_docker_e2e.py`](../tests/test_a2a_docker_e2e.py).
-- **LongMemEval** (500 long multi-session histories) has not yet been executed.
+- **LongMemEval-S (~122K-Token Multi-Session Haystacks):** Executed on unmodified `longmemeval_s_cleaned.json` (`n = 63` stratified histories across all 6 official task types + `_abs` abstention on live PostgreSQL RLS + zero-shot `grpo_policy`) — see **[`docs/benchmarks_longmemeval.md`](./benchmarks_longmemeval.md)**.
 
 ---
 
@@ -157,4 +186,21 @@ python benchmarks/locomo_ablation.py \
   --answer-model qwen3:8b \
   --judge-model qwen2.5:14b \
   --audit-sample-size 50
+
+# Tier C: Train PyTorch GRPO checkpoint on Conversations 0-1, then run Categories 1-5 (with Adversarial) on held-out Conversation 2
+python benchmarks/train_grpo_policy.py --conversations 0,1 --epochs 3 --group-size 6
+python benchmarks/locomo_ablation.py \
+  --run-name locomo_heldout_c2_cat1_5_pg_grpo \
+  --backend postgres \
+  --start-conversation 2 \
+  --limit-conversations 1 \
+  --include-adversarial \
+  --fact-distiller-model qwen3:8b \
+  --consolidate-concepts \
+  --max-hydration-tokens 900 \
+  --grpo-checkpoint benchmarks/models/grpo_locomo_c0_c1.pt \
+  --cot-answer \
+  --top-k 10 \
+  --answer-model qwen3:8b \
+  --judge-model qwen2.5:14b
 ```

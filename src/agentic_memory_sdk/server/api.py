@@ -24,9 +24,12 @@ from pydantic import BaseModel, Field
 
 from ..governance import PlatformOntologyRegistrar
 from ..models import (
+    ActiveSessionTurn,
     AppMemoryManifest,
     DomainPackSpec,
     GraphFactReadResult,
+    HydratedPromptResponse,
+    IntentRouteDecision,
     ReasoningTraceStep,
 )
 from ..ontology_loader import DomainPackLoader
@@ -64,9 +67,11 @@ class IngestEventsRequest(BaseModel):
     events: list[EventTurnPayload]
     custom_metadata: dict[str, Any] = Field(default_factory=dict)
     extraction_mode: str | None = None
+    extraction_profile: str | None = None
     defer_extraction: bool | None = None
     segment_topically: bool = False
     extract_atomic_facts: bool = False
+    consolidate_concepts: bool = True
     background: bool = False
 
 
@@ -97,6 +102,104 @@ class SearchMemoryRequest(BaseModel):
     decompose_query: bool = False
     enable_relevance_filter: bool = False
     hydrate_parent_segments: bool = False
+    max_hydration_tokens: int | None = None
+    topics: list[str] | None = None
+    entities: list[str] | None = None
+    created_after: str | None = None
+    created_before: str | None = None
+    session_id: str | None = None
+    recency_weight: float | None = None
+    recency_half_life_days: float | None = None
+
+
+class HydratePromptRequest(BaseModel):
+    app_name: str
+    user_id: str
+    query: str
+    session_id: str | None = None
+    max_tokens: int = Field(default=2000, ge=64, le=128000)
+    max_recent_turns: int = Field(default=8, ge=0, le=100)
+    base_system_prompt: str = "You are a helpful enterprise assistant grounded in verified memory."
+    check_semantic_cache: bool = True
+    retrieval_strategy: str = "harmonic_rrf"
+    topics: list[str] | None = None
+    entities: list[str] | None = None
+    created_after: str | None = None
+    created_before: str | None = None
+    recency_weight: float | None = None
+
+
+class CreateSessionRequest(BaseModel):
+    app_name: str
+    user_id: str
+    state: dict[str, Any] = Field(default_factory=dict)
+    session_id: str | None = None
+    ttl_seconds: int | None = None
+
+
+class AppendSessionTurnRequest(BaseModel):
+    app_name: str
+    user_id: str
+    turn: ActiveSessionTurn
+    state_update: dict[str, Any] = Field(default_factory=dict)
+    max_verbatim_events: int = 12
+    max_window_tokens: int = 2400
+    auto_consolidate_every_n: int = 4
+    consolidate_in_background: bool = False
+    ttl_seconds: int | None = None
+
+
+class ConsolidateSessionRequest(BaseModel):
+    app_name: str
+    user_id: str
+    background: bool = False
+
+
+class UpsertUserSessionStateRequest(BaseModel):
+    app_name: str
+    user_id: str
+    state_patch: dict[str, Any] = Field(default_factory=dict)
+
+
+class RegisterIntentRouteRequest(BaseModel):
+    app_name: str
+    intent_name: str
+    utterances: list[str]
+    target_handler: str
+    min_similarity: float = 0.72
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ClassifyIntentRequest(BaseModel):
+    app_name: str
+    user_id: str
+    query: str
+    check_cache: bool = True
+    playbook_threshold: float = 0.65
+    cache_threshold: float | None = None
+
+
+class StoreSemanticCacheRequest(BaseModel):
+    app_name: str
+    user_id: str
+    query: str
+    response_text: str
+    referenced_entities: list[str] = Field(default_factory=list)
+    ttl_seconds: int | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class LookupSemanticCacheRequest(BaseModel):
+    app_name: str
+    user_id: str
+    query: str
+    similarity_threshold: float | None = None
+
+
+class InvalidateSemanticCacheRequest(BaseModel):
+    app_name: str
+    user_id: str | None = None
+    entity_names: list[str] = Field(default_factory=list)
 
 
 class RecordTraceRequest(BaseModel):
@@ -533,7 +636,7 @@ def create_memory_platform_app(
     try:
         _api_version = _pkg_version("agentic-composite-memory")
     except PackageNotFoundError:
-        _api_version = "0.6.0"
+        _api_version = "0.7.0"
 
     app = FastAPI(
         title="ADK Enterprise Composite Memory Platform API",
@@ -1006,8 +1109,10 @@ def create_memory_platform_app(
                 custom_metadata=req.custom_metadata,
                 defer_extraction=req.defer_extraction,
                 extraction_mode=req.extraction_mode,
+                extraction_profile=req.extraction_profile,
                 segment_topically=req.segment_topically,
                 extract_atomic_facts=req.extract_atomic_facts,
+                consolidate_concepts=req.consolidate_concepts,
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
@@ -1087,6 +1192,14 @@ def create_memory_platform_app(
             decompose_query=req.decompose_query,
             enable_relevance_filter=req.enable_relevance_filter,
             hydrate_parent_segments=req.hydrate_parent_segments,
+            max_hydration_tokens=req.max_hydration_tokens,
+            topics=req.topics,
+            entities=req.entities,
+            created_after=req.created_after,
+            created_before=req.created_before,
+            session_id=req.session_id,
+            recency_weight=req.recency_weight,
+            recency_half_life_days=req.recency_half_life_days,
         )
         serialized = []
         for m in resp.memories:
@@ -1127,6 +1240,244 @@ def create_memory_platform_app(
             as_of_iso=req.as_of_iso,
             max_hops=req.max_hops,
             registrar=ont_registrar,
+        )
+
+    @app.post(
+        "/v1/memory/prompt",
+        response_model=HydratedPromptResponse,
+        tags=["Agent Memory Data Plane"],
+        summary="Single-call token-budgeted 5-layer prompt hydration (Working Blocks + Playbooks + Graph + Episodes + Active Session)",
+    )
+    async def hydrate_prompt_endpoint(req: HydratePromptRequest) -> HydratedPromptResponse:
+        return await service.hydrate_session_prompt(
+            app_name=req.app_name,
+            user_id=req.user_id,
+            query=req.query,
+            session_id=req.session_id,
+            max_tokens=req.max_tokens,
+            max_recent_turns=req.max_recent_turns,
+            base_system_prompt=req.base_system_prompt,
+            check_semantic_cache=req.check_semantic_cache,
+            retrieval_strategy=req.retrieval_strategy,
+            topics=req.topics,
+            entities=req.entities,
+            created_after=req.created_after,
+            created_before=req.created_before,
+            recency_weight=req.recency_weight,
+        )
+
+    # ------------------------------------------------------------------------
+    # ACTIVE SESSION MANAGEMENT, COMPACTION & AUTO-CONSOLIDATION
+    # ------------------------------------------------------------------------
+    @app.post(
+        "/v1/sessions",
+        tags=["Active Sessions & Rolling Window"],
+        summary="Create or update a durable multi-pod agent session with cross-session user state",
+    )
+    async def create_session_endpoint(req: CreateSessionRequest) -> dict[str, Any]:
+        rec = await service.create_managed_session(
+            app_name=req.app_name,
+            user_id=req.user_id,
+            state=req.state,
+            session_id=req.session_id,
+            ttl_seconds=req.ttl_seconds,
+        )
+        return {"status": "created", "session": rec.model_dump()}
+
+    @app.get(
+        "/v1/sessions",
+        tags=["Active Sessions & Rolling Window"],
+        summary="List active durable sessions for an application and optional user",
+    )
+    async def list_sessions_endpoint(
+        app_name: str, user_id: str | None = None
+    ) -> dict[str, Any]:
+        sessions = await service.list_managed_sessions(app_name=app_name, user_id=user_id)
+        return {"count": len(sessions), "sessions": [s.model_dump() for s in sessions]}
+
+    @app.get(
+        "/v1/sessions/user-state",
+        tags=["Active Sessions & Rolling Window"],
+        summary="Fetch cross-session persisted user-scoped state",
+    )
+    async def get_user_session_state_endpoint(
+        app_name: str, user_id: str
+    ) -> dict[str, Any]:
+        st = await service.get_managed_user_state(app_name=app_name, user_id=user_id)
+        return {"app_name": app_name, "user_id": user_id, "user_state": st}
+
+    @app.put(
+        "/v1/sessions/user-state",
+        tags=["Active Sessions & Rolling Window"],
+        summary="Update cross-session persisted user-scoped state",
+    )
+    async def upsert_user_session_state_endpoint(
+        req: UpsertUserSessionStateRequest,
+    ) -> dict[str, Any]:
+        st = await service.upsert_managed_user_state(
+            app_name=req.app_name,
+            user_id=req.user_id,
+            state_patch=req.state_patch,
+        )
+        return {"status": "updated", "user_state": st}
+
+    @app.get(
+        "/v1/sessions/{session_id}",
+        tags=["Active Sessions & Rolling Window"],
+        summary="Retrieve an active session including rolling window summary and events",
+    )
+    async def get_session_endpoint(
+        session_id: str, app_name: str, user_id: str
+    ) -> dict[str, Any]:
+        rec = await service.get_managed_session(
+            app_name=app_name, user_id=user_id, session_id=session_id
+        )
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+        return {"session": rec.model_dump()}
+
+    @app.post(
+        "/v1/sessions/{session_id}/events",
+        tags=["Active Sessions & Rolling Window"],
+        summary="Append an event to an active session with rolling compaction and auto-consolidation",
+    )
+    async def append_session_turn_endpoint(
+        session_id: str, req: AppendSessionTurnRequest
+    ) -> dict[str, Any]:
+        rec = await service.append_managed_session_turn(
+            app_name=req.app_name,
+            user_id=req.user_id,
+            session_id=session_id,
+            turn=req.turn,
+            state_update=req.state_update,
+            max_verbatim_events=req.max_verbatim_events,
+            max_window_tokens=req.max_window_tokens,
+            auto_consolidate_every_n=req.auto_consolidate_every_n,
+            consolidate_in_background=req.consolidate_in_background,
+            ttl_seconds=req.ttl_seconds,
+        )
+        return {"status": "appended", "session": rec.model_dump()}
+
+    @app.post(
+        "/v1/sessions/{session_id}/consolidate",
+        tags=["Active Sessions & Rolling Window"],
+        summary="Flush unconsolidated session delta turns into 4-Tier Long-Term Memory",
+    )
+    async def consolidate_session_endpoint(
+        session_id: str, req: ConsolidateSessionRequest
+    ) -> dict[str, Any]:
+        try:
+            return await service.consolidate_managed_session(
+                app_name=req.app_name,
+                user_id=req.user_id,
+                session_id=session_id,
+                background=req.background,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete(
+        "/v1/sessions/{session_id}",
+        tags=["Active Sessions & Rolling Window"],
+        summary="Delete an active session (optionally flushing remaining delta turns to long-term memory)",
+    )
+    async def delete_session_endpoint(
+        session_id: str,
+        app_name: str,
+        user_id: str,
+        consolidate_before_delete: bool = True,
+    ) -> dict[str, Any]:
+        deleted = await service.delete_managed_session(
+            app_name=app_name,
+            user_id=user_id,
+            session_id=session_id,
+            consolidate_before_delete=consolidate_before_delete,
+        )
+        return {"status": "deleted" if deleted else "not_found", "deleted": deleted}
+
+    # ------------------------------------------------------------------------
+    # FACT-AWARE SEMANTIC CACHE & SUB-10MS INTENT ROUTER
+    # ------------------------------------------------------------------------
+    @app.post(
+        "/v1/router/routes",
+        tags=["Intent Router & Fact-Aware Semantic Cache"],
+        summary="Register a fast embedding + lexical intent route for an application",
+    )
+    async def register_intent_route_endpoint(
+        req: RegisterIntentRouteRequest,
+    ) -> dict[str, Any]:
+        route = await service.register_intent_route(
+            app_name=req.app_name,
+            intent_name=req.intent_name,
+            utterances=req.utterances,
+            target_handler=req.target_handler,
+            min_similarity=req.min_similarity,
+            metadata=req.metadata,
+        )
+        return {"status": "registered", "route": route.model_dump(exclude={"utterance_embeddings"})}
+
+    @app.post(
+        "/v1/router/classify",
+        response_model=IntentRouteDecision,
+        tags=["Intent Router & Fact-Aware Semantic Cache"],
+        summary="Classify query across registered Intent Routes, Tier-3 Playbooks, and Fact-Aware Semantic Cache",
+    )
+    async def classify_intent_endpoint(req: ClassifyIntentRequest) -> IntentRouteDecision:
+        return await service.classify_intent_and_cache(
+            app_name=req.app_name,
+            user_id=req.user_id,
+            query=req.query,
+            check_cache=req.check_cache,
+            playbook_threshold=req.playbook_threshold,
+            cache_threshold=req.cache_threshold,
+        )
+
+    @app.post(
+        "/v1/cache/store",
+        tags=["Intent Router & Fact-Aware Semantic Cache"],
+        summary="Store a tenant/user-isolated semantic cache response tagged with bi-temporal entity watermarks",
+    )
+    async def store_semantic_cache_endpoint(
+        req: StoreSemanticCacheRequest,
+    ) -> dict[str, Any]:
+        entry = await service.store_semantic_cache(
+            app_name=req.app_name,
+            user_id=req.user_id,
+            query=req.query,
+            response_text=req.response_text,
+            referenced_entities=req.referenced_entities,
+            ttl_seconds=req.ttl_seconds,
+            metadata=req.metadata,
+        )
+        return {"status": "cached", "entry": entry.model_dump(exclude={"query_embedding"})}
+
+    @app.post(
+        "/v1/cache/lookup",
+        tags=["Intent Router & Fact-Aware Semantic Cache"],
+        summary="Lookup a fresh semantic cache response (auto-evicts entries invalidated by graph/episode mutations)",
+    )
+    async def lookup_semantic_cache_endpoint(
+        req: LookupSemanticCacheRequest,
+    ) -> dict[str, Any]:
+        return await service.lookup_semantic_cache(
+            app_name=req.app_name,
+            user_id=req.user_id,
+            query=req.query,
+            similarity_threshold=req.similarity_threshold,
+        )
+
+    @app.post(
+        "/v1/cache/invalidate",
+        tags=["Intent Router & Fact-Aware Semantic Cache"],
+        summary="Explicitly invalidate semantic cache entries for an app, user, or specific graph entities",
+    )
+    async def invalidate_semantic_cache_endpoint(
+        req: InvalidateSemanticCacheRequest,
+    ) -> dict[str, Any]:
+        return await service.invalidate_semantic_cache(
+            app_name=req.app_name,
+            user_id=req.user_id,
+            entity_names=req.entity_names,
         )
 
     @app.post(
@@ -1526,7 +1877,7 @@ def create_memory_platform_app(
             ):
                 scope_checks.append((None, path_parts[3], None))
 
-            # MCP tool arguments scope (`/v1/mcp/call`, `/mcp/http`, `/mcp/sse`)
+            # MCP tool arguments scope (`/v1/mcp/call`, `/mcp/http`, `/mcp/sse`, including nested `execute_memory_tool`)
             if isinstance(mcp_args, dict):
                 scope_checks.append(
                     (
@@ -1535,6 +1886,15 @@ def create_memory_platform_app(
                         str(mcp_args["user_id"]) if mcp_args.get("user_id") is not None else None,
                     )
                 )
+                nested_args = mcp_args.get("arguments")
+                if mcp_tool_name == "execute_memory_tool" and isinstance(nested_args, dict):
+                    scope_checks.append(
+                        (
+                            str(nested_args["tenant_id"]) if nested_args.get("tenant_id") is not None else None,
+                            str(nested_args["app_name"]) if nested_args.get("app_name") is not None else None,
+                            str(nested_args["user_id"]) if nested_args.get("user_id") is not None else None,
+                        )
+                    )
 
             # MCP resource URI scope (`memory://apps/{tenant_id}/{app_name}/tbox`)
             if mcp_resource_uri and mcp_resource_uri.startswith("memory://apps/"):

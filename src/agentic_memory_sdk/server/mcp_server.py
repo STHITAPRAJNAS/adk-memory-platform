@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import inspect
 import json
+import os
 from typing import Any
 
 from ..governance import PlatformOntologyRegistrar
@@ -66,7 +68,35 @@ class MemoryMcpServerTools:
         "inspect_graph_facts",
         "invalidate_graph_fact",
         "inspect_ontology_overflow",
+        "hydrate_agent_prompt",
+        "classify_intent_and_cache",
+        "search_memory_tools",
+        "execute_memory_tool",
     ]
+
+    COMPACT_PROFILE_TOOLS: set[str] = {
+        "hydrate_agent_prompt",
+        "commit_episode",
+        "search_memory_tools",
+        "execute_memory_tool",
+    }
+
+    DATA_PLANE_PROFILE_TOOLS: set[str] = {
+        "recall_context",
+        "check_answerable",
+        "commit_episode",
+        "ingest_memory",
+        "ingest_document",
+        "record_decision_trace",
+        "register_playbook",
+        "edit_working_memory_block",
+        "list_user_memories",
+        "trigger_auto_dream",
+        "hydrate_agent_prompt",
+        "classify_intent_and_cache",
+        "search_memory_tools",
+        "execute_memory_tool",
+    }
 
     RESOURCE_URIS: list[str] = [
         "memory://governance/health",
@@ -102,13 +132,21 @@ class MemoryMcpServerTools:
         decompose_query: bool = False,
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
+        topics: list[str] | None = None,
+        entities: list[str] | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        session_id: str | None = None,
+        recency_weight: float | None = None,
+        recency_half_life_days: float | None = None,
     ) -> dict[str, Any]:
         """
         Runs 3-Tier Harmonic hybrid recall: Tier-3 Procedural Playbooks + Tier-1 Harmonic Weighted RRF
         (Primary Abstractions + Cue Anchors + Lexical Hybrid) or Iterative Frontier Policy
         (`EXPAND` / `RE_QUERY` / `STOP`), with optional multi-query decomposition, parent-segment
-        hydration, and 1-3 relevance filtering + Tier-2 multi-hop bi-temporal graph expansion.
+        hydration, structured metadata/date/entity filters, exponential recency decay, and Tier-2 bi-temporal graph expansion.
         """
+        _enforce_mcp_tool_rbac("recall_context")
         resp, trace = await self.service.search_memory_with_trace(
             app_name=app_name,
             user_id=user_id,
@@ -121,6 +159,13 @@ class MemoryMcpServerTools:
             decompose_query=decompose_query,
             enable_relevance_filter=enable_relevance_filter,
             hydrate_parent_segments=hydrate_parent_segments,
+            topics=topics,
+            entities=entities,
+            created_after=created_after,
+            created_before=created_before,
+            session_id=session_id,
+            recency_weight=recency_weight,
+            recency_half_life_days=recency_half_life_days,
         )
         blocks = []
         for m in resp.memories:
@@ -167,15 +212,17 @@ class MemoryMcpServerTools:
         author: str = "agent",
         session_id: str = "mcp_session",
         extraction_mode: str | None = None,
+        extraction_profile: str | None = None,
         segment_topically: bool = False,
         extract_atomic_facts: bool = False,
         background: bool = False,
     ) -> dict[str, Any]:
         """
-        Triggers PII scrubbing, episodic vector indexing, TBox-constrained extraction
-        (or deferred Sleep-Time extraction / non-blocking background task when `background=True`),
+        Triggers PII scrubbing, SHA-256 pre-dedup, episodic vector indexing, TBox-constrained extraction
+        (supporting per-app `extraction_profile` and deferred Sleep-Time / background execution),
         two-bucket validation, and bi-temporal edge updates.
         """
+        _enforce_mcp_tool_rbac("commit_episode")
         ev = Event(
             author=author,
             content=types.Content(role="user", parts=[types.Part.from_text(text=raw_payload)]),
@@ -196,6 +243,7 @@ class MemoryMcpServerTools:
                 "app_name": app_name,
                 "session_id": session_id,
                 "extraction_mode": extraction_mode or "default",
+                "extraction_profile": extraction_profile or "default",
             }
         await self.service.add_events_to_memory(
             app_name=app_name,
@@ -203,6 +251,7 @@ class MemoryMcpServerTools:
             events=[ev],
             session_id=session_id,
             extraction_mode=extraction_mode,
+            extraction_profile=extraction_profile,
             segment_topically=segment_topically,
             extract_atomic_facts=extract_atomic_facts,
         )
@@ -211,6 +260,7 @@ class MemoryMcpServerTools:
             "app_name": app_name,
             "session_id": session_id,
             "extraction_mode": extraction_mode or "default",
+            "extraction_profile": extraction_profile or "default",
         }
 
     async def ingest_memory(
@@ -644,11 +694,172 @@ class MemoryMcpServerTools:
         _enforce_mcp_tool_rbac("inspect_ontology_overflow")
         return await self.service.inspect_app_ontology_overflow(app_name=app_name)
 
+    async def hydrate_agent_prompt(
+        self,
+        app_name: str,
+        user_id: str,
+        query: str,
+        session_id: str | None = None,
+        max_tokens: int = 2000,
+        max_recent_turns: int = 8,
+        check_semantic_cache: bool = True,
+        retrieval_strategy: str = "harmonic_rrf",
+        topics: list[str] | None = None,
+        entities: list[str] | None = None,
+        recency_weight: float | None = None,
+    ) -> dict[str, Any]:
+        """
+        Single-call 5-layer token-budgeted prompt hydration merging Working Blocks, Playbooks,
+        Bi-Temporal Knowledge Graph, Recency-Weighted Episodes, and Compacted Session Window.
+        """
+        _enforce_mcp_tool_rbac("hydrate_agent_prompt")
+        res = await self.service.hydrate_session_prompt(
+            app_name=app_name,
+            user_id=user_id,
+            query=query,
+            session_id=session_id,
+            max_tokens=max_tokens,
+            max_recent_turns=max_recent_turns,
+            check_semantic_cache=check_semantic_cache,
+            retrieval_strategy=retrieval_strategy,
+            topics=topics,
+            entities=entities,
+            recency_weight=recency_weight,
+        )
+        return res.model_dump()
+
+    async def classify_intent_and_cache(
+        self,
+        app_name: str,
+        user_id: str,
+        query: str,
+        check_cache: bool = True,
+        playbook_threshold: float = 0.65,
+    ) -> dict[str, Any]:
+        """Classifies query across registered Intent Routes, Tier-3 Playbooks, and Fact-Aware Semantic Cache."""
+        _enforce_mcp_tool_rbac("classify_intent_and_cache")
+        dec = await self.service.classify_intent_and_cache(
+            app_name=app_name,
+            user_id=user_id,
+            query=query,
+            check_cache=check_cache,
+            playbook_threshold=playbook_threshold,
+        )
+        return dec.model_dump()
+
+    async def search_memory_tools(
+        self,
+        query: str = "",
+        category: str | None = None,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """
+        Context-Saving MCP Tool Discovery ('Search Mode'):
+        Searches all 28 platform MCP tools by keyword or category (`data_plane`, `steward`, `admin`)
+        and returns parameter schemas and required RBAC roles so agents in `compact` mode can
+        discover and invoke specialized tools on demand via `execute_memory_tool`.
+        """
+        _enforce_mcp_tool_rbac("search_memory_tools")
+        q_tokens = [t for t in query.lower().strip().split() if t]
+        principal = get_current_principal()
+        matches: list[tuple[int, dict[str, Any]]] = []
+
+        for tname in self.TOOL_NAMES:
+            if tname in ("search_memory_tools", "execute_memory_tool"):
+                continue
+            fn = getattr(self, tname, None)
+            if fn is None:
+                continue
+            req_role = AuthPolicyConfig.required_role_for_mcp_tool(tname)
+            if principal is not None and not principal.has_role(req_role):
+                continue
+            t_cat = (
+                "data_plane"
+                if tname in self.DATA_PLANE_PROFILE_TOOLS
+                else (
+                    "steward"
+                    if req_role == MemoryRole.ONTOLOGY_STEWARD
+                    else "admin"
+                )
+            )
+            if category and category.strip().lower() != t_cat:
+                continue
+            doc = " ".join((fn.__doc__ or "").split())
+            hay = f"{tname} {t_cat} {doc}".lower()
+            if q_tokens:
+                score = sum(3 if qt in tname.lower() else (1 if qt in hay else 0) for qt in q_tokens)
+                if score == 0:
+                    continue
+            else:
+                score = 1
+            sig = inspect.signature(fn)
+            params: dict[str, Any] = {}
+            for pname, p in sig.parameters.items():
+                if pname == "self":
+                    continue
+                params[pname] = {
+                    "required": p.default is inspect.Parameter.empty,
+                    "default": None if p.default is inspect.Parameter.empty else p.default,
+                    "type": str(p.annotation),
+                }
+            matches.append(
+                (
+                    score,
+                    {
+                        "tool_name": tname,
+                        "category": t_cat,
+                        "required_role": req_role.value,
+                        "description": doc[:280],
+                        "parameters": params,
+                    },
+                )
+            )
+        matches.sort(key=lambda item: (-item[0], item[1]["tool_name"]))
+        selected = [m[1] for m in matches[: max(1, limit)]]
+        return {
+            "query": query,
+            "total_catalog_tools": len(self.TOOL_NAMES),
+            "matched_count": len(selected),
+            "tools": selected,
+        }
+
+    async def execute_memory_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Invokes any discovered MCP memory tool dynamically while enforcing full RBAC role checks
+        and tenant/app/user scope isolation on `tool_name` and `arguments`.
+        """
+        clean_name = tool_name.strip()
+        if (
+            clean_name not in self.TOOL_NAMES
+            or clean_name == "execute_memory_tool"
+            or clean_name.startswith("_")
+        ):
+            raise ValueError(f"Unknown or disallowed target MCP tool: '{tool_name}'")
+        _enforce_mcp_tool_rbac(clean_name)
+        args = dict(arguments or {})
+        principal = get_current_principal()
+        if principal is not None:
+            AuthPolicyConfig(enabled=True).authorize_tenant_and_scope(
+                principal,
+                target_tenant_id=str(args["tenant_id"]) if args.get("tenant_id") is not None else None,
+                target_app_name=str(args["app_name"]) if args.get("app_name") is not None else None,
+                target_user_id=str(args["user_id"]) if args.get("user_id") is not None else None,
+            )
+        fn = getattr(self, clean_name)
+        result = await fn(**args)
+        return {"executed_tool": clean_name, "result": result}
+
 
 def create_mcp_server(
     service: CompositeMemoryService,
     registrar: PlatformOntologyRegistrar | None = None,
     name: str = "adk-composite-memory",
+    *,
+    tool_profile: str | None = None,
 ) -> Any:
     """
     Creates a Model Context Protocol (MCP) Server following the latest MCP specification
@@ -692,7 +903,7 @@ def create_mcp_server(
 
         _mcp_ver = _pkg_version("agentic-composite-memory")
     except Exception:
-        _mcp_ver = "0.5.0"
+        _mcp_ver = "0.7.0"
 
     try:
         mcp = _MCPServerClass(
@@ -710,6 +921,23 @@ def create_mcp_server(
         mcp = _MCPServerClass(name)
 
     tools = MemoryMcpServerTools(service=service, registrar=registrar)
+    eff_profile = (tool_profile or os.getenv("ADK_MCP_TOOL_PROFILE", "full")).strip().lower()
+    if eff_profile == "compact":
+        allowed_tools = MemoryMcpServerTools.COMPACT_PROFILE_TOOLS
+    elif eff_profile == "data_plane":
+        allowed_tools = MemoryMcpServerTools.DATA_PLANE_PROFILE_TOOLS
+    else:
+        allowed_tools = set(MemoryMcpServerTools.TOOL_NAMES)
+
+    _orig_mcp_tool = mcp.tool
+
+    def _filtered_tool(*t_args: Any, **t_kwargs: Any) -> Any:
+        tname = t_kwargs.get("name")
+        if tname and tname not in allowed_tools:
+            return lambda fn: fn
+        return _orig_mcp_tool(*t_args, **t_kwargs)
+
+    mcp.tool = _filtered_tool  # type: ignore[method-assign]
 
     # -------------------------------------------------------------------------
     # 1. MCP TOOLS (18 Annotated Data-Plane + Control-Plane Tools)
@@ -1069,6 +1297,70 @@ def create_mcp_server(
         ),
         structured_output=True,
     )(tools.inspect_ontology_overflow)
+
+    mcp.tool(
+        name="hydrate_agent_prompt",
+        title="Single-Call 5-Layer Token-Budgeted Prompt Hydration",
+        description=(
+            "Hydrates a ready-to-send `system_instruction` and `messages` list combining "
+            "Working Blocks, Playbooks, Bi-Temporal Graph, Recency Episodes, and Rolling Session under `max_tokens`."
+        ),
+        annotations=_ann(
+            "Single-Call Prompt Hydration",
+            read_only=True,
+            destructive=False,
+            idempotent=True,
+            open_world=False,
+        ),
+        structured_output=True,
+    )(tools.hydrate_agent_prompt)
+
+    mcp.tool(
+        name="classify_intent_and_cache",
+        title="Classify Intent Route, Playbook & Fact-Aware Semantic Cache",
+        description="Sub-10ms classification across Intent Routes, Tier-3 Playbooks, and Fact-Aware Semantic Cache.",
+        annotations=_ann(
+            "Classify Intent & Cache",
+            read_only=True,
+            destructive=False,
+            idempotent=True,
+            open_world=False,
+        ),
+        structured_output=True,
+    )(tools.classify_intent_and_cache)
+
+    mcp.tool(
+        name="search_memory_tools",
+        title="Discover MCP Memory Tools (Context-Saving Search Mode)",
+        description=(
+            "Search the 28-tool platform catalog by keyword or category (`data_plane`, `steward`, `admin`) "
+            "to discover parameter schemas on demand without loading all schemas upfront."
+        ),
+        annotations=_ann(
+            "Discover MCP Memory Tools",
+            read_only=True,
+            destructive=False,
+            idempotent=True,
+            open_world=False,
+        ),
+        structured_output=True,
+    )(tools.search_memory_tools)
+
+    mcp.tool(
+        name="execute_memory_tool",
+        title="Execute Discovered MCP Memory Tool",
+        description="Dynamically invoke any authorized MCP tool discovered via `search_memory_tools`.",
+        annotations=_ann(
+            "Execute Discovered MCP Memory Tool",
+            read_only=False,
+            destructive=False,
+            idempotent=False,
+            open_world=False,
+        ),
+        structured_output=True,
+    )(tools.execute_memory_tool)
+
+    mcp.tool = _orig_mcp_tool  # type: ignore[method-assign]
 
     # -------------------------------------------------------------------------
     # 2. MCP RESOURCES (`resources/list`, `resources/templates/list`, `resources/read`)

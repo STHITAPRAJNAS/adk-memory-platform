@@ -88,6 +88,7 @@ adk-memory migrate-db --dsn postgresql://platform_admin:platform_secret@127.0.0.
 | `AUTO_DREAM_INTERVAL_SEC` / `MAINTENANCE_INTERVAL_SEC` | `300` | Interval in seconds between scheduled Auto-Dreaming consolidation runs |
 | `AUTO_DREAM_WRITE_THRESHOLD` | `12` | Wakes Auto-Dreaming reactively as soon as `N` writes accumulate |
 | `AUTO_DREAM_EVOLVE_OVERFLOW` | `false` (default) / `true` | When `true`, Stage-6 Ontology Dreaming auto-promotes qualifying Bucket-2 concepts instead of staging recommendations |
+| `ADK_GRPO_CHECKPOINT_PATH` | Optional `.pt` path | Loads a trained PyTorch `GRPOPolicyNetwork` checkpoint into `CompositeMemoryService` for `retrieval_strategy="grpo_policy"` |
 
 ---
 
@@ -209,8 +210,8 @@ Registers an agent application's `AppMemoryManifest`, compiling its `CompiledTBo
 ### 3.3 Data Plane: Ingest, 3-Tier Recall, Traces, Playbooks & Maintenance
 
 #### `POST /v1/memory/events`
-Ingests conversation turns into Tier-1 Harmonic Episodic Memory (`PIIScrubber` + `SmartMemoryClassifier`), optionally grouping multi-turn conversations into coherent topical episodes (`segment_topically=true`) and distilling pronoun-resolved, weekday/ISO-date-anchored atomic factual memories (`extract_atomic_facts=true`), and triggers either immediate (`"hot"`) or deferred (`"sleep_time"`) ontology extraction.
-- **`RemoteCompositeMemoryService` method**: `await client.add_events_to_memory(app_name, user_id, events, session_id=..., extraction_mode="hot", segment_topically=False, extract_atomic_facts=False)`
+Ingests conversation turns into Tier-1 Harmonic Episodic Memory (`PIIScrubber` + `SmartMemoryClassifier`), optionally grouping multi-turn conversations into coherent topical episodes (`segment_topically=true`), distilling pronoun-resolved, weekday/ISO-date-anchored atomic factual memories (`extract_atomic_facts=true`), consolidating intra-batch and cross-session atomic facts sharing the same primary concept abstraction (`consolidate_concepts=true`), and triggering either immediate (`"hot"`) or deferred (`"sleep_time"`) ontology extraction.
+- **`RemoteCompositeMemoryService` method**: `await client.add_events_to_memory(app_name, user_id, events, session_id=..., extraction_mode="hot", segment_topically=False, extract_atomic_facts=False, consolidate_concepts=True)`
 ```json
 {
   "app_name": "nordstrom_global:order_concierge",
@@ -219,6 +220,7 @@ Ingests conversation turns into Tier-1 Harmonic Episodic Memory (`PIIScrubber` +
   "extraction_mode": "hot",
   "segment_topically": true,
   "extract_atomic_facts": false,
+  "consolidate_concepts": true,
   "events": [
     {
       "author": "user",
@@ -244,10 +246,10 @@ Ingests structured documents or operational runbooks (Markdown, Text, HTML, CSV/
 #### `POST /v1/memory/search`
 Executes 3-Tier Harmonic & Bi-Temporal Hybrid Recall:
 1. Injects pinned **Letta-style Core Working Memory Blocks** (`[WORKING_MEMORY_BLOCKS]`) and matches reusable **Tier-3 Procedural Playbooks** (`[MATCHED_PROCEDURAL_PLAYBOOKS]`).
-2. Runs **Tier-1 Dual-Fidelity Weighted RRF** (`query_mode`: `"both"` [`3.5:0.6:0.7` Primary + Cue Anchors + Okapi BM25 with `max(3*K, 24)` per-channel over-retrieval], `"primary_only"`, or `"cue_only"`) — or, when `retrieval_strategy="iterative_policy"`, runs the **Iterative Frontier Policy Loop** (`INIT_RETRIEVE -> EXPAND | RE_QUERY | STOP`, up to `max_policy_steps`) across the Cue & Session-Adjacency Frontier (`HarmonicFrontierExpander`, optionally hydrating parent topical segments and collapsing covered children) and returns `retrieval_trace`.
+2. Runs **Tier-1 Dual-Fidelity Weighted RRF** (`query_mode`: `"both"` [`3.5:0.6:0.7` Primary + Cue Anchors + Okapi BM25 with `max(3*K, 24)` per-channel over-retrieval], `"primary_only"`, or `"cue_only"`) — or, when `retrieval_strategy="iterative_policy"` or `retrieval_strategy="grpo_policy"` (PyTorch `GRPORetrievalController`), runs the **Iterative Frontier Policy Loop** (`INIT_RETRIEVE -> EXPAND | RE_QUERY | STOP`, up to `max_policy_steps`) across the Cue & Session-Adjacency Frontier (`HarmonicFrontierExpander`, optionally hydrating parent topical segments under `max_hydration_tokens` submodular marginal-utility budgeting and collapsing covered children) and returns `retrieval_trace`.
 3. Expands **Tier-2 Bi-Temporal Knowledge Graph** up to `max_hops` (`t_valid` / `t_invalid`, or historical `as_of_iso` time travel).
 - **`RemoteCompositeMemoryService` methods**:
-  - `await client.search_memory(app_name, user_id, query, as_of_iso=None, max_hops=2, query_mode="both", retrieval_strategy="harmonic_rrf", max_policy_steps=3, decompose_query=False, enable_relevance_filter=False, hydrate_parent_segments=False)`
+  - `await client.search_memory(app_name, user_id, query, as_of_iso=None, max_hops=2, query_mode="both", retrieval_strategy="harmonic_rrf", max_policy_steps=3, decompose_query=False, enable_relevance_filter=False, hydrate_parent_segments=False, max_hydration_tokens=None)`
   - `await client.search_memory_with_trace(...) -> tuple[SearchMemoryResponse, list[dict]]`
 ```json
 {
@@ -257,13 +259,35 @@ Executes 3-Tier Harmonic & Bi-Temporal Hybrid Recall:
   "as_of_iso": null,
   "max_hops": 2,
   "query_mode": "both",
-  "retrieval_strategy": "iterative_policy",
+  "retrieval_strategy": "grpo_policy",
   "max_policy_steps": 3,
   "decompose_query": true,
   "enable_relevance_filter": true,
-  "hydrate_parent_segments": true
+  "hydrate_parent_segments": true,
+  "max_hydration_tokens": 900,
+  "topics": ["inventory", "routing"],
+  "entities": ["ORD-88410"],
+  "created_after": "2026-01-01T00:00:00Z",
+  "recency_weight": 0.20,
+  "recency_half_life_days": 14.0
 }
 ```
+
+#### `POST /v1/memory/prompt`
+Single-call token-budgeted 5-layer prompt hydration merging Core Working Memory Blocks, Matched Procedural Playbooks, Active Bi-Temporal Knowledge Graph facts, Recency-Weighted Dual-Fidelity Episodes, and Rolling Session Summary + Active Verbatim Session Turns under `max_tokens` (propagating an explicit `truncated` boolean when budget limits are reached).
+- **`RemoteCompositeMemoryService` method**: `await client.hydrate_session_prompt(app_name, user_id, query, session_id=..., max_tokens=2000)`
+
+#### Active Sessions & Rolling Window (`/v1/sessions/*`)
+Durable multi-pod active session endpoints backing `CompositeAdkSessionService` (`BaseSessionService`) and `CompositeLangGraphCheckpointer` (`BaseCheckpointSaver`) across PostgreSQL (`FORCE ROW LEVEL SECURITY` + `SELECT ... FOR UPDATE`), Redis (native TTL + atomic Lua `EVAL` CAS), or In-Memory with optimistic-CAS revision locking (`ManagedSessionRecord.revision`, `expected_revision`, `409 Conflict` on `StaleSessionRevisionError`):
+- **`POST /v1/sessions`** / **`GET /v1/sessions`** / **`GET /v1/sessions/{session_id}`** / **`DELETE /v1/sessions/{session_id}`**
+- **`POST /v1/sessions/{session_id}/events`**: Appends a turn, updates non-`temp:` session and cross-session `user:*` state, compacts older turns into `rolling_summary` when exceeding `max_verbatim_events` / `max_window_tokens`, and automatically promotes delta turns to 4-Tier Long-Term Memory every `auto_consolidate_every_n` events.
+- **`POST /v1/sessions/{session_id}/consolidate`**: Explicitly flushes remaining unconsolidated delta turns into 4-Tier Memory.
+- **`GET /v1/sessions/user-state`** & **`PUT /v1/sessions/user-state`**: Reads/updates cross-session `user:*` state.
+
+#### Fact-Aware Semantic Cache & Sub-10ms Intent Router (`/v1/router/*` & `/v1/cache/*`)
+- **`POST /v1/router/routes`** (`client.register_intent_route(...)`): Registers fast embedding + lexical intent routes.
+- **`POST /v1/router/classify`** (`client.classify_intent_and_cache(...)`): Classifies a query across registered Intent Routes, Tier-3 Playbooks, and Fact-Aware Semantic Cache (`SERVE_CACHE` | `EXECUTE_PLAYBOOK` | `DELEGATE_ROUTE` | `FULL_REASONING`).
+- **`POST /v1/cache/store`**, **`POST /v1/cache/lookup`**, **`POST /v1/cache/invalidate`**: Stores and looks up tenant/user-isolated semantic Q&A entries guarded against sibling-ID collisions (`ORD-101` vs `ORD-102`) and automatically evicted whenever referenced bi-temporal graph entities or user memories mutate.
 
 #### `POST /v1/traces` (alias `POST /v1/traces/record`)
 Records Tier-3 Procedural Reasoning Traces (`AgentRun -> ToolCall -> Entity`) for auditability and explainability.
@@ -345,14 +369,14 @@ Our MCP server (`create_mcp_server` in [`mcp_server.py`](../src/agentic_memory_s
    - Also supports standard `2025-11-25` Streamable HTTP (`/mcp/http/`), SSE (`/mcp/sse`), `stdio` (`adk-memory serve-mcp`), and our ultra-lightweight REST-to-MCP bridge (`POST /v1/mcp/call`).
 2. **Rich `ToolAnnotations` & `structuredContent` (`outputSchema`)**:
    - Every tool declares explicit `ToolAnnotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and `structured_output=True` so MCP hosts receive both human-readable `TextContent` and machine-typed `structuredContent`.
-3. **Full 3-Primitive Coverage**:
-   - **18 Annotated MCP Tools** (`tools/list`, `tools/call`)
-   - **4 Live MCP Resources & URI Templates** (`resources/list`, `resources/templates/list`, `resources/read`)
+3. **Full 3-Primitive Coverage + Context-Saving `compact` Search Mode**:
+   - **27 Annotated MCP Tools** (`tools/list`, `tools/call`), configurable via `ADK_MCP_TOOL_PROFILE=full|data_plane|compact` (`tool_profile="compact"` exposes only 4 tools—`hydrate_agent_prompt`, `commit_episode`, `search_memory_tools`, and RBAC/scope-guarded `execute_memory_tool`—reducing MCP tool-schema prompt tokens by **`83.24%`**, from `~7,420` tokens down to `~1,244` tokens).
+   - **5 Live MCP Resources & URI Templates** (`resources/list`, `resources/templates/list`, `resources/read`)
    - **2 MCP Workflow Prompts** (`prompts/list`, `prompts/get`)
 
 ---
 
-### 4.1 All 18 MCP Tools & Their `ToolAnnotations`
+### 4.1 All 27 MCP Tools & Their `ToolAnnotations`
 
 | Tool Name | Title | `readOnlyHint` | `destructiveHint` | `idempotentHint` | Key Arguments | Purpose |
 | :--- | :--- | :---: | :---: | :---: | :--- | :--- |
@@ -373,7 +397,16 @@ Our MCP server (`create_mcp_server` in [`mcp_server.py`](../src/agentic_memory_s
 | `purge_user_lineage` | GDPR Right-to-be-Forgotten Lineage Purge | `false` | **`true`** | `true` | `app_name`, `user_id` | Cascading deletion across Episodic, Harmonic Cues, Seed, Graph, Working Blocks & Revisions (`destructiveHint=true`) |
 | `edit_working_memory_block` | Edit Core Working Memory Block (Letta-style) | `false` | `false` | `true` | `app_name`, `user_id`, `label`, `content`, `operation="replace"`, `limit_chars=2000` | Creates, replaces, or appends to a pinned Core Working Memory Block injected at recall |
 | `list_user_memories` | List User Episodic & Cognitive Memories | `true` | `false` | `true` | `app_name`, `user_id`, `include_expired=False`, `limit=50` | Lists stored episodic items including `primary_abstraction`, `cue_anchors`, cognitive markers & TTL |
-| `get_memory_revisions` | Get Immutable Memory Revisions Audit Trail | `true` | `false` | `true` | `app_name=None`, `user_id=None`, `limit=100` | Returns tenant-scoped immutable `ADD`/`UPDATE`/`RESOLVE`/`EXPIRE`/`DELETE`/`MANUAL_EDIT` revision log |
+| `get_memory_revisions` | Get Immutable Memory Revisions Audit Trail | `true` | `false` | `true` | `app_name=None`, `user_id=None`, `limit=100` | Returns tenant-scoped immutable `ADD`/`UPDATE`/`RESOLVE`/`EXPIRE`/`DELETE`/`MANUAL_EDIT`/`GRAPH_FACT_INVALIDATE` revision log |
+| `trigger_auto_dream` | Trigger 7-Stage Auto-Dreaming Consolidation Cycle | `false` | `false` | `true` | `app_name=None`, `wait=True` | Runs or enqueues 7-stage Auto-Dreaming (including Stage-5 implicit SOP Playbook synthesis from tool traces) |
+| `inspect_background_tasks` | Inspect Managed Background Tasks & Auto-Dreaming Status | `true` | `false` | `true` | `app_name=None`, `status=None`, `limit=20` | Inspects worker pool health, queue depth, last Auto-Dreaming report, and recent jobs |
+| `inspect_graph_facts` | Inspect Bi-Temporal Knowledge Graph Facts | `true` | `false` | `true` | `app_name`, `user_id="inspector"`, `query=""`, `as_of_timestamp=None`, `include_historical=False` | Queries active or point-in-time structured ontology graph facts |
+| `invalidate_graph_fact` | Invalidate Erroneous Active Graph Fact | `false` | **`true`** | `true` | `app_name`, `source_name`, `predicate`, `target_name`, `reason=...` | Closes `t_invalid` on an erroneous active graph edge and bumps semantic-cache watermarks (`ontology_steward`) |
+| `inspect_ontology_overflow` | Inspect Bucket-2 Ontology Overflow Quarantine | `true` | `false` | `true` | `app_name` | Lists quarantined novel candidate classes and predicates awaiting promotion |
+| `hydrate_agent_prompt` | Single-Call 5-Layer Token-Budgeted Prompt Hydration | `true` | `false` | `true` | `app_name`, `user_id`, `query`, `session_id=None`, `max_tokens=2000` | Packs Working Blocks + Playbooks + Graph + Recency Episodes + Rolling Session under `max_tokens` |
+| `classify_intent_and_cache` | Classify Intent Route, Playbook & Fact-Aware Semantic Cache | `true` | `false` | `true` | `app_name`, `user_id`, `query`, `check_cache=True` | Sub-10ms classification returning `SERVE_CACHE`, `EXECUTE_PLAYBOOK`, `DELEGATE_ROUTE`, or `FULL_REASONING` |
+| `search_memory_tools` | Discover MCP Memory Tools (Context-Saving Search Mode) | `true` | `false` | `true` | `query=""`, `category=None`, `limit=10` | Searches the 27-tool catalog filtered by the caller's RBAC permissions |
+| `execute_memory_tool` | Execute Discovered MCP Memory Tool | `false` | `false` | `false` | `tool_name`, `arguments=None` | Dynamically invokes any discovered MCP tool with full inner-tool RBAC and tenant/app/user scope enforcement |
 
 ---
 

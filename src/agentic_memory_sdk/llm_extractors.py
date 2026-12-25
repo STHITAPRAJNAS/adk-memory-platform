@@ -545,6 +545,7 @@ class OllamaOntologyExtractorAdapter(OntologyExtractorAdapter):
         think: bool = False,
         use_json_schema: bool = False,
         timeout_sec: float = 120.0,
+        num_ctx: int = 4096,
     ):
         self.model = model
         self.base_url = base_url.rstrip("/")
@@ -552,6 +553,7 @@ class OllamaOntologyExtractorAdapter(OntologyExtractorAdapter):
         self.think = think
         self.use_json_schema = use_json_schema
         self.timeout_sec = timeout_sec
+        self.num_ctx = num_ctx
 
     async def extract(self, transcript: str, tbox: CompiledTBox) -> ExtractionPayload:
         sys_instruction = (
@@ -563,7 +565,7 @@ class OllamaOntologyExtractorAdapter(OntologyExtractorAdapter):
             "stream": False,
             "think": self.think,
             "format": ExtractionPayload.model_json_schema() if self.use_json_schema else "json",
-            "options": {"temperature": 0.0},
+            "options": {"temperature": 0.0, "num_ctx": self.num_ctx},
             "messages": [
                 {"role": "system", "content": sys_instruction},
                 {"role": "user", "content": transcript},
@@ -585,6 +587,7 @@ def build_ollama_json_llm_fn(
     think: bool = False,
     http_client: httpx.AsyncClient | None = None,
     timeout_sec: float = 90.0,
+    num_ctx: int = 4096,
 ):
     """
     Builds an async `Callable[[str], Awaitable[str]]` backed by local Ollama (`qwen3:8b`, etc.)
@@ -600,7 +603,7 @@ def build_ollama_json_llm_fn(
             "stream": False,
             "think": think,
             "format": "json",
-            "options": {"temperature": 0.0},
+            "options": {"temperature": 0.0, "num_ctx": num_ctx},
             "messages": [{"role": "user", "content": prompt}],
         }
         if http_client is not None:

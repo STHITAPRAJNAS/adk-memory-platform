@@ -46,6 +46,22 @@ services:
       timeout: 2s
       retries: 10
 
+  opensearch-seed:
+    image: opensearchproject/opensearch:2.18.0
+    container_name: adk-memory-opensearch
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports:
+      - "9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 25
+
 volumes:
   pgdata:
   neo4jdata:

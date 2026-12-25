@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agentic-composite-memory"
-version = "0.6.0"
+version = "0.7.0"
 description = "Enterprise Multi-Tenant Ontology-Grounded Composite Memory SDK, MCP Server & Platform Service for Google ADK Agents"
 readme = "README.md"
 license = "Apache-2.0"
@@ -110,6 +110,9 @@ langgraph = [
     "langgraph>=0.2.0",
     "langchain-core>=0.3.0",
 ]
+rl = [
+    "torch>=2.2.0",
+]
 all = [
     "asyncpg>=0.29.0",
     "neo4j>=5.20.0",
@@ -128,6 +131,7 @@ all = [
     "langgraph>=0.2.0",
     "langchain-core>=0.3.0",
     "sentence-transformers>=3.0.0",
+    "torch>=2.2.0",
 ]
 dev = [
     "pytest>=8.2.0",

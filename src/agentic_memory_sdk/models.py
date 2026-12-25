@@ -104,6 +104,23 @@ class ExtractionMode(str, Enum):
     SLEEP_TIME = "sleep_time"
 
 
+class ExtractionProfile(str, Enum):
+    """
+    Per-application MemoryETL extraction strategy profile:
+      - FULL_ONTOLOGY: Full Stratified TBox + Two-Bucket Bi-Temporal Graph + Dual-Fidelity Episodic/Cue Anchors.
+      - DISCRETE_FACTS: Fast discrete episodic & cue-anchor distillation with cognitive reconciliation (skips ABox graph LLM call).
+      - PREFERENCES_ONLY: Extracts and persists user-global preferences & cognitive guardrails/lessons/goals while skipping transient domain objects.
+      - ROLLING_SUMMARY: Maintains episodic turns plus an incrementally updated `[ROLLING_SESSION_SUMMARY]` per session without ABox graph writes.
+      - CUSTOM_SCHEMA: Restricts ontology extraction strictly to the app's declared `custom_classes` & `custom_relations` (zero emergent overflow).
+    """
+
+    FULL_ONTOLOGY = "full_ontology"
+    DISCRETE_FACTS = "discrete_facts"
+    PREFERENCES_ONLY = "preferences_only"
+    ROLLING_SUMMARY = "rolling_summary"
+    CUSTOM_SCHEMA = "custom_schema"
+
+
 class HarmonicQueryMode(str, Enum):
     """
     Dual-Fidelity Cue-Anchored Tier-1 indexing & retrieval channel selector:
@@ -120,14 +137,17 @@ class HarmonicQueryMode(str, Enum):
 
 class RetrievalStrategy(str, Enum):
     """
-    Controls single-pass Weighted-RRF retrieval vs. multi-step iterative policy retrieval:
+    Controls single-pass Weighted-RRF retrieval vs. multi-step iterative / GRPO policy retrieval:
       - HARMONIC_RRF: Single-pass Weighted RRF over primary embeddings, cue anchors, and Okapi BM25.
       - ITERATIVE_POLICY: Multi-step control loop (`INIT_RETRIEVE` -> `EXPAND` cue/session frontier /
         `RE_QUERY` relative pointers / `STOP`) returning both memories and `retrieval_trace`.
+      - GRPO_POLICY: Neural PyTorch Group Relative Policy Optimization (`GRPORetrievalController`)
+        policy balancing multi-hop recall against prompt token budget and redundancy.
     """
 
     HARMONIC_RRF = "harmonic_rrf"
     ITERATIVE_POLICY = "iterative_policy"
+    GRPO_POLICY = "grpo_policy"
 
 
 class RelationRule(BaseModel):
@@ -193,6 +213,12 @@ class MemoryRetentionPolicy(BaseModel):
         gt=0.0,
         description="Half-life (in days) for non-pinned episodic recency decay",
     )
+    recency_boost_weight: float = Field(
+        default=0.15,
+        ge=0.0,
+        le=1.0,
+        description="Blend weight w in [0, 1] for `semantic_score * (1 - w) + recency_decay * w` on non-pinned memories",
+    )
 
 
 class FewShotExtractionExample(BaseModel):
@@ -225,6 +251,11 @@ class AppMemoryManifest(BaseModel):
     allow_emergent_overflow: bool = True
     min_domain_confidence: float = Field(default=0.85, ge=0.0, le=1.0)
     extraction_mode: ExtractionMode = ExtractionMode.HOT
+    extraction_profile: ExtractionProfile = ExtractionProfile.FULL_ONTOLOGY
+    enable_content_hash_dedup: bool = Field(
+        default=True,
+        description="Short-circuit duplicate turn ingestion via SHA-256 content hash before embedding/LLM calls",
+    )
     retention_policy: MemoryRetentionPolicy = Field(default_factory=MemoryRetentionPolicy)
     custom_extraction_topics: list[str] = Field(
         default_factory=list,
@@ -409,6 +440,8 @@ class CompiledTBox(BaseModel):
     version: str = "1.0.0"
     governance_tier: GovernanceTier = GovernanceTier.TIER0_AUTO
     extraction_mode: ExtractionMode = ExtractionMode.HOT
+    extraction_profile: ExtractionProfile = ExtractionProfile.FULL_ONTOLOGY
+    enable_content_hash_dedup: bool = True
     allow_emergent_overflow: bool = True
     min_domain_confidence: float = 0.85
     classes: dict[str, str] = Field(
@@ -734,6 +767,7 @@ class MemoryRevisionRecord(BaseModel):
         "GRAPH_FACT_INVALIDATE",
         "PLAYBOOK_DELETE",
         "AUTO_DREAM_PLAYBOOK",
+        "CONSOLIDATE_CONCEPT",
     ]
     previous_content: str | None = None
     new_content: str | None = None
@@ -972,3 +1006,115 @@ class BackgroundTaskRecord(BaseModel):
     payload_summary: dict[str, Any] = Field(default_factory=dict)
     result: dict[str, Any] = Field(default_factory=dict)
     last_error: str | None = None
+
+
+class ActiveSessionTurn(BaseModel):
+    """Single durable working-window conversation event stored in `SessionStoreAdapter`."""
+
+    event_id: str = Field(default_factory=lambda: f"ev_{uuid.uuid4().hex[:12]}")
+    author: str = "user"
+    role: str = "user"
+    text: str = ""
+    timestamp: float = Field(default_factory=lambda: datetime.now(timezone.utc).timestamp())
+    state_delta: dict[str, Any] = Field(default_factory=dict)
+    raw_event_json: dict[str, Any] | None = None
+
+
+class ManagedSessionRecord(BaseModel):
+    """
+    Durable multi-pod Active Session & Working-Window Record backing both Google ADK
+    `CompositeAdkSessionService` (`BaseSessionService`) and LangGraph `CompositeLangGraphCheckpointer`.
+    """
+
+    session_id: str
+    tenant_id: str
+    app_name: str
+    user_id: str
+    state: dict[str, Any] = Field(default_factory=dict)
+    events: list[ActiveSessionTurn] = Field(default_factory=list)
+    rolling_summary: str = ""
+    compacted_event_count: int = 0
+    consolidated_event_count: int = 0
+    revision: int = 0
+    created_at: float = Field(default_factory=lambda: datetime.now(timezone.utc).timestamp())
+    last_update_time: float = Field(
+        default_factory=lambda: datetime.now(timezone.utc).timestamp()
+    )
+    expires_at: float | None = None
+    checkpoint_blob_b64: str | None = None
+
+
+class IntentRouteSpec(BaseModel):
+    """Registered fast embedding-based intent route mapping user intents to sub-agents, tools, or playbooks."""
+
+    route_id: str = Field(default_factory=lambda: f"rt_{uuid.uuid4().hex[:10]}")
+    tenant_id: str = "t1"
+    app_name: str = "*"
+    intent_name: str
+    utterances: list[str] = Field(default_factory=list)
+    target_handler: str = Field(
+        description="Target sub-agent name, tool name, or workflow identifier"
+    )
+    min_similarity: float = Field(default=0.72, ge=0.0, le=1.0)
+    utterance_embeddings: list[list[float]] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SemanticCacheEntry(BaseModel):
+    """
+    Fact-aware, tenant- & user-isolated semantic Q&A cache entry with bi-temporal entity
+    and user-revision watermark tracking so stale answers are automatically evicted on state mutation.
+    """
+
+    cache_id: str = Field(default_factory=lambda: f"sc_{uuid.uuid4().hex[:12]}")
+    tenant_id: str
+    app_name: str
+    user_id: str
+    query_text: str
+    query_embedding: list[float] = Field(default_factory=list)
+    response_text: str
+    referenced_entities: list[str] = Field(default_factory=list)
+    distinguishing_tokens: list[str] = Field(default_factory=list)
+    scope_watermark: int = 0
+    entity_watermarks: dict[str, int] = Field(default_factory=dict)
+    created_at: float = Field(default_factory=lambda: datetime.now(timezone.utc).timestamp())
+    expires_at: float | None = None
+    hit_count: int = 0
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class IntentRouteDecision(BaseModel):
+    """Unified sub-10ms classification across registered Intent Routes, Tier-3 Playbooks, and Fact-Aware Semantic Cache."""
+
+    query: str
+    recommended_action: Literal[
+        "SERVE_CACHE", "EXECUTE_PLAYBOOK", "DELEGATE_ROUTE", "FULL_REASONING"
+    ] = "FULL_REASONING"
+    confidence: float = 0.0
+    matched_route: dict[str, Any] | None = None
+    matched_playbook: dict[str, Any] | None = None
+    cache_hit: dict[str, Any] | None = None
+    stale_cache_evicted: bool = False
+    latency_ms: float = 0.0
+
+
+class HydratedPromptResponse(BaseModel):
+    """
+    Single-call token-budgeted prompt hydration payload merging all 5 context layers:
+    1) Working Memory Blocks, 2) Matched Procedural Playbooks, 3) Bi-Temporal Knowledge Graph,
+    4) Dual-Fidelity Recency-Weighted Episodes, and 5) Rolling Session Summary + Active Verbatim Turns.
+    """
+
+    tenant_id: str
+    app_name: str
+    user_id: str
+    session_id: str | None = None
+    query: str
+    system_instruction: str
+    messages: list[dict[str, str]] = Field(default_factory=list)
+    estimated_tokens: int = 0
+    token_budget: int = 2000
+    truncated: bool = False
+    layers_included: list[str] = Field(default_factory=list)
+    cache_hit: dict[str, Any] | None = None
+    route_decision: IntentRouteDecision | None = None

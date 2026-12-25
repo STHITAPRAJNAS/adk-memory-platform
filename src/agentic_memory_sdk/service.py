@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import hashlib
 import logging
+import math
+import os
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -71,6 +74,12 @@ except ImportError:
 
 
 from .adapters.redis_playbook import RedisPlaybookAndWorkingAdapter
+from .adapters.session_stores import (
+    InMemorySessionStoreAdapter,
+    PostgresSessionStoreAdapter,
+    RedisSessionStoreAdapter,
+    StaleSessionRevisionError,
+)
 from .governance import (
     AsyncCircuitBreaker,
     MemoryReconciliationEngine,
@@ -82,6 +91,7 @@ from .governance import (
     TokenBudgetSerializer,
 )
 from .harmonic import (
+    ConceptAbstractionConsolidator,
     HarmonicAtomicFactDistiller,
     HarmonicDistiller,
     HarmonicDocumentProcessor,
@@ -94,6 +104,7 @@ from .harmonic import (
 )
 from .background_tasks import BackgroundTaskManager
 from .models import (
+    ActiveSessionTurn,
     AutoDreamConfig,
     AutoDreamReport,
     BackgroundTaskRecord,
@@ -104,12 +115,18 @@ from .models import (
     EpisodicRecord,
     ExtractionMode,
     ExtractionPayload,
+    ExtractionProfile,
     GraphEdgeMutation,
     GraphFactReadResult,
     GraphVertexUpsert,
     HarmonicCueAnchorRecord,
     HarmonicQueryMode,
+    HydratedPromptResponse,
+    IntentRouteDecision,
+    IntentRouteSpec,
+    ManagedSessionRecord,
     MemoryRevisionRecord,
+    MemoryScope,
     OntologyAuditLogEntry,
     OutboxOperation,
     PlatformTenantContext,
@@ -118,9 +135,12 @@ from .models import (
     ReasoningTraceStep,
     RelationRule,
     RetrievalStrategy,
+    SemanticCacheEntry,
+    UpperConceptType,
     WorkingMemoryBlock,
 )
 from .security import MemoryObservability, MemoryRole, get_current_principal
+from .semantic_cache import FactAwareSemanticCache, SemanticIntentRouter
 from .ports import (
     EmbeddingAdapter,
     EpisodicAndSeedStoreAdapter,
@@ -130,6 +150,7 @@ from .ports import (
     PlaybookStoreAdapter,
     RegistryStoreAdapter,
     SemanticStoreAdapter,
+    SessionStoreAdapter,
 )
 
 logger = logging.getLogger(__name__)
@@ -165,9 +186,12 @@ class CompositeMemoryService(BaseMemoryService):
         query_decomposer_llm_fn: Any = None,
         relevance_filter_llm_fn: Any = None,
         fact_distiller_llm_fn: Any = None,
+        grpo_controller: Any = None,
+        grpo_checkpoint_path: str | None = None,
         *,
         episodic_adapter: EpisodicStoreAdapter | None = None,
         semantic_adapter: SemanticStoreAdapter | None = None,
+        session_adapter: SessionStoreAdapter | None = None,
         auto_dream_config: AutoDreamConfig | None = None,
         background_worker_concurrency: int = 2,
         background_queue_max_size: int = 1024,
@@ -202,6 +226,12 @@ class CompositeMemoryService(BaseMemoryService):
         self.query_decomposer_llm_fn = query_decomposer_llm_fn
         self.relevance_filter_llm_fn = relevance_filter_llm_fn
         self.fact_distiller_llm_fn = fact_distiller_llm_fn
+        self.grpo_controller = grpo_controller
+        eff_grpo_ckpt = grpo_checkpoint_path or os.environ.get("ADK_GRPO_CHECKPOINT_PATH")
+        if self.grpo_controller is None and eff_grpo_ckpt:
+            from .grpo_policy import GRPORetrievalController
+
+            self.grpo_controller = GRPORetrievalController.load_checkpoint(eff_grpo_ckpt)
         if playbook_adapter is not None:
             self.playbook_adapter: PlaybookStoreAdapter = playbook_adapter
         elif isinstance(resolved_episodic, PlaybookStoreAdapter):
@@ -224,6 +254,40 @@ class CompositeMemoryService(BaseMemoryService):
         self._maintenance_last_stats: dict[str, Any] | None = None
         self._pg_lifecycle_tables_ready: bool = False
         self.last_retrieval_trace: list[PolicyRetrievalStep] = []
+        self._recent_content_hashes: dict[tuple[str, str, str], set[str]] = {}
+        self._session_write_locks: dict[tuple[str, str, str, str], asyncio.Lock] = {}
+
+        # Auto-wire Hexagonal SessionStoreAdapter (Postgres RLS -> Redis -> InMemory)
+        redis_backed_source = next(
+            (
+                cand
+                for cand in (self.episodic_store, self.playbook_adapter, self.registry)
+                if getattr(cand, "redis_url", None)
+            ),
+            None,
+        )
+        pg_backed_source = self._pg_lifecycle_store()
+        if session_adapter is not None:
+            self.session_store: SessionStoreAdapter = session_adapter
+        elif pg_backed_source is not None:
+            self.session_store = PostgresSessionStoreAdapter(pool_source=pg_backed_source)
+        elif redis_backed_source is not None:
+            self.session_store = RedisSessionStoreAdapter(
+                redis_source=redis_backed_source,
+                key_prefix=str(getattr(redis_backed_source, "key_prefix", "adk_memory")),
+            )
+        else:
+            self.session_store = InMemorySessionStoreAdapter()
+
+        # Fact-Aware Semantic Cache & Sub-5ms Intent Router (auto-invalidated on fact/episode mutations)
+        self.semantic_cache = FactAwareSemanticCache(
+            embedder=self.embedder,
+            redis_source=redis_backed_source,
+        )
+        self.intent_router = SemanticIntentRouter(
+            embedder=self.embedder,
+            semantic_cache=self.semantic_cache,
+        )
         self.background_tasks = BackgroundTaskManager(
             self,
             dream_config=auto_dream_config,
@@ -464,13 +528,14 @@ class CompositeMemoryService(BaseMemoryService):
         playbook_adapter: PlaybookStoreAdapter,
         embedding_adapter: EmbeddingAdapter,
         extractor_adapter: OntologyExtractorAdapter,
+        session_adapter: SessionStoreAdapter | None = None,
         default_tenant_id: str = "t1",
         default_extraction_mode: ExtractionMode | str = ExtractionMode.HOT,
         auto_dream_config: AutoDreamConfig | None = None,
     ) -> "CompositeMemoryService":
         """
         Constructs `CompositeMemoryService` by plugging independent Hexagonal Adapters into
-        each distinct memory layer (Registry, Episodic, Semantic, Graph, Playbooks, Embedding, Extractor).
+        each distinct memory layer (Registry, Episodic, Semantic, Graph, Playbooks, Session, Embedding, Extractor).
         """
         return cls(
             registry_adapter=registry_adapter,
@@ -480,6 +545,7 @@ class CompositeMemoryService(BaseMemoryService):
             playbook_adapter=playbook_adapter,
             embedding_adapter=embedding_adapter,
             extractor_adapter=extractor_adapter,
+            session_adapter=session_adapter,
             default_tenant_id=default_tenant_id,
             default_extraction_mode=default_extraction_mode,
             auto_dream_config=auto_dream_config,
@@ -498,20 +564,92 @@ class CompositeMemoryService(BaseMemoryService):
         sanitized_transcript: list[str],
         source_ep_id: str,
         target_episodes: Sequence[EpisodicRecord] | None = None,
+        extraction_profile: ExtractionProfile | None = None,
     ) -> tuple[list[GraphVertexUpsert], list[GraphEdgeMutation]]:
         """
         Shared extraction helper used by both Hot-Path (`add_events_to_memory`)
         and Batch Sleep-Time Mode (`run_memory_maintenance`).
+        Respects per-app `ExtractionProfile` (`full_ontology`, `preferences_only`, `custom_schema`, etc.).
         """
         vertex_upserts: list[GraphVertexUpsert] = []
         edge_mutations: list[GraphEdgeMutation] = []
-        if not sanitized_transcript:
+        eff_profile = extraction_profile or ctx.tbox.extraction_profile
+        if not sanitized_transcript or eff_profile in (
+            ExtractionProfile.DISCRETE_FACTS,
+            ExtractionProfile.ROLLING_SUMMARY,
+        ):
             return vertex_upserts, edge_mutations
+
+        eff_ctx = ctx
+        if eff_profile == ExtractionProfile.CUSTOM_SCHEMA and ctx.tbox.allow_emergent_overflow:
+            strict_tbox = ctx.tbox.model_copy(update={"allow_emergent_overflow": False})
+            eff_ctx = ctx.model_copy(update={"tbox": strict_tbox})
 
         try:
             raw_extraction = await self.extractor.extract(
-                "\n".join(sanitized_transcript), ctx.tbox
+                "\n".join(sanitized_transcript), eff_ctx.tbox
             )
+            if eff_profile == ExtractionProfile.PREFERENCES_ONLY:
+                kept_ents = []
+                kept_ent_names: set[str] = set()
+                cog_upper = {
+                    UpperConceptType.PREFERENCE.value,
+                    UpperConceptType.GUARDRAIL.value,
+                    UpperConceptType.LESSON.value,
+                    UpperConceptType.GOAL.value,
+                }
+                for ent in raw_extraction.entities:
+                    if (
+                        SmartMemoryClassifier.is_user_scoped_entity(ent, eff_ctx.tbox)
+                        or eff_ctx.tbox.resolve_upper_class(ent.entity_class) in cog_upper
+                        or ent.scope == MemoryScope.USER_GLOBAL
+                    ):
+                        kept_ents.append(ent)
+                        kept_ent_names.add(ent.canonical_name)
+                kept_facts = []
+                for f in raw_extraction.facts:
+                    if SmartMemoryClassifier.is_user_scoped_fact(f, kept_ent_names) or (
+                        f.source_entity in kept_ent_names or f.target_entity in kept_ent_names
+                    ):
+                        kept_facts.append(f)
+                        for ename, ecls in (
+                            (f.source_entity, f.source_class),
+                            (f.target_entity, f.target_class),
+                        ):
+                            if ename not in kept_ent_names:
+                                from .models import ExtractedEntity
+
+                                kept_ents.append(
+                                    ExtractedEntity(
+                                        canonical_name=ename,
+                                        entity_class=ecls,
+                                        summary=f.fact_summary,
+                                        confidence=f.confidence,
+                                        scope=f.scope,
+                                    )
+                                )
+                                kept_ent_names.add(ename)
+                raw_extraction = raw_extraction.model_copy(
+                    update={"entities": kept_ents, "facts": kept_facts}
+                )
+            elif eff_profile == ExtractionProfile.CUSTOM_SCHEMA:
+                allowed_cls = set(eff_ctx.tbox.classes.keys())
+                allowed_rel = set(eff_ctx.tbox.relations.keys())
+                filtered_ents = [
+                    e for e in raw_extraction.entities if e.entity_class in allowed_cls
+                ]
+                filtered_names = {e.canonical_name for e in filtered_ents}
+                filtered_facts = [
+                    f
+                    for f in raw_extraction.facts
+                    if f.predicate in allowed_rel
+                    and f.source_entity in filtered_names
+                    and f.target_entity in filtered_names
+                ]
+                raw_extraction = raw_extraction.model_copy(
+                    update={"entities": filtered_ents, "facts": filtered_facts}
+                )
+
             if (
                 raw_extraction.is_ephemeral_chitchat
                 and not raw_extraction.entities
@@ -525,7 +663,10 @@ class CompositeMemoryService(BaseMemoryService):
                             raw_extraction.classification_reason
                         )
             elif target_episodes and not raw_extraction.is_ephemeral_chitchat:
-                # Enrich target episodes with ontology-aware Harmonic Primary Abstraction & Cue Anchors
+                extracted_ent_names = [
+                    e.canonical_name for e in raw_extraction.entities if e.canonical_name
+                ]
+                # Enrich target episodes with ontology-aware Harmonic Primary Abstraction, Cue Anchors & Entities
                 for ep in target_episodes:
                     if (
                         ep.metadata.get("ephemeral")
@@ -545,9 +686,14 @@ class CompositeMemoryService(BaseMemoryService):
                         merged_cues = list(dict.fromkeys([*ep.cue_anchors, *enriched_cues]))[:5]
                         ep.cue_anchors = merged_cues
                         ep.metadata["cue_anchors"] = merged_cues
+                    if extracted_ent_names:
+                        prev_ents = list(ep.metadata.get("entities") or [])
+                        ep.metadata["entities"] = list(
+                            dict.fromkeys([*prev_ents, *extracted_ent_names])
+                        )
 
             routed_entities, routed_facts = TBoxRuntimeValidator.validate_and_partition(
-                ctx, raw_extraction
+                eff_ctx, raw_extraction
             )
 
             name_to_vertex_id: dict[str, str] = {}
@@ -679,10 +825,12 @@ class CompositeMemoryService(BaseMemoryService):
         custom_metadata: dict[str, Any] | None = None,
         defer_extraction: bool | None = None,
         extraction_mode: ExtractionMode | str | None = None,
+        extraction_profile: ExtractionProfile | str | None = None,
         segment_topically: bool = False,
         segmenter_llm_fn: Any = None,
         extract_atomic_facts: bool = False,
         fact_distiller_llm_fn: Any = None,
+        consolidate_concepts: bool = True,
     ) -> None:
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
         ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
@@ -694,6 +842,11 @@ class CompositeMemoryService(BaseMemoryService):
                 f"Rate limit exceeded for tenant='{ctx.tenant_id}', app='{ctx.app_name}' (max_rpm={ctx.max_rpm})"
             )
 
+        eff_profile = (
+            ExtractionProfile(extraction_profile)
+            if extraction_profile is not None
+            else ctx.tbox.extraction_profile
+        )
         if extraction_mode is not None:
             should_defer = ExtractionMode(extraction_mode) == ExtractionMode.SLEEP_TIME
         elif defer_extraction is not None:
@@ -703,6 +856,8 @@ class CompositeMemoryService(BaseMemoryService):
                 ctx.tbox.extraction_mode == ExtractionMode.SLEEP_TIME
                 or self.default_extraction_mode == ExtractionMode.SLEEP_TIME
             )
+        if eff_profile in (ExtractionProfile.DISCRETE_FACTS, ExtractionProfile.ROLLING_SUMMARY):
+            should_defer = False
 
         episodic_records: list[EpisodicRecord] = []
         sanitized_transcript: list[str] = []
@@ -714,8 +869,10 @@ class CompositeMemoryService(BaseMemoryService):
         reconcile_noop_count = 0
         reconcile_updated_count = 0
         ingested_turn_count = 0
+        hash_scope_key = (ctx.tenant_id, ctx.app_name, ctx.user_id)
+        seen_hashes = self._recent_content_hashes.setdefault(hash_scope_key, set())
 
-        # 1. Scrub PII/Secrets and embed raw episodic chunks
+        # 1. Scrub PII/Secrets, SHA-256 content-hash pre-dedup, and embed raw episodic chunks
         prev_text: str | None = None
         session_turn_idx = 0
         for ev in events:
@@ -734,8 +891,37 @@ class CompositeMemoryService(BaseMemoryService):
             )
             prev_text = clean_text
 
+            norm_turn = " ".join(clean_text.strip().lower().split())
+            content_sha256 = hashlib.sha256(
+                f"{ctx.tenant_id}:{ctx.app_name}:{ctx.user_id}:{author.lower()}:{norm_turn}".encode(
+                    "utf-8"
+                )
+            ).hexdigest()
+
+            # Zero-cost SHA-256 Pre-Dedup BEFORE calling embedder or LLM extractor
+            if not is_ephemeral and ctx.tbox.enable_content_hash_dedup:
+                if reconciliation_pool is None:
+                    fetched_eps = await self._fetch_user_episodes_for_reconciliation(ctx)
+                    reconciliation_pool = [
+                        ep.model_copy(update={"metadata": dict(ep.metadata)})
+                        for ep in fetched_eps
+                    ]
+                    self.observability.inc("reconciliation_db_fetches")
+                    for existing_ep in reconciliation_pool:
+                        if existing_ep.metadata.get("reconciled_status") in ("SUPERSEDED", "RESOLVED"):
+                            continue
+                        ex_hash = existing_ep.metadata.get("content_sha256")
+                        if ex_hash:
+                            seen_hashes.add(str(ex_hash))
+                if content_sha256 in seen_hashes:
+                    self.observability.inc("content_hash_dedup_hits")
+                    reconcile_noop_count += 1
+                    continue
+
             ep_meta = dict(custom_metadata or {})
             ep_meta["session_turn_index"] = session_turn_idx
+            ep_meta["content_sha256"] = content_sha256
+            ep_meta["extraction_profile"] = eff_profile.value
             session_turn_idx += 1
             cog_types: list[str] = []
             primary_abs = ""
@@ -756,6 +942,20 @@ class CompositeMemoryService(BaseMemoryService):
                     ep_meta["primary_abstraction"] = primary_abs
                 if cue_list:
                     ep_meta["cue_anchors"] = list(cue_list)
+                # Structured topics & entity tags for filtered hybrid retrieval
+                inferred_topics = list(
+                    dict.fromkeys(
+                        [
+                            *(ep_meta.get("topics") or []),
+                            *cog_types,
+                            *([c.split()[0].lower() for c in cue_list if c.strip()]),
+                        ]
+                    )
+                )
+                if inferred_topics:
+                    ep_meta["topics"] = inferred_topics
+                if ep_meta.get("entities"):
+                    ep_meta["entities"] = list(dict.fromkeys(ep_meta["entities"]))
 
             # Dual-Fidelity Indexing:
             # 1) Keep full speaker-attributed turn semantics on `ep.embedding` so primary vector search
@@ -901,6 +1101,9 @@ class CompositeMemoryService(BaseMemoryService):
             )
             ingested_turn_count += 1
             if not is_ephemeral:
+                if len(seen_hashes) > 2048:
+                    seen_hashes.clear()
+                seen_hashes.add(content_sha256)
                 sanitized_transcript.append(f"{author}: {clean_text}")
 
         if reconciliation_pool is not None:
@@ -1030,63 +1233,203 @@ class CompositeMemoryService(BaseMemoryService):
                             )
 
                     if staged_facts:
-                        fact_vecs = await asyncio.gather(
-                            *[
-                                self.embedder.embed(f"{c_idx}: {c_ft}")
-                                for (_ch, _pid, _tidx, c_idx, c_ft, _cc) in staged_facts
-                            ]
-                        )
-                        for (seg_children, parent_id, first_turn_idx, c_idx, c_ft, c_cues), f_vec in zip(
-                            staged_facts, fact_vecs
-                        ):
-                            f_meta: dict[str, Any] = {
-                                **(custom_metadata or {}),
-                                "is_atomic_fact": True,
-                                "source_episode_ids": [c.episode_id for c in seg_children],
-                                "session_turn_index": first_turn_idx,
-                                "primary_abstraction": c_idx,
-                                "cue_anchors": c_cues,
-                            }
-                            if parent_id:
-                                f_meta["parent_segment_id"] = parent_id
-                            fact_ep = EpisodicRecord(
-                                tenant_id=ctx.tenant_id,
-                                app_name=ctx.app_name,
-                                user_id=ctx.user_id,
-                                session_id=session_id or seg_children[0].session_id,
-                                namespace=ctx.app_private_namespace,
-                                author="atomic_fact",
-                                content_text=c_ft,
-                                primary_abstraction=c_idx,
-                                cue_anchors=c_cues,
-                                embedding=f_vec,
-                                metadata=f_meta,
+                        if consolidate_concepts:
+                            consolidated_facts = ConceptAbstractionConsolidator.consolidate_staged_batch(
+                                staged_facts
                             )
-                            episodic_records.append(fact_ep)
-                            pending_revisions.append(
-                                MemoryRevisionRecord(
+                        else:
+                            consolidated_facts = [
+                                (ch, [pid] if pid else [], tidx, c_idx, c_ft, cc)
+                                for (ch, pid, tidx, c_idx, c_ft, cc) in staged_facts
+                            ]
+
+                        prepared_facts: list[tuple[list[str], list[str], int, str, str, list[str], str | None]] = []
+                        for seg_children, p_ids, first_turn_idx, c_idx, c_ft, c_cues in consolidated_facts:
+                            src_eids = [c.episode_id for c in seg_children]
+                            merged_pids = list(p_ids)
+                            merged_ft = c_ft
+                            merged_cues = list(c_cues)
+                            superseded_fact_id: str | None = None
+
+                            if consolidate_concepts and reconciliation_pool is not None:
+                                prior_fact = ConceptAbstractionConsolidator.find_cross_session_concept_match(
+                                    c_idx=c_idx,
+                                    c_ft=c_ft,
+                                    c_cues=c_cues,
+                                    reconciliation_pool=reconciliation_pool,
+                                )
+                                if prior_fact is not None:
+                                    norm_prior = " ".join(prior_fact.content_text.strip().lower().split())
+                                    norm_curr = " ".join(c_ft.strip().lower().split())
+                                    if norm_curr == norm_prior:
+                                        reconcile_noop_count += 1
+                                        continue
+                                    superseded_fact_id = prior_fact.episode_id
+                                    merged_ft = ConceptAbstractionConsolidator.merge_fact_sentences(
+                                        prior_fact.content_text, c_ft
+                                    )
+                                    prev_cues = prior_fact.cue_anchors or list(
+                                        prior_fact.metadata.get("cue_anchors") or []
+                                    )
+                                    merged_cues = list(
+                                        dict.fromkeys([*prev_cues, *merged_cues])
+                                    )[:6]
+                                    prev_srcs = list(prior_fact.metadata.get("source_episode_ids") or [])
+                                    src_eids = list(dict.fromkeys([*prev_srcs, *src_eids]))
+                                    prev_pids = list(prior_fact.metadata.get("parent_segment_ids") or [])
+                                    if (
+                                        isinstance(prior_fact.metadata.get("parent_segment_id"), str)
+                                        and prior_fact.metadata["parent_segment_id"] not in prev_pids
+                                    ):
+                                        prev_pids.append(prior_fact.metadata["parent_segment_id"])
+                                    merged_pids = list(dict.fromkeys([*prev_pids, *merged_pids]))
+
+                                    prior_fact.metadata["reconciled_status"] = "SUPERSEDED"
+                                    if superseded_fact_id in batch_episode_by_id:
+                                        batch_episode_by_id[superseded_fact_id].metadata[
+                                            "reconciled_status"
+                                        ] = "SUPERSEDED"
+                                    else:
+                                        pending_reconciliation_patches.append(
+                                            {
+                                                "episode_id": superseded_fact_id,
+                                                "action": "UPDATE",
+                                                "status": "SUPERSEDED",
+                                                "expires_at": None,
+                                                "unlink_cues": True,
+                                            }
+                                        )
+                                    pending_revisions.append(
+                                        MemoryRevisionRecord(
+                                            tenant_id=ctx.tenant_id,
+                                            app_name=ctx.app_name,
+                                            user_id=ctx.user_id,
+                                            memory_id=superseded_fact_id,
+                                            action="CONSOLIDATE_CONCEPT",
+                                            previous_content=prior_fact.content_text,
+                                            new_content=merged_ft,
+                                            reason=f"Consolidated evolving concept '{c_idx}' across sessions",
+                                            actor="concept_abstraction_consolidator",
+                                        )
+                                    )
+                                    self.observability.inc("concepts_consolidated")
+
+                            prepared_facts.append(
+                                (
+                                    src_eids,
+                                    merged_pids,
+                                    first_turn_idx,
+                                    c_idx,
+                                    merged_ft,
+                                    merged_cues,
+                                    superseded_fact_id,
+                                )
+                            )
+
+                        if prepared_facts:
+                            fact_vecs = await asyncio.gather(
+                                *[
+                                    self.embedder.embed(f"{c_idx}: {m_ft}")
+                                    for (_se, _pids, _tidx, c_idx, m_ft, _mc, _sup) in prepared_facts
+                                ]
+                            )
+                            for (
+                                src_eids,
+                                merged_pids,
+                                first_turn_idx,
+                                c_idx,
+                                m_ft,
+                                m_cues,
+                                sup_id,
+                            ), f_vec in zip(prepared_facts, fact_vecs):
+                                f_meta: dict[str, Any] = {
+                                    **(custom_metadata or {}),
+                                    "is_atomic_fact": True,
+                                    "source_episode_ids": src_eids,
+                                    "session_turn_index": first_turn_idx,
+                                    "primary_abstraction": c_idx,
+                                    "cue_anchors": m_cues,
+                                }
+                                if merged_pids:
+                                    f_meta["parent_segment_id"] = merged_pids[-1]
+                                    f_meta["parent_segment_ids"] = merged_pids
+                                if sup_id:
+                                    f_meta["consolidated_from_episode_id"] = sup_id
+                                fact_ep = EpisodicRecord(
                                     tenant_id=ctx.tenant_id,
                                     app_name=ctx.app_name,
                                     user_id=ctx.user_id,
-                                    memory_id=fact_ep.episode_id,
-                                    action="ADD",
-                                    new_content=c_ft,
-                                    reason="Distilled decontextualized atomic fact from conversation segment",
-                                    actor="atomic_fact_distiller",
+                                    session_id=session_id or "default_session",
+                                    namespace=ctx.app_private_namespace,
+                                    author="atomic_fact",
+                                    content_text=m_ft,
+                                    primary_abstraction=c_idx,
+                                    cue_anchors=m_cues,
+                                    embedding=f_vec,
+                                    metadata=f_meta,
                                 )
-                            )
-                            atomic_facts_count += 1
+                                episodic_records.append(fact_ep)
+                                batch_episode_by_id[fact_ep.episode_id] = fact_ep
+                                if reconciliation_pool is not None:
+                                    reconciliation_pool.append(
+                                        fact_ep.model_copy(update={"metadata": dict(fact_ep.metadata)})
+                                    )
+                                pending_revisions.append(
+                                    MemoryRevisionRecord(
+                                        tenant_id=ctx.tenant_id,
+                                        app_name=ctx.app_name,
+                                        user_id=ctx.user_id,
+                                        memory_id=fact_ep.episode_id,
+                                        action="ADD",
+                                        new_content=m_ft,
+                                        reason="Distilled decontextualized atomic fact from conversation segment",
+                                        actor="atomic_fact_distiller",
+                                    )
+                                )
+                                atomic_facts_count += 1
 
-        # 2. Hot-Path Mode vs. Sleep-Time Deferred Mode
+        # 2. Hot-Path Mode vs. Sleep-Time Deferred Mode & ExtractionProfile Routing
         vertex_upserts: list[GraphVertexUpsert] = []
         edge_mutations: list[GraphEdgeMutation] = []
 
-        if sanitized_transcript and not should_defer:
+        if eff_profile == ExtractionProfile.ROLLING_SUMMARY and sanitized_transcript:
+            eff_sid = session_id or "default_session"
+            summary_snippet = " | ".join(sanitized_transcript)[:900]
+            rolling_text = f"[ROLLING_SESSION_SUMMARY ({eff_sid})]: {summary_snippet}"
+            rolling_vec = await self.embedder.embed(rolling_text)
+            rolling_abs, rolling_cues = HarmonicDistiller.distill(rolling_text)
+            rolling_ep = EpisodicRecord(
+                tenant_id=ctx.tenant_id,
+                app_name=ctx.app_name,
+                user_id=ctx.user_id,
+                session_id=eff_sid,
+                namespace=ctx.app_private_namespace,
+                author="rolling_summarizer",
+                content_text=rolling_text,
+                primary_abstraction=rolling_abs,
+                cue_anchors=rolling_cues,
+                embedding=rolling_vec,
+                metadata={
+                    **(custom_metadata or {}),
+                    "is_summary": True,
+                    "is_rolling_summary": True,
+                    "extraction_profile": eff_profile.value,
+                    "primary_abstraction": rolling_abs,
+                    "cue_anchors": rolling_cues,
+                },
+            )
+            episodic_records.append(rolling_ep)
+
+        if sanitized_transcript and not should_defer and eff_profile not in (
+            ExtractionProfile.DISCRETE_FACTS,
+            ExtractionProfile.ROLLING_SUMMARY,
+        ):
             vertex_upserts, edge_mutations = await self._extract_entities_and_edges(
                 ctx=ctx,
                 sanitized_transcript=sanitized_transcript,
                 source_ep_id=episodic_records[-1].episode_id,
                 target_episodes=episodic_records,
+                extraction_profile=eff_profile,
             )
 
         # 3. Build Transactional Outbox Operation for Graph Store
@@ -1124,6 +1467,11 @@ class CompositeMemoryService(BaseMemoryService):
             await self.process_outbox_batch(batch_size=10)
         elif outbox_op is not None:
             self.background_tasks.notify_outbox()
+        await self.semantic_cache.bump_mutation_watermark(
+            ctx.tenant_id,
+            user_id=ctx.user_id,
+            entity_names=[v.canonical_name for v in vertex_upserts],
+        )
         self.background_tasks.notify_write_activity(ingested_turn_count)
 
     async def _build_episode_cue_anchor_records(
@@ -1477,9 +1825,18 @@ class CompositeMemoryService(BaseMemoryService):
         decompose_query: bool = False,
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
+        max_hydration_tokens: int | None = None,
         hydrate_session_window: bool = False,
         chronological_order: bool = False,
+        topics: Sequence[str] | None = None,
+        entities: Sequence[str] | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        session_id: str | None = None,
+        recency_weight: float | None = None,
+        recency_half_life_days: float | None = None,
         policy_llm_fn: Any = None,
+        grpo_controller: Any = None,
         query_decomposer_llm_fn: Any = None,
         relevance_filter_llm_fn: Any = None,
     ) -> SearchMemoryResponse:
@@ -1495,9 +1852,18 @@ class CompositeMemoryService(BaseMemoryService):
             decompose_query=decompose_query,
             enable_relevance_filter=enable_relevance_filter,
             hydrate_parent_segments=hydrate_parent_segments,
+            max_hydration_tokens=max_hydration_tokens,
             hydrate_session_window=hydrate_session_window,
             chronological_order=chronological_order,
+            topics=topics,
+            entities=entities,
+            created_after=created_after,
+            created_before=created_before,
+            session_id=session_id,
+            recency_weight=recency_weight,
+            recency_half_life_days=recency_half_life_days,
             policy_llm_fn=policy_llm_fn,
+            grpo_controller=grpo_controller,
             query_decomposer_llm_fn=query_decomposer_llm_fn,
             relevance_filter_llm_fn=relevance_filter_llm_fn,
         )
@@ -1517,9 +1883,18 @@ class CompositeMemoryService(BaseMemoryService):
         decompose_query: bool = False,
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
+        max_hydration_tokens: int | None = None,
         hydrate_session_window: bool = False,
         chronological_order: bool = False,
+        topics: Sequence[str] | None = None,
+        entities: Sequence[str] | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        session_id: str | None = None,
+        recency_weight: float | None = None,
+        recency_half_life_days: float | None = None,
         policy_llm_fn: Any = None,
+        grpo_controller: Any = None,
         query_decomposer_llm_fn: Any = None,
         relevance_filter_llm_fn: Any = None,
     ) -> tuple[SearchMemoryResponse, list[PolicyRetrievalStep]]:
@@ -1536,13 +1911,23 @@ class CompositeMemoryService(BaseMemoryService):
         eff_decomposer_llm_fn = query_decomposer_llm_fn or self.query_decomposer_llm_fn
         eff_filter_llm_fn = relevance_filter_llm_fn or self.relevance_filter_llm_fn
 
-        # 1. Dual-Fidelity Episodic Retrieval (Single-Pass Weighted RRF OR Iterative Policy)
-        if strategy == RetrievalStrategy.ITERATIVE_POLICY:
+        # 1. Dual-Fidelity Episodic Retrieval (Single-Pass Weighted RRF OR Iterative / GRPO Policy)
+        if strategy in (RetrievalStrategy.ITERATIVE_POLICY, RetrievalStrategy.GRPO_POLICY):
+            eff_grpo = None
+            if strategy == RetrievalStrategy.GRPO_POLICY:
+                eff_grpo = grpo_controller or self.grpo_controller
+                if eff_grpo is None:
+                    from .grpo_policy import GRPORetrievalController
+
+                    if self.grpo_controller is None:
+                        self.grpo_controller = GRPORetrievalController()
+                    eff_grpo = self.grpo_controller
             policy_retriever = IterativePolicyRetriever(
                 seed_store=self.episodic_store,  # type: ignore[arg-type]
                 embedder=self.embedder,
                 max_steps=max_policy_steps,
-                policy_llm_fn=eff_policy_llm_fn,
+                policy_llm_fn=eff_policy_llm_fn if eff_grpo is None else None,
+                grpo_controller=eff_grpo,
             )
             (seeds, matched_playbooks), (episodes, retrieval_trace) = await asyncio.gather(
                 asyncio.gather(
@@ -1557,6 +1942,8 @@ class CompositeMemoryService(BaseMemoryService):
                     decompose_query=decompose_query,
                     enable_relevance_filter=enable_relevance_filter,
                     hydrate_parent_segments=hydrate_parent_segments,
+                    max_hydration_tokens=max_hydration_tokens,
+                    collapse_covered_children=hydrate_parent_segments,
                     hydrate_session_window=hydrate_session_window,
                     chronological_order=chronological_order,
                     query_decomposer_llm_fn=eff_decomposer_llm_fn,
@@ -1607,15 +1994,17 @@ class CompositeMemoryService(BaseMemoryService):
                 )
 
             if plan is not None and (plan.is_compound or len(plan.sub_queries) > 1 or plan.exact_phrases):
+                has_struct_filter = bool(topics or entities or created_after or created_before or session_id)
                 ep_coro = HarmonicWeightedRRF.retrieve_multi_query(
                     ctx=ctx,
                     seed_store=self.episodic_store,
                     embedder=self.embedder,
                     plan=plan,
                     query_mode=q_mode,
-                    limit=6,
+                    limit=20 if has_struct_filter else 6,
                 )
             else:
+                has_struct_filter = bool(topics or entities or created_after or created_before or session_id)
                 ep_coro = HarmonicWeightedRRF.retrieve_episodes(
                     ctx=ctx,
                     seed_store=self.episodic_store,
@@ -1623,7 +2012,7 @@ class CompositeMemoryService(BaseMemoryService):
                     query_text=query,
                     query_embedding=q_vec,
                     query_mode=q_mode,
-                    limit=5,
+                    limit=20 if has_struct_filter else 5,
                 )
 
             seeds, episodes, matched_playbooks = await asyncio.gather(
@@ -1649,7 +2038,13 @@ class CompositeMemoryService(BaseMemoryService):
                 expander = HarmonicFrontierExpander(
                     seed_store=self.episodic_store, embedder=self.embedder
                 )
-                episodes, parent_ids = await expander.hydrate_parent_segments(ctx, episodes)
+                episodes, parent_ids = await expander.hydrate_parent_segments(
+                    ctx,
+                    episodes,
+                    query=query,
+                    max_hydration_tokens=max_hydration_tokens,
+                    collapse_covered_children=True,
+                )
                 if parent_ids:
                     retrieval_trace.append(
                         PolicyRetrievalStep(
@@ -1728,8 +2123,45 @@ class CompositeMemoryService(BaseMemoryService):
                 for s in seeds
             ]
 
-        # Filter out TTL-expired or superseded episodes before serialization
-        now_iso = datetime.now(timezone.utc).isoformat()
+        # Filter out TTL-expired or superseded episodes, apply structured metadata/date/entity filters,
+        # and blend exponential recency-decay scoring before token-budgeted serialization.
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        norm_topics = [t.strip().lower() for t in (topics or []) if t and t.strip()]
+        norm_entities = [e.strip().lower() for e in (entities or []) if e and e.strip()]
+
+        def _parse_iso_bound(val: str | None) -> datetime | None:
+            if not val or not val.strip():
+                return None
+            raw_v = val.strip()
+            if raw_v.endswith("Z"):
+                raw_v = raw_v[:-1] + "+00:00"
+            dt_v = datetime.fromisoformat(raw_v)
+            return dt_v if dt_v.tzinfo is not None else dt_v.replace(tzinfo=timezone.utc)
+
+        dt_after = _parse_iso_bound(created_after)
+        dt_before = _parse_iso_bound(created_before)
+
+        if norm_entities or dt_after or dt_before:
+            filtered_facts: list[GraphFactReadResult] = []
+            for gf in graph_facts:
+                if norm_entities:
+                    hay_f = f"{gf.source_name} {gf.target_name} {gf.fact_summary}".lower()
+                    if not any(ne in hay_f for ne in norm_entities):
+                        continue
+                if (dt_after or dt_before) and gf.t_valid not in ("SEED_CACHE", ""):
+                    try:
+                        gf_dt = _parse_iso_bound(gf.t_valid)
+                    except ValueError:
+                        gf_dt = None
+                    if gf_dt is not None:
+                        if dt_after and gf_dt < dt_after:
+                            continue
+                        if dt_before and gf_dt > dt_before:
+                            continue
+                filtered_facts.append(gf)
+            graph_facts = filtered_facts
+
         active_episodes: list[EpisodicRecord] = []
         for ep in episodes:
             if ep.metadata.get("reconciled_status") == "SUPERSEDED":
@@ -1737,7 +2169,65 @@ class CompositeMemoryService(BaseMemoryService):
             exp_ts = ep.expires_at or ep.metadata.get("expires_at")
             if exp_ts and str(exp_ts) <= now_iso:
                 continue
+            if session_id and ep.session_id != session_id:
+                continue
+            ep_dt = (
+                ep.created_at
+                if ep.created_at.tzinfo is not None
+                else ep.created_at.replace(tzinfo=timezone.utc)
+            )
+            if dt_after and ep_dt < dt_after:
+                continue
+            if dt_before and ep_dt > dt_before:
+                continue
+            if norm_topics:
+                meta_topics = [str(t).lower() for t in (ep.metadata.get("topics") or [])]
+                cues_low = " ".join(ep.cue_anchors).lower()
+                hay_t = f"{' '.join(meta_topics)} {cues_low} {ep.primary_abstraction.lower()} {ep.content_text.lower()}"
+                if not any(nt in hay_t for nt in norm_topics):
+                    continue
+            if norm_entities:
+                meta_ents = [str(e).lower() for e in (ep.metadata.get("entities") or [])]
+                cues_low = " ".join(ep.cue_anchors).lower()
+                hay_e = f"{' '.join(meta_ents)} {cues_low} {ep.content_text.lower()}"
+                if not any(ne in hay_e for ne in norm_entities):
+                    continue
             active_episodes.append(ep)
+
+        eff_recency_w = (
+            float(recency_weight)
+            if recency_weight is not None
+            else (
+                ctx.tbox.retention_policy.recency_boost_weight
+                if ctx.tbox.retention_policy.enable_recency_decay and recency_half_life_days is not None
+                else 0.0
+            )
+        )
+        if recency_weight is not None and eff_recency_w > 0.0:
+            eff_hl = (
+                float(recency_half_life_days)
+                if recency_half_life_days is not None
+                else ctx.tbox.retention_policy.decay_half_life_days
+            )
+            scored_eps: list[tuple[float, int, EpisodicRecord]] = []
+            for rank_idx, ep in enumerate(active_episodes):
+                base_sem = ep.score if ep.score > 0.0 else max(0.15, 1.0 - (rank_idx * 0.1))
+                if ep.metadata.get("pinned_cognitive"):
+                    rec_factor = 1.0
+                else:
+                    ep_dt = (
+                        ep.created_at
+                        if ep.created_at.tzinfo is not None
+                        else ep.created_at.replace(tzinfo=timezone.utc)
+                    )
+                    age_days = max(0.0, (now_dt - ep_dt).total_seconds() / 86400.0)
+                    rec_factor = math.exp(-math.log(2.0) * age_days / max(0.001, eff_hl))
+                blended = (base_sem * (1.0 - eff_recency_w)) + (rec_factor * eff_recency_w)
+                ep.score = round(blended, 4)
+                scored_eps.append((blended, -rank_idx, ep))
+            if not chronological_order:
+                scored_eps.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                active_episodes = [item[2] for item in scored_eps]
 
         # 3. Token-Budgeted Serialization
         graph_block, bounded_episodes = TokenBudgetSerializer.serialize(
@@ -2118,6 +2608,9 @@ class CompositeMemoryService(BaseMemoryService):
                         ctx.tenant_id,
                         user_id,
                     )
+        await self.session_store.purge_user_sessions(ctx.tenant_id, "*", user_id)
+        await self.semantic_cache.invalidate_scope(ctx.tenant_id, user_id=user_id)
+        self._recent_content_hashes.pop((ctx.tenant_id, ctx.app_name, user_id), None)
         return purged_episode_ids
 
     async def run_memory_maintenance(
@@ -3748,6 +4241,7 @@ class CompositeMemoryService(BaseMemoryService):
             actor=actor,
         )
         await self._persist_revision(rev)
+        await self.semantic_cache.bump_mutation_watermark(tenant_id, user_id=user_id)
         self.observability.inc("manual_deletes")
         return {"status": "deleted", "episode_id": episode_id, "revision": rev.model_dump()}
 
@@ -4105,6 +4599,7 @@ class CompositeMemoryService(BaseMemoryService):
                     )
             if self.memory_revisions:
                 await self._persist_revision(self.memory_revisions[-1])
+        await self.semantic_cache.bump_mutation_watermark(blk.tenant_id, user_id=user_id)
         return blk
 
     # ========================================================================
@@ -4130,6 +4625,7 @@ class CompositeMemoryService(BaseMemoryService):
                 "seed_store_adapter": type(self.episodic_store).__name__,
                 "graph_adapter": type(self.graph).__name__,
                 "playbook_adapter": type(self.playbook_adapter).__name__,
+                "session_adapter": type(self.session_store).__name__,
                 "embedding_adapter": type(self.embedder).__name__,
                 "extractor_adapter": type(self.extractor).__name__,
                 "split_episodic_and_semantic": self.episodic_store is not self.semantic_store,
@@ -4756,12 +5252,649 @@ class CompositeMemoryService(BaseMemoryService):
             actor=actor,
         )
         await self._persist_revision(rev)
+        await self.semantic_cache.bump_mutation_watermark(
+            tenant_id, entity_names=[source_name, target_name]
+        )
         return {
             "status": "invalidated",
             "invalidated_count": invalidated_count,
             "invalidated_at_iso": inv_ts,
             "revision": rev.model_dump(),
         }
+
+    # ========================================================================
+    # ACTIVE SESSION MANAGEMENT, COMPACTION, SEMANTIC CACHE, ROUTER & PROMPT HYDRATION
+    # ========================================================================
+    async def create_managed_session(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        state: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        ttl_seconds: int | None = None,
+    ) -> ManagedSessionRecord:
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        persisted_user_state = await self.session_store.get_user_state(
+            tenant_id, clean_app, user_id
+        )
+        merged_state: dict[str, Any] = {
+            f"user:{k}": v for k, v in persisted_user_state.items()
+        }
+        user_patch: dict[str, Any] = {}
+        for k, v in (state or {}).items():
+            merged_state[k] = v
+            if k.startswith("user:"):
+                user_patch[k[5:]] = v
+        if user_patch:
+            await self.session_store.upsert_user_state(
+                tenant_id, clean_app, user_id, user_patch
+            )
+        now = time.time()
+        rec = ManagedSessionRecord(
+            session_id=session_id or f"sess_{uuid.uuid4().hex[:14]}",
+            tenant_id=tenant_id,
+            app_name=clean_app,
+            user_id=user_id,
+            state=merged_state,
+            events=[],
+            created_at=now,
+            last_update_time=now,
+        )
+        return await self.session_store.upsert_session(
+            tenant_id, rec, ttl_seconds=ttl_seconds
+        )
+
+    async def get_managed_session(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+    ) -> ManagedSessionRecord | None:
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        return await self.session_store.get_session(
+            tenant_id, clean_app, user_id, session_id
+        )
+
+    async def list_managed_sessions(
+        self,
+        *,
+        app_name: str,
+        user_id: str | None = None,
+    ) -> list[ManagedSessionRecord]:
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        principal = get_current_principal()
+        sessions = await self.session_store.list_sessions(
+            tenant_id, clean_app, user_id=user_id
+        )
+        if principal is not None and principal.allowed_users is not None:
+            sessions = [s for s in sessions if s.user_id in principal.allowed_users]
+        return sessions
+
+    async def get_managed_user_state(
+        self, *, app_name: str, user_id: str
+    ) -> dict[str, Any]:
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        return await self.session_store.get_user_state(tenant_id, clean_app, user_id)
+
+    async def upsert_managed_user_state(
+        self, *, app_name: str, user_id: str, state_patch: dict[str, Any]
+    ) -> dict[str, Any]:
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        return await self.session_store.upsert_user_state(
+            tenant_id, clean_app, user_id, state_patch
+        )
+
+    @staticmethod
+    def _build_rolling_window_summary(
+        existing_summary: str, turns_to_compact: Sequence[ActiveSessionTurn], max_chars: int = 1200
+    ) -> str:
+        lines: list[str] = []
+        if existing_summary.strip():
+            lines.append(existing_summary.strip())
+        for t in turns_to_compact:
+            clean_txt = " ".join(PIIScrubber.scrub(t.text).split())
+            if clean_txt:
+                lines.append(f"{t.author}: {clean_txt[:220]}")
+        joined = " | ".join(lines)
+        if len(joined) > max_chars:
+            joined = "..." + joined[-(max_chars - 3) :]
+        return joined
+
+    async def append_managed_session_turn(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        turn: ActiveSessionTurn,
+        state_update: dict[str, Any] | None = None,
+        max_verbatim_events: int = 12,
+        max_window_tokens: int = 2400,
+        auto_consolidate_every_n: int = 4,
+        consolidate_in_background: bool = False,
+        ttl_seconds: int | None = None,
+        summarizer_llm_fn: Any = None,
+        max_cas_retries: int = 128,
+    ) -> ManagedSessionRecord:
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        scope_lock_key = (tenant_id, clean_app, user_id, session_id)
+        if len(self._session_write_locks) > 4096 and scope_lock_key not in self._session_write_locks:
+            unlocked = [k for k, lk in self._session_write_locks.items() if not lk.locked()]
+            for k in unlocked[:2048]:
+                self._session_write_locks.pop(k, None)
+        in_proc_lock = self._session_write_locks.setdefault(scope_lock_key, asyncio.Lock())
+
+        clean_turn = turn.model_copy(update={"text": PIIScrubber.scrub(turn.text)})
+        combined_delta = {**clean_turn.state_delta, **(state_update or {})}
+        user_patch: dict[str, Any] = {
+            k[5:]: v
+            for k, v in combined_delta.items()
+            if not k.startswith("temp:") and k.startswith("user:")
+        }
+        if user_patch:
+            await self.session_store.upsert_user_state(
+                tenant_id, clean_app, user_id, user_patch
+            )
+
+        saved: ManagedSessionRecord | None = None
+        delta_turns_to_promote: list[ActiveSessionTurn] = []
+        compacted_this_write = False
+
+        async with in_proc_lock:
+            for attempt in range(max(1, max_cas_retries)):
+                rec = await self.session_store.get_session(
+                    tenant_id, clean_app, user_id, session_id
+                )
+                if rec is None:
+                    persisted_user_state = await self.session_store.get_user_state(
+                        tenant_id, clean_app, user_id
+                    )
+                    now_init = time.time()
+                    rec = ManagedSessionRecord(
+                        session_id=session_id,
+                        tenant_id=tenant_id,
+                        app_name=clean_app,
+                        user_id=user_id,
+                        state={f"user:{k}": v for k, v in persisted_user_state.items()},
+                        events=[],
+                        revision=0,
+                        created_at=now_init,
+                        last_update_time=now_init,
+                    )
+                base_rev = rec.revision
+                rec.events.append(clean_turn)
+                rec.last_update_time = time.time()
+                for k, v in combined_delta.items():
+                    if not k.startswith("temp:"):
+                        rec.state[k] = v
+
+                compacted_this_write = False
+                uncompacted = rec.events[rec.compacted_event_count :]
+                est_window_tokens = sum(max(1, len(t.text) // 4) for t in uncompacted)
+                if (
+                    max_verbatim_events > 0
+                    and len(uncompacted) > max_verbatim_events
+                ) or (
+                    max_window_tokens > 0
+                    and est_window_tokens > max_window_tokens
+                    and len(uncompacted) > 2
+                ):
+                    keep_count = max(2, min(max_verbatim_events, len(uncompacted) // 2))
+                    cut_idx = len(rec.events) - keep_count
+                    if cut_idx > rec.compacted_event_count:
+                        newly_compacted = rec.events[rec.compacted_event_count : cut_idx]
+                        if summarizer_llm_fn is not None:
+                            prompt = (
+                                "Update the concise factual rolling session summary with these turns:\n"
+                                f"Existing summary: {rec.rolling_summary or '(none)'}\n"
+                                + "\n".join(f"{t.author}: {t.text}" for t in newly_compacted)
+                            )
+                            rec.rolling_summary = PIIScrubber.scrub(
+                                str(await summarizer_llm_fn(prompt)).strip()
+                            )[:1500]
+                        else:
+                            rec.rolling_summary = self._build_rolling_window_summary(
+                                rec.rolling_summary, newly_compacted
+                            )
+                        rec.compacted_event_count = cut_idx
+                        compacted_this_write = True
+
+                delta_turns_to_promote = []
+                unconsolidated = len(rec.events) - rec.consolidated_event_count
+                if auto_consolidate_every_n > 0 and unconsolidated >= auto_consolidate_every_n:
+                    delta_turns_to_promote = list(rec.events[rec.consolidated_event_count :])
+                    rec.consolidated_event_count = len(rec.events)
+
+                try:
+                    saved = await self.session_store.upsert_session(
+                        tenant_id,
+                        rec,
+                        ttl_seconds=ttl_seconds,
+                        expected_revision=base_rev,
+                    )
+                    break
+                except StaleSessionRevisionError:
+                    self.observability.inc("session_cas_retries")
+                    if attempt + 1 >= max_cas_retries:
+                        raise
+                    import random as _random
+
+                    await asyncio.sleep(_random.uniform(0.001, min(0.04, 0.0015 * (attempt + 1))))
+
+        assert saved is not None
+        if compacted_this_write:
+            self.observability.inc("session_windows_compacted")
+
+        # Promote claimed delta turns AFTER winning the CAS commit so concurrent retries never double-promote!
+        if delta_turns_to_promote:
+            adk_events = [
+                Event(
+                    author=dt.author,
+                    content=types.Content(
+                        role=dt.role or "user",
+                        parts=[types.Part.from_text(text=dt.text)],
+                    ),
+                )
+                for dt in delta_turns_to_promote
+                if dt.text.strip()
+            ]
+            if adk_events:
+                if consolidate_in_background:
+                    await self.enqueue_events_to_memory(
+                        app_name=f"{tenant_id}:{clean_app}",
+                        user_id=user_id,
+                        events=adk_events,
+                        session_id=session_id,
+                    )
+                else:
+                    await self.add_events_to_memory(
+                        app_name=f"{tenant_id}:{clean_app}",
+                        user_id=user_id,
+                        events=adk_events,
+                        session_id=session_id,
+                    )
+                self.observability.inc("session_auto_consolidations")
+
+        return saved
+
+    async def consolidate_managed_session(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        background: bool = False,
+        max_cas_retries: int = 64,
+    ) -> dict[str, Any]:
+        """Flushes any remaining unconsolidated session turns into 4-Tier Long-Term Memory using CAS watermark claiming."""
+        import random as _random
+
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        scope_lock_key = (tenant_id, clean_app, user_id, session_id)
+        in_proc_lock = self._session_write_locks.setdefault(scope_lock_key, asyncio.Lock())
+
+        delta_turns: list[ActiveSessionTurn] = []
+        claimed_watermark = 0
+        async with in_proc_lock:
+            for attempt in range(max(1, max_cas_retries)):
+                rec = await self.session_store.get_session(
+                    tenant_id, clean_app, user_id, session_id
+                )
+                if rec is None:
+                    raise ValueError(f"Session '{session_id}' not found for user '{user_id}'")
+                delta_turns = list(rec.events[rec.consolidated_event_count :])
+                claimed_watermark = len(rec.events)
+                if not delta_turns:
+                    break
+                base_rev = rec.revision
+                rec.consolidated_event_count = claimed_watermark
+                try:
+                    await self.session_store.upsert_session(
+                        tenant_id, rec, expected_revision=base_rev
+                    )
+                    break
+                except StaleSessionRevisionError:
+                    self.observability.inc("session_cas_retries")
+                    if attempt + 1 >= max_cas_retries:
+                        raise
+                    await asyncio.sleep(_random.uniform(0.001, min(0.04, 0.0015 * (attempt + 1))))
+
+        adk_events = [
+            Event(
+                author=dt.author,
+                content=types.Content(
+                    role=dt.role or "user",
+                    parts=[types.Part.from_text(text=dt.text)],
+                ),
+            )
+            for dt in delta_turns
+            if dt.text.strip()
+        ]
+        task_id: str | None = None
+        if adk_events:
+            if background:
+                bg_rec = await self.enqueue_events_to_memory(
+                    app_name=f"{tenant_id}:{clean_app}",
+                    user_id=user_id,
+                    events=adk_events,
+                    session_id=session_id,
+                )
+                task_id = bg_rec.task_id
+            else:
+                await self.add_events_to_memory(
+                    app_name=f"{tenant_id}:{clean_app}",
+                    user_id=user_id,
+                    events=adk_events,
+                    session_id=session_id,
+                )
+            self.observability.inc("session_auto_consolidations")
+        return {
+            "session_id": session_id,
+            "promoted_events": len(adk_events),
+            "consolidated_event_count": claimed_watermark,
+            "background": background,
+            "task_id": task_id,
+        }
+
+    async def delete_managed_session(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        consolidate_before_delete: bool = True,
+    ) -> bool:
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        if consolidate_before_delete:
+            existing = await self.session_store.get_session(
+                tenant_id, clean_app, user_id, session_id
+            )
+            if existing is not None and len(existing.events) > existing.consolidated_event_count:
+                await self.consolidate_managed_session(
+                    app_name=f"{tenant_id}:{clean_app}",
+                    user_id=user_id,
+                    session_id=session_id,
+                )
+        return await self.session_store.delete_session(
+            tenant_id, clean_app, user_id, session_id
+        )
+
+    async def register_intent_route(
+        self,
+        *,
+        app_name: str,
+        intent_name: str,
+        utterances: list[str],
+        target_handler: str,
+        min_similarity: float = 0.72,
+        metadata: dict[str, Any] | None = None,
+    ) -> IntentRouteSpec:
+        tenant_id, clean_app = self._split_tenant_app(app_name)
+        spec = IntentRouteSpec(
+            tenant_id=tenant_id,
+            app_name=clean_app,
+            intent_name=intent_name,
+            utterances=utterances,
+            target_handler=target_handler,
+            min_similarity=min_similarity,
+            metadata=dict(metadata or {}),
+        )
+        return await self.intent_router.register_route(spec)
+
+    async def store_semantic_cache(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        query: str,
+        response_text: str,
+        referenced_entities: Sequence[str] = (),
+        ttl_seconds: int | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> SemanticCacheEntry:
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        return await self.semantic_cache.store(
+            tenant_id=tenant_id,
+            app_name=clean_app,
+            user_id=user_id,
+            query=query,
+            response_text=response_text,
+            referenced_entities=referenced_entities,
+            ttl_seconds=ttl_seconds,
+            metadata=metadata,
+        )
+
+    async def lookup_semantic_cache(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        query: str,
+        similarity_threshold: float | None = None,
+    ) -> dict[str, Any]:
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        hit, sim, stale_evicted = await self.semantic_cache.lookup(
+            tenant_id=tenant_id,
+            app_name=clean_app,
+            user_id=user_id,
+            query=query,
+            similarity_threshold=similarity_threshold,
+        )
+        return {
+            "hit": hit is not None,
+            "similarity": sim,
+            "stale_evicted": stale_evicted,
+            "entry": hit.model_dump() if hit is not None else None,
+        }
+
+    async def invalidate_semantic_cache(
+        self,
+        *,
+        app_name: str,
+        user_id: str | None = None,
+        entity_names: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        evicted = await self.semantic_cache.invalidate_scope(
+            tenant_id,
+            app_name=clean_app,
+            user_id=user_id,
+            entity_names=entity_names,
+        )
+        return {"status": "invalidated", "evicted_entries": evicted}
+
+    async def classify_intent_and_cache(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        query: str,
+        check_cache: bool = True,
+        playbook_threshold: float = 0.65,
+        cache_threshold: float | None = None,
+    ) -> IntentRouteDecision:
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
+        return await self.intent_router.classify(
+            tenant_id=ctx.tenant_id,
+            app_name=ctx.app_name,
+            user_id=user_id,
+            read_namespaces=ctx.read_namespaces,
+            query=query,
+            playbook_adapter=self.playbook_adapter,
+            check_cache=check_cache,
+            playbook_threshold=playbook_threshold,
+            cache_threshold=cache_threshold,
+        )
+
+    async def hydrate_session_prompt(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        query: str,
+        session_id: str | None = None,
+        max_tokens: int = 2000,
+        max_recent_turns: int = 8,
+        base_system_prompt: str = "You are a helpful enterprise assistant grounded in verified memory.",
+        check_semantic_cache: bool = True,
+        retrieval_strategy: RetrievalStrategy | str = RetrievalStrategy.HARMONIC_RRF,
+        topics: Sequence[str] | None = None,
+        entities: Sequence[str] | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        recency_weight: float | None = None,
+    ) -> HydratedPromptResponse:
+        """
+        Single-Call Token-Budgeted Prompt Hydration (`/v1/memory/prompt`):
+        Packs all 5 context layers under a deterministic `max_tokens` budget (~4 chars/token)
+        and propagates an explicit `truncated` flag when budget limits are reached:
+          1. Core Working Memory Blocks (`[WORKING_MEMORY_BLOCKS]`)
+          2. Matched Procedural Playbooks (`[MATCHED_PROCEDURAL_PLAYBOOKS]`)
+          3. Active Bi-Temporal Knowledge Graph & User-Global Preferences (`[COMPOSITE_MEMORY_CONTEXT]`)
+          4. Dual-Fidelity + Recency-Weighted Episodic Context (`[RECALLED_EPISODES]`)
+          5. Rolling Session Summary + Active Verbatim Session Window (`messages`)
+        """
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        route_dec = await self.classify_intent_and_cache(
+            app_name=f"{tenant_id}:{clean_app}",
+            user_id=user_id,
+            query=query,
+            check_cache=check_semantic_cache,
+        )
+
+        search_resp = await self.search_memory(
+            app_name=f"{tenant_id}:{clean_app}",
+            user_id=user_id,
+            query=query,
+            retrieval_strategy=retrieval_strategy,
+            topics=topics,
+            entities=entities,
+            created_after=created_after,
+            created_before=created_before,
+            recency_weight=recency_weight,
+        )
+
+        session_rec: ManagedSessionRecord | None = None
+        if session_id:
+            session_rec = await self.session_store.get_session(
+                tenant_id, clean_app, user_id, session_id
+            )
+
+        max_chars = max(256, max_tokens * 4)
+        used_chars = len(base_system_prompt) + len(query)
+        truncated = False
+        layers_included: list[str] = []
+        sys_sections: list[str] = [base_system_prompt.strip()]
+
+        # Reserve ~35% of budget for active session conversation turns when a session exists
+        ltm_char_budget = int(max_chars * 0.68) if session_rec and session_rec.events else max_chars
+
+        ep_snippets: list[str] = []
+        for m in search_resp.memories:
+            author = getattr(m, "author", None) or "memory"
+            txt = ""
+            if getattr(m, "content", None) and getattr(m.content, "parts", None):
+                txt = "\n".join(p.text for p in m.content.parts if getattr(p, "text", None))
+            if not txt.strip():
+                continue
+            if author == "working_memory_blocks":
+                layer_name = "working_memory_blocks"
+                block_txt = txt
+            elif author == "platform_playbook_cache":
+                layer_name = "procedural_playbooks"
+                block_txt = txt
+            elif author == "platform_knowledge_graph":
+                layer_name = "bitemporal_knowledge_graph"
+                block_txt = txt
+            else:
+                ep_snippets.append(f"- ({author}): {txt}")
+                continue
+
+            if used_chars + len(block_txt) + 2 <= ltm_char_budget:
+                sys_sections.append(block_txt)
+                used_chars += len(block_txt) + 2
+                if layer_name not in layers_included:
+                    layers_included.append(layer_name)
+            else:
+                rem = ltm_char_budget - used_chars
+                if rem > 100:
+                    sys_sections.append(block_txt[:rem] + "...[truncated]")
+                    used_chars += rem
+                    if layer_name not in layers_included:
+                        layers_included.append(layer_name)
+                truncated = True
+
+        if ep_snippets:
+            ep_block = "[RECALLED_EPISODES]\n" + "\n".join(ep_snippets)
+            if used_chars + len(ep_block) + 2 <= ltm_char_budget:
+                sys_sections.append(ep_block)
+                used_chars += len(ep_block) + 2
+                layers_included.append("episodic_memories")
+            else:
+                rem = ltm_char_budget - used_chars
+                if rem > 80:
+                    sys_sections.append(ep_block[:rem] + "...[truncated]")
+                    used_chars += rem
+                    layers_included.append("episodic_memories")
+                truncated = True
+
+        if session_rec and session_rec.rolling_summary.strip():
+            sum_sec = f"[ACTIVE_SESSION_ROLLING_SUMMARY]\n{session_rec.rolling_summary.strip()}"
+            if used_chars + len(sum_sec) + 2 <= max_chars:
+                sys_sections.append(sum_sec)
+                used_chars += len(sum_sec) + 2
+                layers_included.append("rolling_session_summary")
+            else:
+                truncated = True
+
+        messages: list[dict[str, str]] = []
+        if session_rec and session_rec.events:
+            active_turns = session_rec.events[session_rec.compacted_event_count :]
+            if max_recent_turns > 0 and len(active_turns) > max_recent_turns:
+                active_turns = active_turns[-max_recent_turns:]
+                truncated = True
+            kept_turn_msgs: list[dict[str, str]] = []
+            # Walk newest-first so most recent verbatim turns always fit under budget
+            for t in reversed(active_turns):
+                role_norm = (
+                    "assistant"
+                    if t.author.lower() in ("agent", "assistant", "model", "ai")
+                    or t.role.lower() in ("assistant", "model", "ai")
+                    else "user"
+                )
+                if used_chars + len(t.text) <= max_chars:
+                    kept_turn_msgs.append({"role": role_norm, "content": t.text})
+                    used_chars += len(t.text)
+                else:
+                    truncated = True
+                    break
+            if kept_turn_msgs:
+                kept_turn_msgs.reverse()
+                messages.extend(kept_turn_msgs)
+                layers_included.append("active_session_window")
+
+        messages.append({"role": "user", "content": query})
+        system_instruction = "\n\n".join(sys_sections)
+        est_tokens = max(1, (len(system_instruction) + sum(len(m["content"]) for m in messages)) // 4)
+
+        return HydratedPromptResponse(
+            tenant_id=tenant_id,
+            app_name=clean_app,
+            user_id=user_id,
+            session_id=session_id,
+            query=query,
+            system_instruction=system_instruction,
+            messages=messages,
+            estimated_tokens=est_tokens,
+            token_budget=max_tokens,
+            truncated=truncated,
+            layers_included=layers_included,
+            cache_hit=route_dec.cache_hit,
+            route_decision=route_dec,
+        )
 
     async def list_playbooks(
         self, app_name: str, user_id: str = "inspector"

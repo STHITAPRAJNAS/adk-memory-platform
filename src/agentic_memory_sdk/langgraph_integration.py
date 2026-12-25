@@ -8,13 +8,14 @@ from typing import Any, Callable, Iterable, Sequence
 import uuid
 
 from .adk_integration import RemoteCompositeMemoryService
-from .models import ExtractionMode, ReasoningTraceStep
+from .models import ActiveSessionTurn, ExtractionMode, ManagedSessionRecord, ReasoningTraceStep
 from .service import CompositeMemoryService, Event, types
 
 MemoryServiceLike = CompositeMemoryService | RemoteCompositeMemoryService
 
-# Optional LangGraph BaseStore & Item imports (graceful fallback when langgraph is not installed)
+# Optional LangGraph BaseStore, Item & InMemorySaver imports (graceful fallback when langgraph is not installed)
 try:
+    from langgraph.checkpoint.memory import InMemorySaver as _LGInMemorySaver  # type: ignore
     from langgraph.store.base import BaseStore as _LGStoreBase  # type: ignore
     from langgraph.store.base import GetOp, Item, ListNamespacesOp, PutOp, SearchItem, SearchOp  # type: ignore
 
@@ -24,6 +25,14 @@ except ImportError:
 
     class _LGStoreBase:  # type: ignore
         pass
+
+    class _LGInMemorySaver:  # type: ignore
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.storage: dict[str, Any] = {}
+            self.writes: dict[Any, Any] = {}
+            self.blobs: dict[Any, Any] = {}
+            self.transcripts: dict[Any, Any] = {}
+            self.transcript_entries: dict[Any, Any] = {}
 
     @dataclass
     class Item:  # type: ignore
@@ -263,6 +272,13 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
         )
 
         if query:
+            topics_f = filter.get("topics") if filter else None
+            entities_f = filter.get("entities") if filter else None
+            created_after_f = filter.get("created_after") if filter else None
+            created_before_f = filter.get("created_before") if filter else None
+            session_id_f = filter.get("session_id") if filter else None
+            recency_w_f = filter.get("recency_weight") if filter else None
+            recency_hl_f = filter.get("recency_half_life_days") if filter else None
             resp = await self.memory_service.search_memory(
                 app_name=app_name,
                 user_id=user_id,
@@ -270,6 +286,13 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
                 as_of_iso=as_of_iso,
                 max_hops=max_hops,
                 retrieval_strategy=strategy,
+                topics=topics_f,
+                entities=entities_f,
+                created_after=created_after_f,
+                created_before=created_before_f,
+                session_id=session_id_f,
+                recency_weight=recency_w_f,
+                recency_half_life_days=recency_hl_f,
             )
             now_dt = datetime.now(timezone.utc)
             results: list[SearchItem] = []
@@ -1124,6 +1147,23 @@ def get_langgraph_memory_tools(
         )
         return rec.model_dump()
 
+    async def hydrate_memory_prompt(
+        query: str,
+        session_id: str | None = None,
+        max_tokens: int = 2000,
+        app_name: str = default_app_name,
+        user_id: str = default_user_id,
+    ) -> dict[str, Any]:
+        """Hydrate a single-call token-budgeted 5-layer prompt (Working Blocks + Playbooks + Bi-Temporal Graph + Recency Episodes + Rolling Session)."""
+        res = await getattr(memory_service, "hydrate_session_prompt")(
+            app_name=app_name,
+            user_id=user_id,
+            query=query,
+            session_id=session_id,
+            max_tokens=max_tokens,
+        )
+        return res if isinstance(res, dict) else res.model_dump()
+
     return [
         _wrap_langchain_tool(
             recall_memory_context,
@@ -1164,6 +1204,11 @@ def get_langgraph_memory_tools(
             trigger_memory_dream,
             "trigger_memory_dream",
             trigger_memory_dream.__doc__ or "",
+        ),
+        _wrap_langchain_tool(
+            hydrate_memory_prompt,
+            "hydrate_memory_prompt",
+            hydrate_memory_prompt.__doc__ or "",
         ),
     ]
 
@@ -1253,3 +1298,379 @@ class CompositeMemoryChatMessageHistory(_LCChatHistoryBase):
 
     def clear(self) -> None:
         asyncio.run(self.aclear())
+
+
+# =============================================================================
+# 5. Durable Multi-Pod LangGraph Checkpointer (`CompositeLangGraphCheckpointer`)
+# =============================================================================
+
+
+class CompositeLangGraphCheckpointer(_LGInMemorySaver):
+    """
+    Durable Multi-Pod LangGraph `BaseCheckpointSaver` (`create_react_agent(..., checkpointer=..., store=...)`)
+    backed by `CompositeMemoryService` (PostgreSQL RLS / Redis TTL / InMemory) or `RemoteCompositeMemoryService`.
+
+    - Encodes LangGraph `JsonPlusSerializer` typed byte blobs into 100% safe JSON + base64
+      (`ManagedSessionRecord.checkpoint_blob_b64`) with zero `pickle` deserialization surface.
+    - Hydrates thread checkpoints transparently across stateless replicas (`aget_tuple`, `alist`, `aput`, `aput_writes`, `adelete_thread`).
+    - Maintains rolling session summary compaction and automatically promotes delta conversation
+      messages (`channel_values['messages']`) into 4-Tier Long-Term Memory every `consolidate_every_n_messages` turns.
+    """
+
+    def __init__(
+        self,
+        memory_service: MemoryServiceLike,
+        *,
+        default_app_name: str = "default:langgraph_app",
+        default_user_id: str = "default_user",
+        ttl_seconds: int | None = None,
+        max_verbatim_messages: int = 12,
+        consolidate_every_n_messages: int = 4,
+        consolidate_in_background: bool = False,
+        serde: Any = None,
+    ) -> None:
+        if HAS_LANGGRAPH:
+            super().__init__(serde=serde)
+        else:
+            super().__init__()
+        self.memory_service = memory_service
+        self.default_app_name = default_app_name
+        self.default_user_id = default_user_id
+        self.ttl_seconds = ttl_seconds
+        self.max_verbatim_messages = max_verbatim_messages
+        self.consolidate_every_n_messages = consolidate_every_n_messages
+        self.consolidate_in_background = consolidate_in_background
+        self._loaded_threads: set[tuple[str, str, str]] = set()
+        self._thread_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+
+    def _get_thread_lock(self, config: Any) -> asyncio.Lock:
+        scope_key = self._resolve_scope(config)
+        lock = self._thread_locks.get(scope_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._thread_locks[scope_key] = lock
+        return lock
+
+    def _resolve_scope(self, config: Any) -> tuple[str, str, str]:
+        cfg = (config or {}).get("configurable") or {}
+        app_name = str(cfg.get("app_name") or self.default_app_name)
+        user_id = str(cfg.get("user_id") or self.default_user_id)
+        thread_id = str(cfg.get("thread_id") or "default_thread")
+        return app_name, user_id, thread_id
+
+    @staticmethod
+    def _encode_typed_blob(tb: tuple[str, bytes]) -> list[str]:
+        import base64
+
+        return [tb[0], base64.b64encode(tb[1]).decode("ascii")]
+
+    @staticmethod
+    def _decode_typed_blob(arr: Sequence[str]) -> tuple[str, bytes]:
+        import base64
+
+        return (str(arr[0]), base64.b64decode(arr[1].encode("ascii")))
+
+    def _serialize_thread_state(self, thread_id: str) -> str:
+        import base64
+
+        ns_map: dict[str, Any] = {}
+        for ns, cp_dict in (self.storage.get(thread_id) or {}).items():
+            ns_map[ns] = {
+                cp_id: [
+                    self._encode_typed_blob(val[0]),
+                    self._encode_typed_blob(val[1]),
+                    val[2],
+                ]
+                for cp_id, val in cp_dict.items()
+            }
+
+        writes_list: list[Any] = []
+        for (t_id, ns, cp_id), w_dict in self.writes.items():
+            if t_id != thread_id:
+                continue
+            entries = [
+                [
+                    [k[0], k[1]],
+                    [v[0], v[1], self._encode_typed_blob(v[2]), v[3]],
+                ]
+                for k, v in w_dict.items()
+            ]
+            writes_list.append([[t_id, ns, cp_id], entries])
+
+        blobs_list: list[Any] = []
+        for (t_id, ns, chan, ver), tb in self.blobs.items():
+            if t_id != thread_id:
+                continue
+            ver_type = (
+                "int"
+                if isinstance(ver, int)
+                else ("float" if isinstance(ver, float) else "str")
+            )
+            blobs_list.append([[t_id, ns, chan, str(ver), ver_type], self._encode_typed_blob(tb)])
+
+        trans_list: list[Any] = []
+        for (t_id, ns, tr_id), tr_val in getattr(self, "transcripts", {}).items():
+            if t_id == thread_id:
+                trans_list.append([[t_id, ns, tr_id], list(tr_val) if tr_val is not None else None])
+
+        trans_entries_list: list[Any] = []
+        for (t_id, ns, tr_id), seq_map in getattr(self, "transcript_entries", {}).items():
+            if t_id != thread_id:
+                continue
+            seq_items = [
+                [int(seq), [msg_id, self._encode_typed_blob(tb)]]
+                for seq, (msg_id, tb) in seq_map.items()
+            ]
+            trans_entries_list.append([[t_id, ns, tr_id], seq_items])
+
+        raw_json = json.dumps(
+            {
+                "v": 1,
+                "storage": ns_map,
+                "writes": writes_list,
+                "blobs": blobs_list,
+                "transcripts": trans_list,
+                "transcript_entries": trans_entries_list,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return base64.b64encode(raw_json).decode("ascii")
+
+    def _deserialize_thread_state(self, thread_id: str, blob_b64: str) -> None:
+        import base64
+
+        payload = json.loads(base64.b64decode(blob_b64.encode("ascii")).decode("utf-8"))
+        for ns, cp_dict in (payload.get("storage") or {}).items():
+            for cp_id, triple in cp_dict.items():
+                self.storage[thread_id][ns][cp_id] = (
+                    self._decode_typed_blob(triple[0]),
+                    self._decode_typed_blob(triple[1]),
+                    triple[2],
+                )
+        for key_triple, entries in payload.get("writes") or []:
+            w_key = (str(key_triple[0]), str(key_triple[1]), str(key_triple[2]))
+            self.writes[w_key] = {
+                (str(k[0]), int(k[1])): (
+                    str(v[0]),
+                    str(v[1]),
+                    self._decode_typed_blob(v[2]),
+                    str(v[3]),
+                )
+                for k, v in entries
+            }
+        for key_five, tb_arr in payload.get("blobs") or []:
+            v_raw, v_type = key_five[3], key_five[4]
+            ver: str | int | float = (
+                int(v_raw)
+                if v_type == "int"
+                else (float(v_raw) if v_type == "float" else str(v_raw))
+            )
+            b_key = (str(key_five[0]), str(key_five[1]), str(key_five[2]), ver)
+            self.blobs[b_key] = self._decode_typed_blob(tb_arr)
+        if hasattr(self, "transcripts"):
+            for key_tr, tr_val in payload.get("transcripts") or []:
+                tk = (str(key_tr[0]), str(key_tr[1]), str(key_tr[2]))
+                self.transcripts[tk] = (
+                    (str(tr_val[0]), int(tr_val[1])) if tr_val is not None else None
+                )
+        if hasattr(self, "transcript_entries"):
+            for key_tr, seq_items in payload.get("transcript_entries") or []:
+                tk = (str(key_tr[0]), str(key_tr[1]), str(key_tr[2]))
+                self.transcript_entries[tk] = {
+                    int(seq): (str(val[0]), self._decode_typed_blob(val[1]))
+                    for seq, val in seq_items
+                }
+
+    async def _ensure_hydrated(self, config: Any) -> tuple[str, str, str, ManagedSessionRecord | None]:
+        app_name, user_id, thread_id = self._resolve_scope(config)
+        rec = await self.memory_service.get_managed_session(
+            app_name=app_name, user_id=user_id, session_id=thread_id
+        )
+        scope_key = (app_name, user_id, thread_id)
+        if rec is not None and scope_key not in self._loaded_threads:
+            blob = rec.checkpoint_blob_b64 or rec.state.get("_lg_checkpoint_blob_b64")
+            if blob:
+                self._deserialize_thread_state(thread_id, str(blob))
+                self._loaded_threads.add(scope_key)
+        return app_name, user_id, thread_id, rec
+
+    async def _persist_snapshot(
+        self,
+        app_name: str,
+        user_id: str,
+        thread_id: str,
+        existing_rec: ManagedSessionRecord | None,
+        messages: Sequence[Any] = (),
+    ) -> ManagedSessionRecord:
+        if existing_rec is None:
+            rec = await self.memory_service.create_managed_session(
+                app_name=app_name,
+                user_id=user_id,
+                session_id=thread_id,
+                ttl_seconds=self.ttl_seconds,
+            )
+        else:
+            rec = existing_rec
+
+        if messages:
+            extracted_turns: list[ActiveSessionTurn] = []
+            for m in messages:
+                role, txt = _extract_message_role_and_text(m)
+                if not txt.strip():
+                    continue
+                if role in ("tool", "function", "system"):
+                    continue
+                author = "user" if role in ("user", "human") else "agent"
+                extracted_turns.append(
+                    ActiveSessionTurn(
+                        author=author,
+                        role="user" if author == "user" else "assistant",
+                        text=txt,
+                    )
+                )
+            if len(extracted_turns) > len(rec.events):
+                rec.events = extracted_turns
+
+        uncompacted = rec.events[rec.compacted_event_count :]
+        if self.max_verbatim_messages > 0 and len(uncompacted) > self.max_verbatim_messages:
+            keep = max(2, self.max_verbatim_messages // 2)
+            cut = len(rec.events) - keep
+            if cut > rec.compacted_event_count:
+                newly_compacted = rec.events[rec.compacted_event_count : cut]
+                rec.rolling_summary = CompositeMemoryService._build_rolling_window_summary(
+                    rec.rolling_summary, newly_compacted
+                )
+                rec.compacted_event_count = cut
+
+        unconsolidated = len(rec.events) - rec.consolidated_event_count
+        if (
+            self.consolidate_every_n_messages > 0
+            and unconsolidated >= self.consolidate_every_n_messages
+        ):
+            delta = rec.events[rec.consolidated_event_count :]
+            adk_events = [
+                Event(
+                    author=dt.author,
+                    content=types.Content(
+                        role="user", parts=[types.Part.from_text(text=dt.text)]
+                    ),
+                )
+                for dt in delta
+                if dt.text.strip()
+            ]
+            if adk_events:
+                if self.consolidate_in_background and hasattr(
+                    self.memory_service, "enqueue_events_to_memory"
+                ):
+                    await getattr(self.memory_service, "enqueue_events_to_memory")(
+                        app_name=app_name,
+                        user_id=user_id,
+                        events=adk_events,
+                        session_id=thread_id,
+                    )
+                else:
+                    await self.memory_service.add_events_to_memory(
+                        app_name=app_name,
+                        user_id=user_id,
+                        events=adk_events,
+                        session_id=thread_id,
+                    )
+            rec.consolidated_event_count = len(rec.events)
+
+        rec.checkpoint_blob_b64 = self._serialize_thread_state(thread_id)
+        rec.last_update_time = datetime.now(timezone.utc).timestamp()
+
+        if isinstance(self.memory_service, CompositeMemoryService):
+            t_id, clean_app = self.memory_service._split_tenant_app(app_name, user_id=user_id)
+            rec.tenant_id = t_id
+            rec.app_name = clean_app
+            saved = await self.memory_service.session_store.upsert_session(
+                t_id, rec, ttl_seconds=self.ttl_seconds
+            )
+        else:
+            # Remote REST persistence via state_update carrier
+            saved = await self.memory_service.create_managed_session(
+                app_name=app_name,
+                user_id=user_id,
+                session_id=thread_id,
+                state={
+                    **rec.state,
+                    "_lg_checkpoint_blob_b64": rec.checkpoint_blob_b64,
+                },
+                ttl_seconds=self.ttl_seconds,
+            )
+        self._loaded_threads.add((app_name, user_id, thread_id))
+        return saved
+
+    async def aget_tuple(self, config: Any) -> Any:
+        async with self._get_thread_lock(config):
+            await self._ensure_hydrated(config)
+            return await super().aget_tuple(config)
+
+    async def alist(
+        self,
+        config: Any,
+        *,
+        filter: dict[str, Any] | None = None,
+        before: Any = None,
+        limit: int | None = None,
+    ) -> Any:
+        if config is not None:
+            async with self._get_thread_lock(config):
+                await self._ensure_hydrated(config)
+        async for item in super().alist(config, filter=filter, before=before, limit=limit):
+            yield item
+
+    async def aput(
+        self,
+        config: Any,
+        checkpoint: Any,
+        metadata: Any,
+        new_versions: Any,
+    ) -> Any:
+        async with self._get_thread_lock(config):
+            app_name, user_id, thread_id, rec = await self._ensure_hydrated(config)
+            saved_cfg = await super().aput(config, checkpoint, metadata, new_versions)
+            chan_vals = checkpoint.get("channel_values") if isinstance(checkpoint, dict) else {}
+            msgs = list((chan_vals or {}).get("messages") or [])
+            await self._persist_snapshot(app_name, user_id, thread_id, rec, messages=msgs)
+            return saved_cfg
+
+    async def aput_writes(
+        self,
+        config: Any,
+        writes: Sequence[tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
+        async with self._get_thread_lock(config):
+            app_name, user_id, thread_id, rec = await self._ensure_hydrated(config)
+            await super().aput_writes(config, writes, task_id, task_path=task_path)
+            await self._persist_snapshot(app_name, user_id, thread_id, rec)
+
+    async def adelete_thread(self, thread_id: str) -> None:
+        cfg = {"configurable": {"thread_id": thread_id}}
+        async with self._get_thread_lock(cfg):
+            await super().adelete_thread(thread_id)
+            await self.memory_service.delete_managed_session(
+                app_name=self.default_app_name,
+                user_id=self.default_user_id,
+                session_id=thread_id,
+                consolidate_before_delete=True,
+            )
+            self._loaded_threads.discard((self.default_app_name, self.default_user_id, thread_id))
+
+    async def aflush_thread_to_memory(
+        self,
+        thread_id: str,
+        *,
+        app_name: str | None = None,
+        user_id: str | None = None,
+        background: bool = False,
+    ) -> dict[str, Any]:
+        return await self.memory_service.consolidate_managed_session(
+            app_name=app_name or self.default_app_name,
+            user_id=user_id or self.default_user_id,
+            session_id=thread_id,
+            background=background,
+        )

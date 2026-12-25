@@ -1267,7 +1267,13 @@ class PlatformOntologyRegistrar:
         tbox = CompiledTBox(
             governance_tier=manifest.governance_tier,
             extraction_mode=manifest.extraction_mode,
-            allow_emergent_overflow=manifest.allow_emergent_overflow,
+            extraction_profile=manifest.extraction_profile,
+            enable_content_hash_dedup=manifest.enable_content_hash_dedup,
+            allow_emergent_overflow=(
+                False
+                if str(manifest.extraction_profile.value) == "custom_schema"
+                else manifest.allow_emergent_overflow
+            ),
             min_domain_confidence=manifest.min_domain_confidence,
             classes=classes,
             disjoint_classes=disjoint_classes,

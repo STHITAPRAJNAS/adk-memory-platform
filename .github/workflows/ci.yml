@@ -45,8 +45,12 @@ jobs:
           fi
           rm -rf .venv-minimal
 
+      - name: Install CPU PyTorch on Linux
+        if: runner.os == 'Linux'
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+
       - name: Install dependencies
-        run: pip install -e ".[dev,server,ontology]"
+        run: pip install -e ".[dev,server,ontology,adk,langgraph,rl]"
 
       - name: Lint (ruff)
         run: ruff check src/agentic_memory_sdk tests/ examples/ benchmarks/
@@ -73,11 +77,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Start Docker Compose Stack (Postgres pgvector, Neo4j, Redis)
+      - name: Configure vm.max_map_count for OpenSearch 2.18
+        run: sudo sysctl -w vm.max_map_count=262144
+
+      - name: Start Docker Compose Stack (Postgres pgvector, Neo4j, Redis, OpenSearch 2.18)
         run: docker compose up -d --wait
 
       - name: Install dependencies
-        run: pip install -e ".[dev,postgres,neo4j,redis,server,adk,ontology]"
+        run: pip install -e ".[dev,postgres,neo4j,redis,opensearch,server,adk,langgraph,ontology]"
 
       - name: Run Live Docker & Multi-Agent A2A E2E Suite
         run: pytest tests/test_a2a_docker_e2e.py -v
