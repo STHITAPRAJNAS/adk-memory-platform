@@ -339,6 +339,7 @@ class OutboxStatusResponse(BaseModel):
 
 
 class SerializedMemoryItem(BaseModel):
+    id: str | None = None
     author: str
     timestamp: str | None = None
     text: str
@@ -1096,6 +1097,7 @@ def create_memory_platform_app(
                 )
             serialized.append(
                 {
+                    "id": getattr(m, "id", None),
                     "author": getattr(m, "author", "memory"),
                     "timestamp": getattr(m, "timestamp", None),
                     "text": text_val,

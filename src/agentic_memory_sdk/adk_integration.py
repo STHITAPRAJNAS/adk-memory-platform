@@ -371,6 +371,25 @@ class RemoteCompositeMemoryService(BaseMemoryService):
             custom_metadata=custom_metadata,
         )
 
+    async def delete_memory(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        memory_id: str | None = None,
+    ) -> None:
+        """Google ADK 2.x `BaseMemoryService.delete_memory` contract over REST."""
+        if memory_id:
+            await self.delete_user_memory(
+                app_name=app_name,
+                user_id=user_id,
+                episode_id=memory_id,
+                actor="adk_remote_memory_service",
+                reason="Deleted via ADK BaseMemoryService.delete_memory",
+            )
+        else:
+            await self.purge_user_lineage(app_name=app_name, user_id=user_id)
+
     async def search_memory(
         self,
         *,
@@ -435,16 +454,20 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         )
         entries: list[MemoryEntry] = []
         for item in data.get("memories", []):
-            entries.append(
-                MemoryEntry(
-                    author=item.get("author", "memory"),
-                    timestamp=item.get("timestamp"),
-                    content=types.Content(
-                        role="user",
-                        parts=[types.Part.from_text(text=item.get("text", ""))],
-                    ),
-                )
-            )
+            entry_kwargs: dict[str, Any] = {
+                "author": item.get("author", "memory"),
+                "timestamp": item.get("timestamp"),
+                "content": types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=item.get("text", ""))],
+                ),
+            }
+            if item.get("id") and (
+                not hasattr(MemoryEntry, "model_fields")
+                or "id" in getattr(MemoryEntry, "model_fields", {})
+            ):
+                entry_kwargs["id"] = item.get("id")
+            entries.append(MemoryEntry(**entry_kwargs))
         return SearchMemoryResponse(memories=entries), list(data.get("retrieval_trace", []))
 
     async def record_decision_trace(

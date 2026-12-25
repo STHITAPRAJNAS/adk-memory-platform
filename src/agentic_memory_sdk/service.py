@@ -52,6 +52,8 @@ except ImportError:
         content: Any
         author: str | None = None
         timestamp: str | None = None
+        id: str | None = None
+        custom_metadata: dict[str, Any] = field(default_factory=dict)
 
     @dataclass
     class SearchMemoryResponse:  # type: ignore
@@ -1793,18 +1795,46 @@ class CompositeMemoryService(BaseMemoryService):
             )
 
         for ep in bounded_episodes:
-            entries.append(
-                MemoryEntry(
-                    author=ep.author,
-                    timestamp=ep.created_at.isoformat(),
-                    content=types.Content(
-                        role="user",
-                        parts=[types.Part.from_text(text=ep.content_text)],
-                    ),
-                )
-            )
+            entry_kwargs: dict[str, Any] = {
+                "author": ep.author,
+                "timestamp": ep.created_at.isoformat(),
+                "content": types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=ep.content_text)],
+                ),
+            }
+            if hasattr(MemoryEntry, "model_fields") and "id" in getattr(
+                MemoryEntry, "model_fields", {}
+            ):
+                entry_kwargs["id"] = ep.episode_id
+            elif not HAS_ADK:
+                entry_kwargs["id"] = ep.episode_id
+            entries.append(MemoryEntry(**entry_kwargs))
 
         return SearchMemoryResponse(memories=entries), retrieval_trace
+
+    async def delete_memory(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        memory_id: str | None = None,
+    ) -> None:
+        """
+        Google ADK 2.x `BaseMemoryService.delete_memory` contract:
+        Deletes a single episodic memory by `memory_id` (`MemoryEntry.id`), or purges
+        the user's memory lineage when `memory_id` is omitted.
+        """
+        if memory_id:
+            await self.delete_user_memory(
+                app_name=app_name,
+                user_id=user_id,
+                episode_id=memory_id,
+                actor="adk_memory_service",
+                reason="Deleted via ADK BaseMemoryService.delete_memory",
+            )
+        else:
+            await self.purge_user_lineage(app_name=app_name, user_id=user_id)
 
     # ========================================================================
     # PLATFORM EXTENSIONS: Reasoning Traces, Transactional Outbox & GDPR Purge
