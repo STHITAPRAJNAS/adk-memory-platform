@@ -1207,7 +1207,10 @@ class CompositeMemoryService(BaseMemoryService):
                     topical_segments_count = len(parent_segments_to_add)
 
                 if extract_atomic_facts and fact_tasks:
-                    fact_sem = asyncio.Semaphore(4)
+                    distill_conc = max(
+                        1, int(os.environ.get("ADK_FACT_DISTILL_CONCURRENCY", "2"))
+                    )
+                    fact_sem = asyncio.Semaphore(distill_conc)
 
                     async def _distill_one(seg_txt: str):
                         async with fact_sem:
@@ -3903,7 +3906,7 @@ class CompositeMemoryService(BaseMemoryService):
     # COGNITIVE LIFECYCLE, MEMORY REVISIONS, MANUAL EDIT & WORKING BLOCKS
     # ========================================================================
     async def _fetch_user_episodes_for_reconciliation(
-        self, ctx: PlatformTenantContext, limit: int = 50
+        self, ctx: PlatformTenantContext, limit: int = 250
     ) -> list[EpisodicRecord]:
         if hasattr(self.seed_store, "episodes"):
             eps_list: list[EpisodicRecord] = getattr(self.seed_store, "episodes")

@@ -587,7 +587,9 @@ def build_ollama_json_llm_fn(
     think: bool = False,
     http_client: httpx.AsyncClient | None = None,
     timeout_sec: float = 90.0,
-    num_ctx: int = 4096,
+    num_ctx: int = 8192,
+    num_predict: int = 1024,
+    seed: int = 42,
 ):
     """
     Builds an async `Callable[[str], Awaitable[str]]` backed by local Ollama (`qwen3:8b`, etc.)
@@ -601,11 +603,17 @@ def build_ollama_json_llm_fn(
         payload: dict[str, Any] = {
             "model": model,
             "stream": False,
-            "think": think,
             "format": "json",
-            "options": {"temperature": 0.0, "num_ctx": num_ctx},
+            "options": {
+                "temperature": 0.0,
+                "seed": seed,
+                "num_ctx": num_ctx,
+                "num_predict": num_predict,
+            },
             "messages": [{"role": "user", "content": prompt}],
         }
+        if any(tag in model.lower() for tag in ("qwen3", "qwq", "deepseek-r1")):
+            payload["think"] = think
         if http_client is not None:
             resp = await http_client.post(f"{clean_base}/api/chat", json=payload)
         else:

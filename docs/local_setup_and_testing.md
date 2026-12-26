@@ -27,14 +27,14 @@ docker compose ps
 
 ## 2. Running the Test Suites (Unit + Live Docker Multi-Agent A2A)
 
-### A. Standalone Unit & Statistical Suite (29 Tests, No Docker Required)
-Tests all ontology formats (JSON, Pydantic, OWL/SHACL `.ttl`, SQL DDL, Apache Ossie YAML), bi-temporal conflict invalidation, point-in-time historical queries (`as_of_iso`), Two-Bucket overflow quarantine, bottom-up schema evolution, PII/Bearer scrubbing, circuit-breaker degradation, GDPR purge, FastAPI + MCP `2026-07-28` co-hosting, Cloud Auth providers, LLM/Embedding adapters (`qwen3:8b` `<think>` JSON parsing), BYOA/RBAC security hardening, Dual-Fidelity Cue-Anchored Representation & Iterative Policy Retrieval, atomic write rollback + single-fetch batch reconciliation, minimal zero-extra base imports (`pydantic` + `httpx` only), and Wilson/McNemar statistical helpers:
+### A. Standalone Unit & Statistical Suite (37 Tests, No Docker Required)
+Tests all ontology formats (JSON, Pydantic, OWL/SHACL `.ttl`, SQL DDL, Apache Ossie YAML), bi-temporal conflict invalidation, point-in-time historical queries (`as_of_iso`), Two-Bucket overflow quarantine, bottom-up schema evolution, PII/Bearer scrubbing, circuit-breaker degradation, GDPR purge, FastAPI + MCP `2026-07-28` co-hosting, Cloud Auth providers, LLM/Embedding adapters (`qwen3:8b` `<think>` JSON parsing), BYOA/RBAC security hardening, Dual-Fidelity Cue-Anchored Representation & Iterative Policy Retrieval (including chronological multi-hop bridge `RE_QUERY`, `max_segment_chars=3200`, empty-parent starvation windowing, Concept Consolidation, PyTorch `GRPOPolicyNetwork`, 50-pod parallel session CAS, and `FactAwareSemanticCache`), atomic write rollback + single-fetch batch reconciliation, minimal zero-extra base imports (`pydantic` + `httpx` only), and Wilson/McNemar statistical helpers:
 
 ```bash
 uv run --extra dev pytest tests/test_composite_memory_platform.py tests/test_benchmark_stats.py -v
 ```
 
-### B. Live Docker + Split Adapters + Multi-Domain ADK/LangGraph/MCP + Auto-Dreaming End-to-End Suite (7 Tests)
+### B. Live 4-Container Docker + Split Adapters + Multi-Domain ADK/LangGraph/MCP + Auto-Dreaming End-to-End Suite (9 Tests)
 Spins up live `adk-memory-postgres` (`platform_app_user`, `NOBYPASSRLS` + `FORCE ROW LEVEL SECURITY`), `adk-memory-neo4j`, and `adk-memory-redis` connections alongside 3 live Google ADK A2A agents (`platform_concierge`, `sre_specialist`, `crm_specialist`), single-stack Postgres/Redis parity, the 5-agent enterprise maturity benchmark, **Test #4 (`test_live_docker_postgres_rls_neo4j_redis_with_ollama_qwen3`)**, **Test #5 (`test_live_docker_postgres_atomic_rollback_and_single_fetch_batch_reconciliation`)**, **Test #6 (`test_live_docker_enterprise_multi_domain_connected_agents_human_governance_and_openapi`)**, and **Test #7 (`test_live_docker_split_adapters_adk_plugin_langgraph_hooks_mcp_and_auto_dreaming`)** testing independent Episodic (`PostgresEpisodicAdapter`) + Semantic (`RedisSemanticAdapter`) + Graph (`Neo4jGraphAdapter`) adapters, native Google ADK `CompositeMemoryAdkPlugin`, native LangGraph `create_langgraph_model_hooks`, MCP `2026-07-28` background writes, and 7-Stage Auto-Dreaming consolidation:
 
 ```bash

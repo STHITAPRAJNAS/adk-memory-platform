@@ -64,6 +64,7 @@ import uuid
 
 os.environ["MEM0_TELEMETRY"] = "false"
 os.environ["GRAPHITI_TELEMETRY_ENABLED"] = "false"
+os.environ.setdefault("ADK_FACT_DISTILL_CONCURRENCY", "1")
 logging.getLogger("neo4j.notifications").setLevel(logging.ERROR)
 
 import httpx  # noqa: E402
@@ -84,6 +85,7 @@ from agentic_memory_sdk import (  # noqa: E402
     GRPORetrievalController,
     HarmonicDistiller,
     HarmonicQueryMode,
+    HarmonicRelevanceFilter,
     IterativePolicyRetriever,
     Neo4jGraphAdapter,
     PlatformOntologyRegistrar,
@@ -144,6 +146,7 @@ FROZEN_SHOOTOUT_FILES = [
     "src/agentic_memory_sdk/grpo_policy.py",
     "src/agentic_memory_sdk/service.py",
     "src/agentic_memory_sdk/governance.py",
+    "src/agentic_memory_sdk/llm_extractors.py",
     "src/agentic_memory_sdk/adapters/postgres_pgvector.py",
     "src/agentic_memory_sdk/adapters/session_stores.py",
     "benchmarks/competitor_shootout.py",
@@ -222,7 +225,7 @@ async def _ollama_chat(
     prompt: str,
     *,
     json_mode: bool = False,
-    num_ctx: int = 8192,
+    num_ctx: int = 12288,
     num_predict: int = 384,
     keep_alive: str | int = "15m",
 ) -> str:
@@ -1236,7 +1239,9 @@ class AcmPostgresCompetitor:
                 model="qwen3:8b",
                 base_url=self.ollama_url,
                 think=False,
-                timeout_sec=120.0,
+                timeout_sec=150.0,
+                num_ctx=12288,
+                num_predict=1024,
             )
             if self.dual_layer
             else None
@@ -1331,9 +1336,9 @@ class AcmPostgresCompetitor:
         self,
         user_id: str,
         query: str,
-        top_k: int = 10,
-        max_hydration_tokens: int = 900,
-        max_chars: int = 6400,
+        top_k: int = 15,
+        max_hydration_tokens: int = 2800,
+        max_chars: int = 12800,
     ) -> RetrievalOutput:
         assert self.store is not None
         t0 = time.perf_counter()
@@ -1342,7 +1347,7 @@ class AcmPostgresCompetitor:
             policy = IterativePolicyRetriever(
                 seed_store=self.store,
                 embedder=self.embedder,
-                max_steps=3,
+                max_steps=4,
                 grpo_controller=self.grpo_ctrl if self.dual_layer else None,
             )
             eps, _trace = await policy.retrieve(
@@ -1350,26 +1355,47 @@ class AcmPostgresCompetitor:
                 query=query,
                 query_mode=HarmonicQueryMode.BOTH,
                 top_k=top_k,
+                decompose_query=True,
                 hydrate_session_window=True,
                 hydrate_parent_segments=self.dual_layer,
-                max_parent_segments=6,
+                max_parent_segments=10,
                 max_hydration_tokens=max_hydration_tokens if self.dual_layer else None,
                 collapse_covered_children=self.dual_layer,
-                chronological_order=True,
+                chronological_order=False,
             )
             dt_ms = (time.perf_counter() - t0) * 1000.0
-            lines: list[str] = []
+            # Select top-scoring retrieved memories within `max_chars` FIRST (never clipping newest chronological updates),
+            # then order selected memories chronologically for clear temporal reasoning!
+            selected_eps: list[Any] = []
             used_chars = 0
             for ep in eps:
                 s_date = str(ep.metadata.get("session_date") or "")
                 if ep.metadata.get("is_parent_segment") or ep.metadata.get("is_atomic_fact"):
+                    cand_line = f"[{s_date}] {ep.content_text}" if s_date else ep.content_text
+                else:
+                    cand_line = (
+                        f"[{s_date}] {ep.author}: {ep.content_text}"
+                        if s_date
+                        else f"{ep.author}: {ep.content_text}"
+                    )
+                if used_chars + len(cand_line) > max_chars and selected_eps:
+                    continue
+                selected_eps.append(ep)
+                used_chars += len(cand_line) + 1
+
+            ordered_eps = HarmonicRelevanceFilter.sort_chronologically(selected_eps)
+            lines: list[str] = []
+            for ep in ordered_eps:
+                s_date = str(ep.metadata.get("session_date") or "")
+                if ep.metadata.get("is_parent_segment") or ep.metadata.get("is_atomic_fact"):
                     line = f"[{s_date}] {ep.content_text}" if s_date else ep.content_text
                 else:
-                    line = f"[{s_date}] {ep.author}: {ep.content_text}" if s_date else f"{ep.author}: {ep.content_text}"
-                if used_chars + len(line) > max_chars and lines:
-                    break
+                    line = (
+                        f"[{s_date}] {ep.author}: {ep.content_text}"
+                        if s_date
+                        else f"{ep.author}: {ep.content_text}"
+                    )
                 lines.append(line)
-                used_chars += len(line) + 1
             ctx_blob = "\n".join(lines)
             return RetrievalOutput(
                 context_text=ctx_blob,
@@ -1447,7 +1473,12 @@ async def run_locomo_shootout(
     )
 
     run_tag = re.sub(r"[^a-zA-Z0-9_]", "_", args.run_name)[:18]
-    mem0_comp = Mem0PgVectorCompetitor(args.ollama_url, f"mem0_loc_{run_tag}")
+    ext_tag = (
+        re.sub(r"[^a-zA-Z0-9_]", "_", args.reuse_ingested_tag)[:18]
+        if getattr(args, "reuse_ingested_tag", "")
+        else run_tag
+    )
+    mem0_comp = Mem0PgVectorCompetitor(args.ollama_url, f"mem0_loc_{ext_tag}")
     langmem_comp = LangMemCompetitor(args.ollama_url)
     graphiti_comp = ZepGraphitiCompetitor(args.ollama_url)
     await graphiti_comp.init_indices()
@@ -1513,6 +1544,7 @@ async def run_locomo_shootout(
                     continue
 
                 uid = f"loc_c{c_idx}_{run_tag}"
+                ext_uid = f"loc_c{c_idx}_{ext_tag}"
                 flat_rows: list[tuple[list[float], str]] = []
                 if "flat_rag" in needed_arms:
                     flat_t0 = time.perf_counter()
@@ -1550,11 +1582,31 @@ async def run_locomo_shootout(
                     print(f"  -> acm_grpo_dual: {st.wall_ms/1000:.1f}s | llm_calls={st.llm_calls} | items={st.stored_items}", flush=True)
 
                 if "mem0_v2" in needed_arms:
-                    print(f"[LoCoMo conv {c_idx}] Ingesting mem0_v2 ({len(sessions)} sessions)...", flush=True)
-                    mem0_comp.reset_user(uid)
-                    st = await mem0_comp.ingest_sessions(uid, sessions, window_turns=24)
-                    ingest_summary.setdefault("mem0_v2", {})[f"c{c_idx}"] = st.__dict__
-                    print(f"  -> mem0_v2: {st.wall_ms/1000:.1f}s | llm_calls={st.llm_calls} | items={st.stored_items} | errs={st.ingest_errors}", flush=True)
+                    existing_m0 = (
+                        len(
+                            (
+                                (
+                                    await asyncio.to_thread(
+                                        mem0_comp.mem.get_all,
+                                        filters={"user_id": ext_uid},
+                                        top_k=50,
+                                    )
+                                )
+                                or {}
+                            ).get("results")
+                            or []
+                        )
+                        if ext_tag != run_tag
+                        else 0
+                    )
+                    if existing_m0 > 0 and f"c{c_idx}" in ingest_summary.get("mem0_v2", {}):
+                        print(f"[LoCoMo conv {c_idx}] Reusing live PG mem0_v2 store ({ext_uid}, >={existing_m0} items)", flush=True)
+                    else:
+                        print(f"[LoCoMo conv {c_idx}] Ingesting mem0_v2 ({len(sessions)} sessions)...", flush=True)
+                        mem0_comp.reset_user(ext_uid)
+                        st = await mem0_comp.ingest_sessions(ext_uid, sessions, window_turns=24)
+                        ingest_summary.setdefault("mem0_v2", {})[f"c{c_idx}"] = st.__dict__
+                        print(f"  -> mem0_v2: {st.wall_ms/1000:.1f}s | llm_calls={st.llm_calls} | items={st.stored_items} | errs={st.ingest_errors}", flush=True)
 
                 if "langmem" in needed_arms:
                     print(f"[LoCoMo conv {c_idx}] Ingesting langmem ({len(sessions)} sessions)...", flush=True)
@@ -1564,20 +1616,38 @@ async def run_locomo_shootout(
                     print(f"  -> langmem: {st.wall_ms/1000:.1f}s | llm_calls={st.llm_calls} | items={st.stored_items} | errs={st.ingest_errors}", flush=True)
 
                 if "zep_graphiti" in needed_arms:
-                    print(f"[LoCoMo conv {c_idx}] Ingesting zep_graphiti ({len(sessions)} sessions)...", flush=True)
-                    await graphiti_comp.purge_group(uid)
-                    st = await graphiti_comp.ingest_sessions(uid, sessions, window_turns=24)
-                    ingest_summary.setdefault("zep_graphiti", {})[f"c{c_idx}"] = st.__dict__
-                    print(f"  -> zep_graphiti: {st.wall_ms/1000:.1f}s | llm_calls={st.llm_calls} | items={st.stored_items} | errs={st.ingest_errors}", flush=True)
+                    gr_cnt = 0
+                    if ext_tag != run_tag:
+                        gr_rows, _, _ = await graphiti_comp.driver.client.execute_query(
+                            "MATCH (n) WHERE n.group_id = $gid RETURN count(n) AS cnt",
+                            gid=ext_uid,
+                        )
+                        gr_cnt = int(gr_rows[0]["cnt"]) if gr_rows else 0
+                    if gr_cnt > 0 and f"c{c_idx}" in ingest_summary.get("zep_graphiti", {}):
+                        print(f"[LoCoMo conv {c_idx}] Reusing live Neo4j zep_graphiti store ({ext_uid}, {gr_cnt} nodes)", flush=True)
+                    else:
+                        print(f"[LoCoMo conv {c_idx}] Ingesting zep_graphiti ({len(sessions)} sessions)...", flush=True)
+                        await graphiti_comp.purge_group(ext_uid)
+                        st = await graphiti_comp.ingest_sessions(ext_uid, sessions, window_turns=24)
+                        ingest_summary.setdefault("zep_graphiti", {})[f"c{c_idx}"] = st.__dict__
+                        print(f"  -> zep_graphiti: {st.wall_ms/1000:.1f}s | llm_calls={st.llm_calls} | items={st.stored_items} | errs={st.ingest_errors}", flush=True)
 
                 if "microsoft_memora" in needed_arms:
-                    print(f"[LoCoMo conv {c_idx}] Ingesting microsoft_memora ({len(sessions)} sessions)...", flush=True)
-                    memora_comp.reset_user(uid)
-                    st = await memora_comp.ingest_sessions(
-                        uid, sessions, use_llm_segmentation=True, window_turns=12
+                    mm_cnt = (
+                        int(memora_comp._get_client(ext_uid).count())
+                        if ext_tag != run_tag
+                        else 0
                     )
-                    ingest_summary.setdefault("microsoft_memora", {})[f"c{c_idx}"] = st.__dict__
-                    print(f"  -> microsoft_memora: {st.wall_ms/1000:.1f}s | llm_calls={st.llm_calls} | items={st.stored_items} | errs={st.ingest_errors}", flush=True)
+                    if mm_cnt > 0 and f"c{c_idx}" in ingest_summary.get("microsoft_memora", {}):
+                        print(f"[LoCoMo conv {c_idx}] Reusing live ChromaDB microsoft_memora store ({ext_uid}, {mm_cnt} items)", flush=True)
+                    else:
+                        print(f"[LoCoMo conv {c_idx}] Ingesting microsoft_memora ({len(sessions)} sessions)...", flush=True)
+                        memora_comp.reset_user(ext_uid)
+                        st = await memora_comp.ingest_sessions(
+                            ext_uid, sessions, use_llm_segmentation=True, window_turns=12
+                        )
+                        ingest_summary.setdefault("microsoft_memora", {})[f"c{c_idx}"] = st.__dict__
+                        print(f"  -> microsoft_memora: {st.wall_ms/1000:.1f}s | llm_calls={st.llm_calls} | items={st.stored_items} | errs={st.ingest_errors}", flush=True)
 
                 ingest_path.write_text(json.dumps(ingest_summary, indent=2), encoding="utf-8")
 
@@ -1601,29 +1671,47 @@ async def run_locomo_shootout(
                                     key=lambda x: x[0],
                                     reverse=True,
                                 )[: args.top_k]
-                                ctx_blob = "\n".join(line for _, line in scored)
+                                ctx_lines: list[str] = []
+                                used_c = 0
+                                for _, rline in scored:
+                                    if used_c + len(rline) > args.max_chars and ctx_lines:
+                                        break
+                                    ctx_lines.append(rline)
+                                    used_c += len(rline) + 1
+                                ctx_blob = "\n".join(ctx_lines)
                                 ret_out = RetrievalOutput(
                                     context_text=ctx_blob,
-                                    item_count=len(scored),
+                                    item_count=len(ctx_lines),
                                     prompt_tokens_est=max(1, len(ctx_blob) // 4),
                                     retrieval_ms=(time.perf_counter() - rt0) * 1000.0,
                                 )
                             elif arm == "mem0_v2":
-                                ret_out = await mem0_comp.retrieve(uid, q_txt, top_k=args.top_k)
+                                ret_out = await mem0_comp.retrieve(
+                                    ext_uid, q_txt, top_k=args.top_k, max_chars=args.max_chars
+                                )
                             elif arm == "langmem":
-                                ret_out = await langmem_comp.retrieve(uid, q_txt, top_k=args.top_k)
+                                ret_out = await langmem_comp.retrieve(
+                                    uid, q_txt, top_k=args.top_k, max_chars=args.max_chars
+                                )
                             elif arm == "zep_graphiti":
-                                ret_out = await graphiti_comp.retrieve(uid, q_txt, top_k=args.top_k)
+                                ret_out = await graphiti_comp.retrieve(
+                                    ext_uid, q_txt, top_k=args.top_k, max_chars=args.max_chars
+                                )
                             elif arm == "microsoft_memora":
-                                ret_out = await memora_comp.retrieve(uid, q_txt, top_k=args.top_k)
+                                ret_out = await memora_comp.retrieve(
+                                    ext_uid, q_txt, top_k=args.top_k, max_chars=args.max_chars
+                                )
                             elif arm == "acm_zero_llm":
-                                ret_out = await acm_zero.retrieve(uid, q_txt, top_k=args.top_k)
+                                ret_out = await acm_zero.retrieve(
+                                    uid, q_txt, top_k=args.top_k, max_chars=args.max_chars
+                                )
                             elif arm == "acm_grpo_dual":
                                 ret_out = await acm_grpo.retrieve(
                                     uid,
                                     q_txt,
                                     top_k=args.top_k,
                                     max_hydration_tokens=args.max_hydration_tokens,
+                                    max_chars=args.max_chars,
                                 )
                             else:
                                 raise ValueError(f"Unknown arm: {arm}")
@@ -1638,7 +1726,7 @@ async def run_locomo_shootout(
                                 args.answer_model,
                                 full_prompt,
                                 json_mode=False,
-                                num_ctx=8192,
+                                num_ctx=12288,
                                 num_predict=260,
                             )
                             pred = parse_final_answer(raw_ans) if raw_ans else ""
@@ -1874,10 +1962,17 @@ async def run_longmemeval_shootout(
                                 key=lambda x: x[0],
                                 reverse=True,
                             )[: args.top_k]
-                            ctx_blob = "\n".join(line for _, line in scored)
+                            ctx_lines = []
+                            used_c = 0
+                            for _, rline in scored:
+                                if used_c + len(rline) > args.max_chars and ctx_lines:
+                                    break
+                                ctx_lines.append(rline)
+                                used_c += len(rline) + 1
+                            ctx_blob = "\n".join(ctx_lines)
                             ret_out = RetrievalOutput(
                                 context_text=ctx_blob,
-                                item_count=len(scored),
+                                item_count=len(ctx_lines),
                                 prompt_tokens_est=max(1, len(ctx_blob) // 4),
                                 retrieval_ms=(time.perf_counter() - rt0) * 1000.0,
                             )
@@ -1885,19 +1980,25 @@ async def run_longmemeval_shootout(
                             mem0_comp.reset_user(uid)
                             st = await mem0_comp.ingest_sessions(uid, sessions, window_turns=6)
                             _accumulate_ingest(ingest_agg[arm], st)
-                            ret_out = await mem0_comp.retrieve(uid, q_txt, top_k=args.top_k)
+                            ret_out = await mem0_comp.retrieve(
+                                uid, q_txt, top_k=args.top_k, max_chars=args.max_chars
+                            )
                             mem0_comp.reset_user(uid)
                         elif arm == "langmem":
                             await langmem_comp.reset_user(uid)
                             st = await langmem_comp.ingest_sessions(uid, sessions, window_turns=6)
                             _accumulate_ingest(ingest_agg[arm], st)
-                            ret_out = await langmem_comp.retrieve(uid, q_txt, top_k=args.top_k)
+                            ret_out = await langmem_comp.retrieve(
+                                uid, q_txt, top_k=args.top_k, max_chars=args.max_chars
+                            )
                             await langmem_comp.reset_user(uid)
                         elif arm == "zep_graphiti":
                             await graphiti_comp.purge_group(uid)
                             st = await graphiti_comp.ingest_sessions(uid, sessions, window_turns=6)
                             _accumulate_ingest(ingest_agg[arm], st)
-                            ret_out = await graphiti_comp.retrieve(uid, q_txt, top_k=args.top_k)
+                            ret_out = await graphiti_comp.retrieve(
+                                uid, q_txt, top_k=args.top_k, max_chars=args.max_chars
+                            )
                             await graphiti_comp.purge_group(uid)
                         elif arm == "microsoft_memora":
                             memora_comp.reset_user(uid)
@@ -1905,13 +2006,17 @@ async def run_longmemeval_shootout(
                                 uid, sessions, use_llm_segmentation=False, window_turns=6
                             )
                             _accumulate_ingest(ingest_agg[arm], st)
-                            ret_out = await memora_comp.retrieve(uid, q_txt, top_k=args.top_k)
+                            ret_out = await memora_comp.retrieve(
+                                uid, q_txt, top_k=args.top_k, max_chars=args.max_chars
+                            )
                             memora_comp.reset_user(uid)
                         elif arm == "acm_zero_llm":
                             await acm_zero.purge_user(uid)
                             st = await acm_zero.ingest_sessions(uid, sessions)
                             _accumulate_ingest(ingest_agg[arm], st)
-                            ret_out = await acm_zero.retrieve(uid, q_txt, top_k=args.top_k)
+                            ret_out = await acm_zero.retrieve(
+                                uid, q_txt, top_k=args.top_k, max_chars=args.max_chars
+                            )
                             await acm_zero.purge_user(uid)
                         elif arm == "acm_grpo_dual":
                             await acm_grpo.purge_user(uid)
@@ -1922,6 +2027,7 @@ async def run_longmemeval_shootout(
                                 q_txt,
                                 top_k=args.top_k,
                                 max_hydration_tokens=args.max_hydration_tokens,
+                                max_chars=args.max_chars,
                             )
                             await acm_grpo.purge_user(uid)
                         else:
@@ -1938,7 +2044,7 @@ async def run_longmemeval_shootout(
                             args.answer_model,
                             full_prompt,
                             json_mode=False,
-                            num_ctx=8192,
+                            num_ctx=12288,
                             num_predict=384,
                         )
                         pred = parse_final_answer(raw_ans) if raw_ans else ""
@@ -2664,6 +2770,7 @@ async def async_main(args: argparse.Namespace) -> None:
             "locomo_conversations": args.locomo_conversations,
             "longmemeval_per_bucket": args.longmemeval_per_bucket,
             "top_k": args.top_k,
+            "max_chars": args.max_chars,
             "max_hydration_tokens": args.max_hydration_tokens,
             "answer_model": args.answer_model,
             "judge_model": args.judge_model,
@@ -2740,9 +2847,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--locomo-conversations", default="2")
     p.add_argument("--limit-sessions", type=int, default=0)
     p.add_argument("--limit-questions", type=int, default=0)
-    p.add_argument("--longmemeval-per-bucket", type=int, default=5)
-    p.add_argument("--top-k", type=int, default=10)
-    p.add_argument("--max-hydration-tokens", type=int, default=900)
+    p.add_argument("--longmemeval-per-bucket", type=int, default=3)
+    p.add_argument("--top-k", type=int, default=15)
+    p.add_argument("--max-chars", type=int, default=12800)
+    p.add_argument("--max-hydration-tokens", type=int, default=2800)
     p.add_argument(
         "--grpo-checkpoint", default="benchmarks/models/grpo_locomo_c0_c1.pt"
     )
@@ -2753,6 +2861,11 @@ def parse_args() -> argparse.Namespace:
         "--memora-repo",
         default=os.environ.get("MEMORA_REPO_PATH", "../Memora"),
         help="Path to cloned https://github.com/microsoft/Memora repository",
+    )
+    p.add_argument(
+        "--reuse-ingested-tag",
+        default="",
+        help="Optional prior run tag whose populated PG/Neo4j/ChromaDB competitor collections can be queried directly",
     )
     return p.parse_args()
 

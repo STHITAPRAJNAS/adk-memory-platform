@@ -109,8 +109,9 @@ Either enable the **built-in multi-replica-safe Sleep-Time Maintenance Worker** 
   - Use `retrieval_strategy="iterative_policy"` when queries require cross-session cue expansion (`EXPAND`) or indirect/relative pointer dereferencing like *"ORD-99002 uses the same customs agency as ORD-88410"* (`RE_QUERY`), using either the built-in zero-LLM policy or a local/cloud LLM (`build_ollama_json_llm_fn(model="qwen3:8b")`).
 - **Compound Prompts & Noise Filtering**:
   - Enable `decompose_query=True` and `enable_relevance_filter=True` for multi-part user prompts to run parallel Cross-Query Weighted RRF and drop `score == 1` off-topic hits while keeping `p:PolicyGuardrail` rules pinned.
-- **Multi-Topic Chats & Operational Runbooks**:
-  - Pass `segment_topically=True` when ingesting multi-turn batches and `hydrate_parent_segments=True` at recall when agents need the surrounding dialogue segment.
+- **Multi-Topic Chats, Long Essays & Operational Runbooks (`max_hydration_tokens` Sizing Rule)**:
+  - Pass `segment_topically=True` when ingesting multi-turn batches (`TopicalConversationSegmenter` automatically caps oversized essay turns at `max_segment_chars=3200`) and `hydrate_parent_segments=True` at recall when agents need the surrounding dialogue segment.
+  - **Sizing `max_hydration_tokens` ([benchmarks_competitors.md](./benchmarks_competitors.md)):** Set **`max_hydration_tokens=900`** for short casual dialogue turns (`<60` words/turn, e.g., `LoCoMo`, where compact hydration reaches **`74.09%`** by suppressing adjacent distractor dates and false-premise noise), and set **`max_hydration_tokens=2800`** for multi-paragraph documents, long essays, or 2–3 hop conflict streams (where generous hydration + zero-LLM chronological bridge `RE_QUERY` lifts **`LongMemEval` to `85.71%` (`#1`)** and **`MemoryAgentBench` `Conflict_Resolution` to `87.00%` (`#1`, `70.00%` Multi-Hop)** with `0` query-time LLM calls).
   - Use `service.ingest_document()` (`POST /v1/memory/documents` / MCP `ingest_document`) to ingest Markdown, HTML, CSV, JSON, YAML, `.docx`, `.pptx`, `.xlsx`, or `.pdf` manuals directly into hierarchical Harmonic Memories + Tier-3 Procedural Playbooks.
 
 ---

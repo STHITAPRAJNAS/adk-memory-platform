@@ -6087,6 +6087,148 @@ async def test_concept_consolidation_selective_hydration_and_pytorch_grpo_policy
     assert any(s.action == "STOP" for s in direct_trace)
 
 
+@pytest.mark.asyncio
+async def test_multihop_bridge_requery_windowed_parent_hydration_and_max_segment_chars():
+    """
+    Adversarial verification of:
+      1. `TopicalConversationSegmenter.segment_turns(..., max_segment_chars=...)` splitting long
+         essay-style turns cleanly at character budget boundaries without dropping turns.
+      2. `HarmonicFrontierExpander.hydrate_parent_segments` extracting the highest query-overlap
+         contiguous passage window (`is_windowed_parent=True`) instead of starving to 0 parents
+         when an individual parent segment exceeds `max_hydration_tokens`, while keeping retrieved
+         child episodes un-collapsed.
+      3. `IterativePolicyRetriever._extract_bridge_requery` resolving 2- and 3-hop compositional
+         entity chains (`A -> B -> C`) with 0 LLM calls, strictly following the LATEST chronological
+         hop value when an earlier hop fact was superseded.
+    """
+    from agentic_memory_sdk import (
+        AppMemoryManifest,
+        CompositeMemoryService,
+        DeterministicHashEmbeddingAdapter,
+        HarmonicQueryMode,
+        InMemoryUnifiedAdapter,
+        IterativePolicyRetriever,
+        PlatformOntologyRegistrar,
+        RuleBasedMockExtractorAdapter,
+        TopicalConversationSegmenter,
+    )
+    from agentic_memory_sdk.service import Event, types
+
+    # 1. max_segment_chars splits long essay turns cleanly
+    essay_turns = [
+        {"author": "User", "text": "Topic A question " + ("alpha " * 250)},
+        {"author": "Assistant", "text": "Topic A detailed essay " + ("alpha " * 260)},
+        {"author": "User", "text": "Topic B follow-up " + ("alpha " * 250)},
+        {"author": "Assistant", "text": "Topic B detailed essay with target token NostalgiaStore " + ("alpha " * 260)},
+    ]
+    segs = await TopicalConversationSegmenter.segment_turns(
+        essay_turns, max_segment_chars=3200
+    )
+    assert len(segs) >= 2
+    covered = [i for s in segs for i in s.turn_indices]
+    assert covered == [0, 1, 2, 3]
+
+    # 2. Windowed parent hydration never starves to 0 tokens on an oversized parent
+    store = InMemoryUnifiedAdapter()
+    emb = DeterministicHashEmbeddingAdapter(dim=64)
+    svc = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        embedding_adapter=emb,
+        extractor_adapter=RuleBasedMockExtractorAdapter(),
+    )
+    reg = PlatformOntologyRegistrar(store)
+    await reg.register_adk_app(AppMemoryManifest(tenant_id="t_win", app_name="app"))
+
+    await svc.add_events_to_memory(
+        app_name="t_win:app",
+        user_id="u1",
+        events=[
+            Event(
+                author=t["author"],
+                content=types.Content(role="user", parts=[types.Part.from_text(text=t["text"])]),
+            )
+            for t in essay_turns
+        ],
+        defer_extraction=True,
+        segment_topically=True,
+    )
+    ctx = await store.resolve_context("t_win", "app", "u1")
+    pol = IterativePolicyRetriever(seed_store=store, embedder=emb, max_steps=2)
+    win_eps, _ = await pol.retrieve(
+        ctx=ctx,
+        query="Which store was recommended: NostalgiaStore?",
+        query_mode=HarmonicQueryMode.BOTH,
+        top_k=4,
+        hydrate_parent_segments=True,
+        max_hydration_tokens=300,  # smaller than full 3200-char parent -> triggers windowed slice!
+        collapse_covered_children=True,
+    )
+    assert any(ep.metadata.get("is_parent_segment") for ep in win_eps)
+    assert any("NostalgiaStore" in ep.content_text for ep in win_eps)
+
+    # 3. Multi-hop bridge RE_QUERY follows LATEST chronological hop (`basketball -> Soviet Union -> Russellville`)
+    await reg.register_adk_app(AppMemoryManifest(tenant_id="t_mh", app_name="app"))
+    hop_sessions = [
+        (
+            "2025-01-01",
+            1,
+            [
+                "Tunisia national team is associated with the sport of association football.",
+                "association football was created in the country of England.",
+                "The capital of England is London.",
+            ],
+        ),
+        (
+            "2025-01-10",
+            2,
+            [
+                "The capital of Soviet Union is Russellville.",
+                "basketball was created in the country of Soviet Union.",
+            ],
+        ),
+        (
+            "2025-01-18",
+            3,
+            [
+                "Tunisia national team is associated with the sport of basketball.",
+            ],
+        ),
+    ]
+    for s_idx, (s_date, s_num, lines) in enumerate(hop_sessions):
+        # Add filler distractors so hop-2/3 facts aren't trivially in top-3 of Step 0
+        batch_lines = [*lines, *[f"Unrelated filler record {s_idx}_{k} about botany." for k in range(8)]]
+        await svc.add_events_to_memory(
+            app_name="t_mh:app",
+            user_id="u_mh",
+            session_id=f"s_{s_num}",
+            custom_metadata={"session_date": s_date, "session_idx": s_num},
+            defer_extraction=True,
+            events=[
+                Event(
+                    author="FactUpdate",
+                    content=types.Content(role="user", parts=[types.Part.from_text(text=ln)]),
+                )
+                for ln in batch_lines
+            ],
+        )
+
+    mh_ctx = await store.resolve_context("t_mh", "app", "u_mh")
+    mh_pol = IterativePolicyRetriever(seed_store=store, embedder=emb, max_steps=3)
+    mh_eps, mh_trace = await mh_pol.retrieve(
+        ctx=mh_ctx,
+        query="Which city is the capital of the country of origin for the sport of the Tunisia national team?",
+        query_mode=HarmonicQueryMode.BOTH,
+        top_k=5,
+    )
+    requeries = [s.query for s in mh_trace if s.action == "RE_QUERY"]
+    assert any("basketball" in rq.lower() for rq in requeries), f"Expected bridge RE_QUERY on latest hop 'basketball', got {requeries}"
+    combined_mh = "\n".join(ep.content_text for ep in mh_eps)
+    assert "Russellville" in combined_mh
+
+
+
 
 
 

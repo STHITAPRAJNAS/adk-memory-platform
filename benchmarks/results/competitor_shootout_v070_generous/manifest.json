@@ -1,0 +1,38 @@
+{
+  "created_at_utc": "2026-12-26T16:08:34.831198+00:00",
+  "package_versions": {
+    "agentic-composite-memory": "0.7.0",
+    "mem0ai": "2.2.1",
+    "langmem": "0.0.30",
+    "graphiti-core": "1.0.1",
+    "chromadb": "1.5.9",
+    "microsoft-memora-git": "dec3f8f2444eace7004fc084abe1be9f3d88270e"
+  },
+  "dataset_sha256": {
+    "locomo10.json": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
+    "longmemeval_oracle.json": "821a2034d219ab45846873dd14c14f12cfe7776e73527a483f9dac095d38620c",
+    "grpo_checkpoint": "43081d98d085958150c840cf8cc0320a63b80e1006b2ec850b0d7b83cd9ce483"
+  },
+  "source_sha256": {
+    "src/agentic_memory_sdk/harmonic.py": "f34d5be7ca13d36fe69e4684762c3969481d452415e467579ff9f91a83d6ea9f",
+    "src/agentic_memory_sdk/grpo_policy.py": "ecd085d3a621a9ac05cab0203a45ea44603db0211b89e3d0c645276ade74245a",
+    "src/agentic_memory_sdk/service.py": "1e97c59ca9e092a6be931b1e7b4420092204be2cad6c6edb7795d7d0deac6693",
+    "src/agentic_memory_sdk/governance.py": "47510c2505369f7410bc138c28ac49be243338c744311790a24a6a834d40f574",
+    "src/agentic_memory_sdk/llm_extractors.py": "61548e3f7b4f2fab43f239245da177ca17a8fe64258804642c97633d63dc6cbe",
+    "src/agentic_memory_sdk/adapters/postgres_pgvector.py": "13f2f5963f4675db9c1643b8f5dcd2d90df31550a32911908065b073f24e5ece",
+    "src/agentic_memory_sdk/adapters/session_stores.py": "6e819e1575249859ea5c32127e6b293fac21d129749a86b000e2526a09d3f38b",
+    "benchmarks/competitor_shootout.py": "d99c92749f349440452a80e1cda29fb48b87067835d87122d3d44f8aecf51009",
+    "benchmarks/stats.py": "dc29b651c50445fd104bb10196ad5402094dc6b9e9b0941d8f3a68c6383b7bde"
+  },
+  "config": {
+    "suite": "all",
+    "locomo_conversations": "2",
+    "longmemeval_per_bucket": 3,
+    "top_k": 15,
+    "max_chars": 12800,
+    "max_hydration_tokens": 2800,
+    "answer_model": "qwen3:8b",
+    "judge_model": "qwen2.5:14b",
+    "ollama_url": "http://127.0.0.1:11434"
+  }
+}

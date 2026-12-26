@@ -913,6 +913,7 @@ class HarmonicFrontierExpander:
             candidate_parents_by_id.setdefault(p.episode_id, p)
 
         active_parents: list[EpisodicRecord] = []
+        windowed_parent_ids: set[str] = set()
         if candidate_parents_by_id:
             if max_hydration_tokens is not None and max_hydration_tokens > 0:
                 q_tokens = {
@@ -932,17 +933,42 @@ class HarmonicFrontierExpander:
                     best_idx = -1
                     best_density = -1.0
                     best_cost = 0
+                    best_windowed_ep: EpisodicRecord | None = None
+                    rem_budget = max_hydration_tokens - used_tokens
                     for idx, cand_p in enumerate(remaining):
                         est_cost = max(25, len(cand_p.content_text) // 4)
                         allow_first = (
                             not active_parents
                             and est_cost <= max(int(max_hydration_tokens * 1.4), 320)
                         )
+                        eval_ep = cand_p
+                        is_win = False
                         if used_tokens + est_cost > max_hydration_tokens and not allow_first:
-                            continue
+                            # Starvation guard: if no full parent fits in `max_hydration_tokens`,
+                            # hydrate a query-focused passage window of the best oversized parent.
+                            if active_parents or rem_budget < 160:
+                                continue
+                            win_txt = self._window_oversized_parent_text(
+                                cand_p.content_text,
+                                q_tokens,
+                                max_chars=rem_budget * 4,
+                            )
+                            if not win_txt:
+                                continue
+                            eval_ep = cand_p.model_copy(
+                                update={
+                                    "content_text": win_txt,
+                                    "metadata": {
+                                        **cand_p.metadata,
+                                        "is_windowed_parent": True,
+                                    },
+                                }
+                            )
+                            est_cost = max(25, len(win_txt) // 4)
+                            is_win = True
                         p_toks = {
                             w.lower()
-                            for w in re.findall(r"[A-Za-z0-9_\-]{3,}", cand_p.content_text)
+                            for w in re.findall(r"[A-Za-z0-9_\-]{3,}", eval_ep.content_text)
                         }
                         novel_q = len((q_tokens & p_toks) - covered_tokens)
                         novel_all = len(p_toks - covered_tokens)
@@ -958,9 +984,13 @@ class HarmonicFrontierExpander:
                             best_density = density
                             best_idx = idx
                             best_cost = est_cost
+                            best_windowed_ep = eval_ep if is_win else None
                     if best_idx < 0:
                         break
                     chosen_p = remaining.pop(best_idx)
+                    if best_windowed_ep is not None:
+                        windowed_parent_ids.add(chosen_p.episode_id)
+                        chosen_p = best_windowed_ep
                     active_parents.append(chosen_p)
                     used_tokens += best_cost
                     covered_tokens.update(
@@ -981,6 +1011,8 @@ class HarmonicFrontierExpander:
         covered_child_ids: set[str] = set()
         if collapse_covered_children:
             for p_ep in active_parents:
+                if p_ep.episode_id in windowed_parent_ids:
+                    continue
                 for cid in p_ep.metadata.get("child_episode_ids") or []:
                     if isinstance(cid, str) and cid:
                         covered_child_ids.add(cid)
@@ -1004,6 +1036,45 @@ class HarmonicFrontierExpander:
                 if p_ep.episode_id not in existing_parent_ids:
                     added_ids.append(p_ep.episode_id)
         return hydrated, added_ids
+
+    @staticmethod
+    def _window_oversized_parent_text(
+        text: str,
+        q_tokens: set[str],
+        *,
+        max_chars: int,
+    ) -> str:
+        """
+        Extracts the highest query-overlap contiguous passage window (`<= max_chars`)
+        from an oversized parent segment, preserving any `[TOPICAL_EPISODE: ...]` header.
+        """
+        clean = text.strip()
+        if not clean or max_chars < 160:
+            return ""
+        if len(clean) <= max_chars:
+            return clean
+        header = ""
+        body = clean
+        if clean.startswith("[TOPICAL_EPISODE:") and "\n" in clean:
+            first_nl = clean.index("\n")
+            cand_hdr = clean[: first_nl + 1]
+            if len(cand_hdr) < max_chars // 3:
+                header = cand_hdr
+                body = clean[first_nl + 1 :]
+        avail = max(120, max_chars - len(header) - 4)
+        if len(body) <= avail:
+            return f"{header}{body}"
+        stride = max(120, avail // 3)
+        best_slice = body[:avail]
+        best_hits = -1
+        for start in range(0, max(1, len(body) - avail // 2), stride):
+            chunk = body[start : start + avail]
+            c_toks = {w.lower() for w in re.findall(r"[A-Za-z0-9_\-]{3,}", chunk)}
+            hits = len(q_tokens & c_toks) if q_tokens else 0
+            if hits > best_hits:
+                best_hits = hits
+                best_slice = chunk
+        return f"{header}{best_slice.strip()}..."
 
     async def hydrate_adjacent_turns(
         self,
@@ -1133,6 +1204,204 @@ class IterativePolicyRetriever:
         text, _ = IterativePolicyRetriever._format_frontier_with_aliases(frontier)
         return text
 
+    _COMPLEMENT_TARGET_RE = re.compile(
+        r"\b(?:is|was|are|were|of|by|to|in|at|for|with|from|belongs\s+to|married\s+to|"
+        r"employed\s+by|educated\s+at|educated\s+is|created\s+in|founded\s+by|founded\s+in|"
+        r"performed\s+by|associated\s+with|located\s+in|died\s+in|born\s+in|worked\s+in)\s+"
+        r"(?:the\s+(?:city|country|continent|sport|position|language|religion|university|univeristy)\s+of\s+)?"
+        r"([A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9'\"\-\s,.]{1,46}?)(?:[.;\n]|$)",
+        re.I,
+    )
+    _MULTIHOP_RELATIONAL_CUES = (
+        " of the ",
+        " for the ",
+        " to which ",
+        " in which ",
+        " where the ",
+        " who founded ",
+        " who performed ",
+        " who is ",
+        " associated with ",
+        " played by ",
+        " spouse of ",
+        " partner of ",
+        " author of ",
+        " founder of ",
+        " citizenship of ",
+        " birthplace of ",
+        " origin of ",
+        " origin for ",
+        " religion ",
+    )
+    _GENERIC_BRIDGE_STOP = frozenset(
+        {
+            "the",
+            "this",
+            "that",
+            "these",
+            "those",
+            "city",
+            "country",
+            "continent",
+            "sport",
+            "position",
+            "language",
+            "religion",
+            "university",
+            "univeristy",
+            "location",
+            "place",
+            "person",
+            "name",
+            "author",
+            "spouse",
+            "partner",
+            "founder",
+            "director",
+            "chairperson",
+            "head",
+            "government",
+            "capital",
+            "origin",
+            "birthplace",
+            "citizenship",
+            "official",
+            "documents",
+            "current",
+            "team",
+            "yes",
+            "no",
+            "unknown",
+            "none",
+        }
+    )
+
+    @classmethod
+    def _extract_bridge_requery(
+        cls,
+        *,
+        user_question: str,
+        current_query: str,
+        working_set: Sequence[EpisodicRecord],
+        queried_history: set[str],
+    ) -> PolicyRetrievalDecision | None:
+        """
+        Zero-LLM multi-hop bridge-entity resolver:
+        When `user_question` expresses a multi-hop relational chain (`A -> B -> C`) and the
+        latest chronological anchor episode in `working_set` resolves the inner hop to a
+        concrete entity/value `B` while outer question attributes remain unanswered for `B`,
+        synthesizes a targeted `RE_QUERY` combining `B` with the unanswered question attributes.
+        """
+        if not working_set:
+            return None
+        low_q = f" {user_question.lower()} "
+        rel_cue_hits = sum(1 for c in cls._MULTIHOP_RELATIONAL_CUES if c in low_q)
+        of_count = len(re.findall(r"\b(?:of|from|where|which|whose)\b", low_q))
+        if rel_cue_hits == 0 and of_count < 2:
+            return None
+
+        q_tokens = {
+            w.lower()
+            for w in HarmonicDistiller._meaningful_words(user_question)
+            if len(w) >= 3
+        }
+        cq_tokens = {
+            w.lower()
+            for w in HarmonicDistiller._meaningful_words(current_query)
+            if len(w) >= 3
+        }
+        if len(q_tokens) < 3:
+            return None
+
+        cq_specific = cq_tokens - cls._GENERIC_BRIDGE_STOP
+        anchor_query_toks = cq_specific if cq_specific else cq_tokens
+
+        def _ep_sort_key(
+            item: tuple[int, int, EpisodicRecord],
+        ) -> tuple[int, str, int, int, float]:
+            ov_spec, pos_idx, ep = item
+            s_date = str(ep.metadata.get("session_date") or "")
+            s_idx = int(ep.metadata.get("session_idx") or 0)
+            t_idx = int(ep.metadata.get("session_turn_index") or 0)
+            # Prefer episodes matching specific entity tokens, breaking ties by LATEST chronological update
+            return (ov_spec, s_date, s_idx, t_idx, -float(pos_idx))
+
+        candidates: list[tuple[int, int, EpisodicRecord]] = []
+        for pos_idx, ep in enumerate(working_set):
+            if ep.metadata.get("is_parent_segment"):
+                continue
+            ep_toks = {
+                w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ0-9_\-]{3,}", ep.content_text)
+            }
+            ov_spec = len(anchor_query_toks & ep_toks)
+            if ov_spec >= 1:
+                candidates.append((ov_spec, pos_idx, ep))
+
+        if not candidates:
+            return None
+
+        max_spec = max(c[0] for c in candidates)
+        top_anchors = sorted(
+            [c for c in candidates if c[0] >= max(1, max_spec - 1)],
+            key=_ep_sort_key,
+            reverse=True,
+        )
+
+        all_w_lower = [ep.content_text.lower() for ep in working_set]
+        for _ov, _pos, anchor_ep in top_anchors[:4]:
+            ep_toks = {
+                w.lower()
+                for w in re.findall(r"[A-Za-zÀ-ÿ0-9_\-]{3,}", anchor_ep.content_text)
+            }
+            unanswered = q_tokens - ep_toks
+            if not unanswered:
+                continue
+
+            raw_targets: list[str] = []
+            for m in cls._COMPLEMENT_TARGET_RE.finditer(anchor_ep.content_text):
+                val = m.group(1).strip().strip(".,;:\"'")
+                if val:
+                    raw_targets.append(val)
+            for ent in HarmonicDistiller._extract_candidate_entities(anchor_ep.content_text):
+                if ent and ent not in raw_targets:
+                    raw_targets.append(ent)
+
+            for tgt in raw_targets:
+                tgt_clean = " ".join(tgt.split())
+                if len(tgt_clean) < 3 or len(tgt_clean.split()) > 6:
+                    continue
+                tgt_toks = {
+                    w.lower()
+                    for w in re.findall(r"[A-Za-zÀ-ÿ0-9_\-]{2,}", tgt_clean)
+                } - cls._GENERIC_BRIDGE_STOP
+                if not tgt_toks or tgt_toks.issubset(q_tokens) or tgt_toks.issubset(cq_tokens):
+                    continue
+                # Check if working_set ALREADY links `tgt_clean` to any unanswered outer question attribute
+                tgt_low = tgt_clean.lower()
+                already_bridged = any(
+                    tgt_low in w_txt
+                    and w_txt != anchor_ep.content_text.lower()
+                    and any(ut in w_txt for ut in unanswered)
+                    for w_txt in all_w_lower
+                )
+                if already_bridged:
+                    continue
+                unans_ordered = [
+                    w
+                    for w in HarmonicDistiller._meaningful_words(user_question)
+                    if w.lower() in unanswered
+                ][:4]
+                cand_q = f"{tgt_clean} {' '.join(unans_ordered)}".strip()
+                norm_cq = " ".join(cand_q.lower().split())
+                if norm_cq not in queried_history and tgt_low not in queried_history:
+                    return PolicyRetrievalDecision(
+                        action="RE_QUERY",
+                        new_query=cand_q,
+                        confidence=0.89,
+                        reason=f"Multi-hop bridge RE_QUERY via discovered entity '{tgt_clean}'",
+                    )
+        return None
+
     @classmethod
     def _decide_heuristic(
         cls,
@@ -1141,6 +1410,7 @@ class IterativePolicyRetriever:
         working_set: Sequence[EpisodicRecord],
         frontier: dict[str, EpisodicRecord],
         queried_history: set[str],
+        current_query: str = "",
         max_expand_per_step: int = 3,
     ) -> PolicyRetrievalDecision:
         q_tokens = {
@@ -1208,6 +1478,16 @@ class IterativePolicyRetriever:
                             reason=f"Detected relative pointer to '{target}' in working set; re-querying target directly",
                         )
 
+        # Rule 1b: Multi-hop Bridge-Entity Compositional RE_QUERY (`A -> B -> C`)
+        bridge_dec = cls._extract_bridge_requery(
+            user_question=user_question,
+            current_query=current_query or user_question,
+            working_set=working_set,
+            queried_history=queried_history,
+        )
+        if bridge_dec is not None:
+            return bridge_dec
+
         # Rule 2: Prefer EXPAND over RE_QUERY when Frontier has relevant candidates
         if frontier:
             scored_f: list[tuple[float, str]] = []
@@ -1260,7 +1540,7 @@ class IterativePolicyRetriever:
         queried_history: set[str],
     ) -> PolicyRetrievalDecision:
         if self.grpo_controller is not None:
-            return await self.grpo_controller.decide(
+            grpo_dec = await self.grpo_controller.decide(
                 user_question=user_question,
                 working_set=working_set,
                 frontier=frontier,
@@ -1270,6 +1550,16 @@ class IterativePolicyRetriever:
                 embedder=self.embedder,
                 emb_cache=self._grpo_emb_cache,
             )
+            if grpo_dec.action == "STOP" and step <= max(2, self.max_steps - 1):
+                bridge_dec = self._extract_bridge_requery(
+                    user_question=user_question,
+                    current_query=current_query,
+                    working_set=working_set,
+                    queried_history=queried_history,
+                )
+                if bridge_dec is not None:
+                    return bridge_dec
+            return grpo_dec
         if self.policy_llm_fn is not None:
             frontier_text, alias_map = self._format_frontier_with_aliases(frontier)
             prompt = ITERATIVE_POLICY_PROMPT.format(
@@ -1358,6 +1648,7 @@ class IterativePolicyRetriever:
 
         return self._decide_heuristic(
             user_question=user_question,
+            current_query=current_query,
             working_set=working_set,
             frontier=frontier,
             queried_history=queried_history,
@@ -1731,6 +2022,7 @@ class TopicalConversationSegmenter:
         segmenter_llm_fn: Callable[[str], Awaitable[str | dict[str, Any]]] | None = None,
         min_turns_per_segment: int = 2,
         max_turns_per_segment: int = 8,
+        max_segment_chars: int = 3200,
         time_gap_minutes: float = 30.0,
         similarity_drop_threshold: float = 0.18,
     ) -> list[TopicalSegment]:
@@ -1820,6 +2112,7 @@ class TopicalConversationSegmenter:
 
         segments_raw: list[tuple[list[int], str]] = []
         curr_indices: list[int] = [0]
+        curr_chars: int = len(str(turns[0].get("text") or ""))
         curr_reason = "initial"
 
         for idx in range(1, n):
@@ -1830,9 +2123,15 @@ class TopicalConversationSegmenter:
             if cls._TRANSITION_RE.search(txt):
                 split_reason = "discourse_transition"
 
-            # 2. Hard max segment length cap
+            # 2. Hard max segment length or character/token budget cap (once min_turns_per_segment is met)
             elif len(curr_indices) >= max_turns_per_segment:
                 split_reason = "max_segment_length"
+            elif (
+                max_segment_chars > 0
+                and len(curr_indices) >= min_turns_per_segment
+                and (curr_chars + len(txt)) > max_segment_chars
+            ):
+                split_reason = "max_segment_chars"
 
             # 3. Significant time lapse between turns
             elif (
@@ -1866,9 +2165,11 @@ class TopicalConversationSegmenter:
             if split_reason:
                 segments_raw.append((curr_indices, curr_reason))
                 curr_indices = [idx]
+                curr_chars = len(txt)
                 curr_reason = split_reason
             else:
                 curr_indices.append(idx)
+                curr_chars += len(txt)
 
         if curr_indices:
             segments_raw.append((curr_indices, curr_reason))
