@@ -42,5 +42,6 @@ Thumbs.db
 benchmarks/data/
 benchmarks/results/**/*.sqlite
 benchmarks/results/**/*.jsonl
+benchmarks/results/**/memora_chroma*/
 benchmarks/results/locomo_dev_*/
 

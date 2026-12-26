@@ -1,0 +1,72 @@
+{
+  "flat_rag": {
+    "c2": {
+      "wall_ms": 61.92210000153864,
+      "llm_calls": 0,
+      "sessions_ingested": 32,
+      "turns_ingested": 663,
+      "ingest_errors": 0,
+      "stored_items": 663
+    }
+  },
+  "acm_zero_llm": {
+    "c2": {
+      "wall_ms": 6640.259100000549,
+      "llm_calls": 0,
+      "sessions_ingested": 32,
+      "turns_ingested": 663,
+      "ingest_errors": 0,
+      "stored_items": 663
+    }
+  },
+  "acm_grpo_dual": {
+    "c2": {
+      "wall_ms": 606700.5062000025,
+      "llm_calls": 143,
+      "sessions_ingested": 32,
+      "turns_ingested": 663,
+      "ingest_errors": 1,
+      "stored_items": 1352
+    }
+  },
+  "mem0_v2": {
+    "c2": {
+      "wall_ms": 150204.50680000067,
+      "llm_calls": 38,
+      "sessions_ingested": 32,
+      "turns_ingested": 663,
+      "ingest_errors": 0,
+      "stored_items": 220
+    }
+  },
+  "langmem": {
+    "c2": {
+      "wall_ms": 347496.6792000014,
+      "llm_calls": 39,
+      "sessions_ingested": 32,
+      "turns_ingested": 663,
+      "ingest_errors": 0,
+      "stored_items": 3
+    }
+  },
+  "zep_graphiti": {
+    "c2": {
+      "wall_ms": 1856028.9231999996,
+      "llm_calls": 496,
+      "sessions_ingested": 32,
+      "turns_ingested": 663,
+      "ingest_errors": 4,
+      "stored_items": 34
+    }
+  },
+  "microsoft_memora": {
+    "c2": {
+      "wall_ms": 2008968.9319000025,
+      "llm_calls": 1008,
+      "sessions_ingested": 32,
+      "turns_ingested": 663,
+      "ingest_errors": 0,
+      "stored_items": 1056
+    }
+  }
+}

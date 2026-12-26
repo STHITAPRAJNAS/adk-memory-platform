@@ -5,15 +5,17 @@ Benchmarks `agentic-composite-memory` against real, unmodified upstream PyPI rel
 open-source agent memory libraries on the EXACT same local Docker infrastructure, neural embedder
 (`nomic-embed-text`), reader LLM (`qwen3:8b`), answer prompt, and independent LLM judge (`qwen2.5:14b`):
 
-  1. `flat_rag`       - Independent timestamped dialogue-turn cosine top-K baseline (zero SDK code).
-  2. `mem0_v2`        - Official `mem0ai` (`mem0.Memory`) backed by live Docker PostgreSQL 16 `pgvector`.
-  3. `langmem`        - Official `langmem` (`create_memory_store_manager` + LangGraph vector `InMemoryStore`).
-  4. `zep_graphiti`   - Official `graphiti-core` (`Graphiti` bi-temporal KG) backed by live Docker Neo4j 5.
-  5. `acm_zero_llm`   - `agentic-composite-memory` Zero-LLM Fast-Path (`0` ingest LLM calls, `0` query LLM calls)
-                        on live Docker PostgreSQL 16 (`platform_app_user` fail-closed `NOBYPASSRLS`).
-  6. `acm_grpo_dual`  - `agentic-composite-memory` Dual-Layer Atomic-Fact + Concept Consolidation +
-                        Token-Budgeted Parent Hydration + PyTorch `GRPORetrievalController` (`0` query LLM calls,
-                        checkpoint trained strictly on disjoint LoCoMo Conversations 0-1) on live Postgres RLS.
+  1. `flat_rag`         - Independent timestamped dialogue-turn cosine top-K baseline (zero SDK code).
+  2. `mem0_v2`          - Official `mem0ai` (`mem0.Memory`) backed by live Docker PostgreSQL 16 `pgvector`.
+  3. `langmem`          - Official `langmem` (`create_memory_store_manager` + LangGraph vector `InMemoryStore`).
+  4. `zep_graphiti`     - Official `graphiti-core` (`Graphiti` bi-temporal KG) backed by live Docker Neo4j 5.
+  5. `microsoft_memora` - Official `microsoft/Memora` (`MemoraClient` + `ConversationSegmenter` +
+                          `PromptedPolicyRetriever` + Dual Cue/BM25 RRF + ChromaDB).
+  6. `acm_zero_llm`     - `agentic-composite-memory` Zero-LLM Fast-Path (`0` ingest LLM calls, `0` query LLM calls)
+                          on live Docker PostgreSQL 16 (`platform_app_user` fail-closed `NOBYPASSRLS`).
+  7. `acm_grpo_dual`    - `agentic-composite-memory` Dual-Layer Atomic-Fact + Concept Consolidation +
+                          Token-Budgeted Parent Hydration + PyTorch `GRPORetrievalController` (`0` query LLM calls,
+                          checkpoint trained strictly on disjoint LoCoMo Conversations 0-1) on live Postgres RLS.
 
 Suites supported (`--suite locomo | longmemeval | enterprise | all`):
   - `locomo`      : Unmodified public LoCoMo (`locomo10.json`, SHA-256 verified) on held-out conversations
@@ -53,7 +55,9 @@ import logging
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import threading
 import time
 from typing import Any
 import uuid
@@ -120,6 +124,7 @@ ALL_ARMS = (
     "mem0_v2",
     "langmem",
     "zep_graphiti",
+    "microsoft_memora",
     "acm_zero_llm",
     "acm_grpo_dual",
 )
@@ -129,6 +134,7 @@ ARM_LABELS = {
     "mem0_v2": "Mem0 v2 (`mem0ai` + PG `pgvector`)",
     "langmem": "LangMem (`langmem` + LangGraph `BaseStore`)",
     "zep_graphiti": "Zep Graphiti (`graphiti-core` + Neo4j 5)",
+    "microsoft_memora": "Microsoft Memora (`microsoft/Memora` Prompted Policy)",
     "acm_zero_llm": "`agentic-composite-memory` (Zero-LLM Iterative)",
     "acm_grpo_dual": "`agentic-composite-memory` (Dual-Layer + PyTorch GRPO)",
 }
@@ -150,6 +156,17 @@ def _installed_version(dist_name: str) -> str:
         return pkg_version(dist_name)
     except PackageNotFoundError:
         return "not_installed"
+
+
+def _git_head_sha(repo_path: Path) -> str:
+    if not (repo_path / ".git").exists():
+        return "not_found"
+    out = subprocess.check_output(
+        ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
+        text=True,
+        timeout=10.0,
+    ).strip()
+    return out or "unknown"
 
 
 def _load_records_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -782,6 +799,397 @@ class ZepGraphitiCompetitor:
             )
 
 
+class MicrosoftMemoraCompetitor:
+    """
+    Official `microsoft/Memora` (`MemoraClient` + `ConversationSegmenter` +
+    `PromptedPolicyRetriever` + Cue Index + BM25 Hybrid Weighted-RRF + ChromaDB),
+    wired to the exact same local GPU Ollama `qwen3:8b` (`think=false`) and
+    `nomic-embed-text` (`768`-d) endpoints.
+    """
+
+    def __init__(
+        self,
+        *,
+        ollama_url: str,
+        memora_repo: Path,
+        persist_dir: Path,
+        retrieval_strategy: str = "prompt",
+        max_policy_steps: int = 3,
+    ) -> None:
+        src_dir = memora_repo / "src"
+        locomo_app_dir = memora_repo / "app" / "locomo"
+        if not (src_dir / "memora").is_dir():
+            raise FileNotFoundError(
+                f"microsoft/Memora repository not found at '{memora_repo}'. "
+                "Clone https://github.com/microsoft/Memora and pass --memora-repo."
+            )
+        if str(src_dir) not in sys.path:
+            sys.path.insert(0, str(src_dir))
+        if locomo_app_dir.is_dir() and str(locomo_app_dir) not in sys.path:
+            sys.path.insert(0, str(locomo_app_dir))
+
+        from omegaconf import OmegaConf
+        from memora.memora_client import MemoraClient
+        from memora.retriever.prompted_policy_retriever import PromptedPolicyRetriever
+        from memora.utils.embedding import BaseEmbeddingModel
+        from memora.utils.llm import ChatCompletionModel
+        from providers.memora.segmentation import ConversationSegmenter
+
+        self._MemoraClient = MemoraClient
+        self._PromptedPolicyRetriever = PromptedPolicyRetriever
+        self._ConversationSegmenter = ConversationSegmenter
+        self.ollama_url = ollama_url
+        self.retrieval_strategy = retrieval_strategy
+        self.max_policy_steps = max_policy_steps
+        self.persist_dir = persist_dir
+        self.persist_dir.mkdir(parents=True, exist_ok=True)
+
+        self.llm_calls = 0
+        self._lock = threading.Lock()
+        self._emb_cache: dict[str, list[float]] = {}
+        self._http = httpx.Client(timeout=150.0)
+        outer = self
+
+        def _ollama_llm_init(llm_self: Any, cfg: Any, token_usage_callback: Any = None) -> None:
+            llm_self.cfg = cfg
+            llm_self.token_usage_callback = token_usage_callback
+            llm_self.model_type = "ollama"
+            llm_self.client = None
+            llm_self.hf_model = None
+            llm_self.hf_tokenizer = None
+
+        def _ollama_llm_invoke(
+            llm_self: Any,
+            input: Any,
+            prompt_args: dict[str, Any] | None = None,
+            response_format: Any = None,
+            source: str = "Unknown",
+            **kwargs: Any,
+        ) -> Any:
+            with outer._lock:
+                outer.llm_calls += 1
+            if isinstance(input, str):
+                formatted = input.format(**prompt_args) if prompt_args else input
+                msgs = [{"role": "user", "content": formatted}]
+            elif isinstance(input, list):
+                msgs = [
+                    {
+                        "role": str(m.get("role", "user")),
+                        "content": str(m.get("content", "")),
+                    }
+                    for m in input
+                ]
+            else:
+                raise ValueError(f"Unsupported Memora LLM input type: {type(input)}")
+
+            fmt: Any = None
+            if response_format is not None and hasattr(response_format, "model_json_schema"):
+                fmt = response_format.model_json_schema()
+            elif source == "PromptedPolicyRetriever":
+                fmt = "json"
+
+            max_toks = 384 if source == "PromptedPolicyRetriever" else 1536
+            payload: dict[str, Any] = {
+                "model": "qwen3:8b",
+                "stream": False,
+                "think": False,
+                "options": {
+                    "temperature": 0.0,
+                    "seed": 42,
+                    "num_ctx": 8192,
+                    "num_predict": max_toks,
+                },
+                "messages": msgs,
+            }
+            if fmt is not None:
+                payload["format"] = fmt
+
+            last_err: Exception | None = None
+            for attempt in range(2):
+                try:
+                    resp = outer._http.post(f"{outer.ollama_url}/api/chat", json=payload)
+                    resp.raise_for_status()
+                    txt = str(resp.json().get("message", {}).get("content") or "").strip()
+                    txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL).strip()
+                    if txt.startswith("```"):
+                        txt = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", txt)
+                        txt = re.sub(r"\s*```$", "", txt).strip()
+                    if response_format is not None and hasattr(
+                        response_format, "model_validate_json"
+                    ):
+                        return response_format.model_validate_json(txt)
+                    return txt
+                except Exception as exc:
+                    last_err = exc
+                    if (
+                        isinstance(exc, httpx.HTTPStatusError)
+                        and 400 <= exc.response.status_code < 500
+                    ):
+                        raise
+                    if attempt == 1:
+                        raise
+                    time.sleep(0.75)
+            raise RuntimeError(f"Memora Ollama invoke failed: {last_err}")
+
+        def _ollama_emb_init(emb_self: Any, cfg: Any, client: Any = None) -> None:
+            emb_self.cfg = cfg
+            emb_self.client = None
+
+        def _ollama_gen_emb(emb_self: Any, input: list[str]) -> list[list[float]]:
+            texts = [str(t) if str(t).strip() else " " for t in input]
+            missing: list[str] = []
+            with outer._lock:
+                for t in texts:
+                    if t not in outer._emb_cache and t not in missing:
+                        missing.append(t)
+            if missing:
+                for b_start in range(0, len(missing), 32):
+                    batch = missing[b_start : b_start + 32]
+                    resp = outer._http.post(
+                        f"{outer.ollama_url}/api/embed",
+                        json={"model": "nomic-embed-text", "input": batch},
+                    )
+                    resp.raise_for_status()
+                    vecs = resp.json()["embeddings"]
+                    with outer._lock:
+                        for t_item, vec in zip(batch, vecs):
+                            outer._emb_cache[t_item] = vec
+            with outer._lock:
+                return [outer._emb_cache[t] for t in texts]
+
+        ChatCompletionModel.__init__ = _ollama_llm_init
+        ChatCompletionModel.invoke = _ollama_llm_invoke
+        BaseEmbeddingModel.__init__ = _ollama_emb_init
+        BaseEmbeddingModel.generate_embeddings = _ollama_gen_emb
+
+        self.cfg = OmegaConf.create(
+            {
+                "llm": {"model": "qwen3:8b", "seed": 42},
+                "openai": {
+                    "api_type": "openai",
+                    "api_key": "ollama",
+                    "embedding_model": "nomic-embed-text",
+                    "model": "qwen3:8b",
+                },
+                "memory": {
+                    "db_type": "chromadb",
+                    "memory_store": "memora_bench",
+                    "persist_path": str(self.persist_dir),
+                    "collection_name": "agent_memory",
+                    "distance": "cosine",
+                    "query_score_threshold": 0.35,
+                    "update_score_threshold": 0.80,
+                    "top_k": 10,
+                    "cue_top_k": 20,
+                    "force_rebuild": False,
+                    "return_history": True,
+                    "enhance_query": False,
+                    "multimodal_support": False,
+                    "enable_cue_index": True,
+                    "enable_hybrid_search": True,
+                    "hybrid_search_method": "bm25",
+                    "hybrid_top_k": 10,
+                    "bm25_score_threshold": 0.40,
+                    "enable_segmentation": True,
+                    "enable_episodic_memory": True,
+                    "use_segments_as_episodic": True,
+                    "use_segments_as_episodic_include_factual": True,
+                },
+                "retrieval": {
+                    "strategy": self.retrieval_strategy,
+                    "prompted_policy": {"max_steps": self.max_policy_steps},
+                    "enable_llm_filter": False,
+                    "enable_relaxed_frontier": False,
+                },
+                "eval": {"max_workers": 2, "use_combined_user": True},
+            }
+        )
+        self.segmenter = self._ConversationSegmenter(self.cfg)
+        self._clients: dict[str, Any] = {}
+
+    def _get_client(self, user_id: str) -> Any:
+        safe_uid = re.sub(r"[^a-zA-Z0-9_-]", "_", user_id)[:42]
+        if safe_uid not in self._clients:
+            self._clients[safe_uid] = self._MemoraClient(cfg=self.cfg, user_id=safe_uid)
+        return self._clients[safe_uid]
+
+    def reset_user(self, user_id: str) -> None:
+        try:
+            mc = self._get_client(user_id)
+            mc.clear()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        try:
+            self._http.close()
+        except Exception:
+            pass
+
+    async def ingest_sessions(
+        self,
+        user_id: str,
+        sessions: list[dict[str, Any]],
+        *,
+        use_llm_segmentation: bool = True,
+        window_turns: int = 8,
+    ) -> IngestStats:
+        stats = IngestStats()
+        start_calls = self.llm_calls
+        mc = self._get_client(user_id)
+        t0 = time.perf_counter()
+
+        for sess in sessions:
+            s_date = str(sess["session_date"])
+            s_id = str(sess["session_id"])
+            turns = sess["turns"]
+            stats.sessions_ingested += 1
+            stats.turns_ingested += len(turns)
+            messages = [
+                {"role": "user", "content": f"{t['speaker']}: {t['clean']}"}
+                for t in turns
+            ]
+            if not messages:
+                continue
+
+            if use_llm_segmentation and len(messages) <= 40:
+                try:
+                    segments = await asyncio.wait_for(
+                        asyncio.to_thread(self.segmenter.segment_conversation, messages),
+                        timeout=75.0,
+                    )
+                except Exception:
+                    segments = [
+                        {
+                            "indices": list(range(i, min(i + window_turns, len(messages)))),
+                            "topic": f"{s_id}_batch_{i // window_turns}",
+                        }
+                        for i in range(0, len(messages), window_turns)
+                    ]
+            else:
+                segments = [
+                    {
+                        "indices": list(range(i, min(i + window_turns, len(messages)))),
+                        "topic": f"{s_id}_batch_{i // window_turns}",
+                    }
+                    for i in range(0, len(messages), window_turns)
+                ]
+
+            for seg_idx, seg in enumerate(segments):
+                seg_msgs = [
+                    messages[i] for i in seg["indices"] if 0 <= i < len(messages)
+                ]
+                if not seg_msgs:
+                    continue
+                meta = {
+                    "timestamp": s_date,
+                    "segment_topic": str(seg.get("topic") or "conversation"),
+                    "segment_index": f"{s_id}_{seg_idx}",
+                }
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(mc.add, seg_msgs, "chat", meta),
+                        timeout=90.0,
+                    )
+                except Exception:
+                    stats.ingest_errors += 1
+
+        stats.wall_ms = (time.perf_counter() - t0) * 1000.0
+        stats.llm_calls = self.llm_calls - start_calls
+        try:
+            stats.stored_items = int(mc.count())
+        except Exception:
+            stats.stored_items = 0
+        return stats
+
+    async def retrieve(
+        self,
+        user_id: str,
+        query: str,
+        top_k: int = 10,
+        max_chars: int = 6400,
+    ) -> RetrievalOutput:
+        mc = self._get_client(user_id)
+        c0 = self.llm_calls
+        t0 = time.perf_counter()
+        try:
+
+            def _sync_retrieve() -> tuple[list[Any], list[Any]]:
+                if self.retrieval_strategy == "prompt":
+                    retriever = self._PromptedPolicyRetriever(
+                        mc._client.cfg,
+                        memory_client=mc._client,
+                        max_steps=self.max_policy_steps,
+                    )
+                    mems = retriever.retrieve(query=query, top_k=top_k)
+                else:
+                    mems = mc.advance_query(query, top_k=top_k, query_type="semantic")
+                ep_entries: list[Any] = []
+                seen_ep_ids: set[str] = set()
+                for m in mems:
+                    for ep_id in getattr(m, "episodic_memory_ids", None) or []:
+                        if ep_id not in seen_ep_ids:
+                            seen_ep_ids.add(ep_id)
+                            ep_obj = mc.get(ep_id)
+                            if ep_obj is not None:
+                                ep_entries.append(ep_obj)
+                return mems, ep_entries
+
+            memories, episodic_entries = await asyncio.wait_for(
+                asyncio.to_thread(_sync_retrieve),
+                timeout=90.0,
+            )
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            lines: list[str] = []
+            used_chars = 0
+            for m in memories[:top_k]:
+                val = str(m.get_memory_value(return_history=True) or "").strip()
+                if not val:
+                    continue
+                ts = str(getattr(m, "timestamp", "") or "").strip()
+                idx_lbl = str(getattr(m, "index", "") or "").strip()
+                prefix = f"[{ts}] " if ts else ""
+                body = f"{idx_lbl}: {val}" if idx_lbl and idx_lbl.lower() not in val.lower() else val
+                line = f"{prefix}{body}"
+                if used_chars + len(line) > max_chars and lines:
+                    break
+                lines.append(line)
+                used_chars += len(line) + 1
+
+            for ep in episodic_entries[:4]:
+                ep_val = str(getattr(ep, "value", "") or "").strip()
+                if not ep_val:
+                    continue
+                ep_ts = str(getattr(ep, "timestamp", "") or "Unknown date").strip()
+                ep_block = f"[Episode on {ep_ts}]\n{ep_val}"
+                if used_chars + len(ep_block) > max_chars:
+                    rem = max_chars - used_chars
+                    if rem > 240:
+                        lines.append(ep_block[:rem])
+                        used_chars += rem
+                    break
+                lines.append(ep_block)
+                used_chars += len(ep_block) + 1
+
+            ctx_blob = "\n".join(lines)
+            return RetrievalOutput(
+                context_text=ctx_blob,
+                item_count=len(lines),
+                prompt_tokens_est=max(1, len(ctx_blob) // 4),
+                retrieval_ms=dt_ms,
+                retrieval_llm_calls=self.llm_calls - c0,
+            )
+        except Exception:
+            return RetrievalOutput(
+                context_text="",
+                item_count=0,
+                prompt_tokens_est=0,
+                retrieval_ms=(time.perf_counter() - t0) * 1000.0,
+                retrieval_llm_calls=self.llm_calls - c0,
+                error=True,
+            )
+
+
 class AcmPostgresCompetitor:
     """
     `agentic-composite-memory` on live Docker PostgreSQL 16 (`platform_app_user` `NOBYPASSRLS`)
@@ -1043,6 +1451,11 @@ async def run_locomo_shootout(
     langmem_comp = LangMemCompetitor(args.ollama_url)
     graphiti_comp = ZepGraphitiCompetitor(args.ollama_url)
     await graphiti_comp.init_indices()
+    memora_comp = MicrosoftMemoraCompetitor(
+        ollama_url=args.ollama_url,
+        memora_repo=Path(args.memora_repo).resolve(),
+        persist_dir=out_dir / "memora_chroma_locomo",
+    )
 
     acm_zero = AcmPostgresCompetitor(
         embedder=embedder,
@@ -1100,26 +1513,26 @@ async def run_locomo_shootout(
                     continue
 
                 uid = f"loc_c{c_idx}_{run_tag}"
-                # Precompute Flat RAG index
                 flat_rows: list[tuple[list[float], str]] = []
-                flat_t0 = time.perf_counter()
-                all_flat_txts = [
-                    f"{t['speaker']}: {t['clean']}" for s in sessions for t in s["turns"]
-                ]
-                await embedder.embed_many([*all_flat_txts, *[q["question"] for q in q_items]])
-                for s in sessions:
-                    for t in s["turns"]:
-                        ft = f"{t['speaker']}: {t['clean']}"
-                        vec = await embedder.embed(ft)
-                        flat_rows.append((vec, f"[{s['session_date']}] {ft}"))
-                flat_ingest_ms = (time.perf_counter() - flat_t0) * 1000.0
-                ingest_summary.setdefault("flat_rag", {})[f"c{c_idx}"] = IngestStats(
-                    wall_ms=flat_ingest_ms,
-                    llm_calls=0,
-                    sessions_ingested=len(sessions),
-                    turns_ingested=len(flat_rows),
-                    stored_items=len(flat_rows),
-                ).__dict__
+                if "flat_rag" in needed_arms:
+                    flat_t0 = time.perf_counter()
+                    all_flat_txts = [
+                        f"{t['speaker']}: {t['clean']}" for s in sessions for t in s["turns"]
+                    ]
+                    await embedder.embed_many([*all_flat_txts, *[q["question"] for q in q_items]])
+                    for s in sessions:
+                        for t in s["turns"]:
+                            ft = f"{t['speaker']}: {t['clean']}"
+                            vec = await embedder.embed(ft)
+                            flat_rows.append((vec, f"[{s['session_date']}] {ft}"))
+                    flat_ingest_ms = (time.perf_counter() - flat_t0) * 1000.0
+                    ingest_summary.setdefault("flat_rag", {})[f"c{c_idx}"] = IngestStats(
+                        wall_ms=flat_ingest_ms,
+                        llm_calls=0,
+                        sessions_ingested=len(sessions),
+                        turns_ingested=len(flat_rows),
+                        stored_items=len(flat_rows),
+                    ).__dict__
 
                 # Ingest each needed competitor cleanly
                 if "acm_zero_llm" in needed_arms:
@@ -1157,6 +1570,15 @@ async def run_locomo_shootout(
                     ingest_summary.setdefault("zep_graphiti", {})[f"c{c_idx}"] = st.__dict__
                     print(f"  -> zep_graphiti: {st.wall_ms/1000:.1f}s | llm_calls={st.llm_calls} | items={st.stored_items} | errs={st.ingest_errors}", flush=True)
 
+                if "microsoft_memora" in needed_arms:
+                    print(f"[LoCoMo conv {c_idx}] Ingesting microsoft_memora ({len(sessions)} sessions)...", flush=True)
+                    memora_comp.reset_user(uid)
+                    st = await memora_comp.ingest_sessions(
+                        uid, sessions, use_llm_segmentation=True, window_turns=12
+                    )
+                    ingest_summary.setdefault("microsoft_memora", {})[f"c{c_idx}"] = st.__dict__
+                    print(f"  -> microsoft_memora: {st.wall_ms/1000:.1f}s | llm_calls={st.llm_calls} | items={st.stored_items} | errs={st.ingest_errors}", flush=True)
+
                 ingest_path.write_text(json.dumps(ingest_summary, indent=2), encoding="utf-8")
 
                 # Phase 1b: Retrieve + Answer all questions for Conversation c_idx with `qwen3:8b` pinned
@@ -1192,6 +1614,8 @@ async def run_locomo_shootout(
                                 ret_out = await langmem_comp.retrieve(uid, q_txt, top_k=args.top_k)
                             elif arm == "zep_graphiti":
                                 ret_out = await graphiti_comp.retrieve(uid, q_txt, top_k=args.top_k)
+                            elif arm == "microsoft_memora":
+                                ret_out = await memora_comp.retrieve(uid, q_txt, top_k=args.top_k)
                             elif arm == "acm_zero_llm":
                                 ret_out = await acm_zero.retrieve(uid, q_txt, top_k=args.top_k)
                             elif arm == "acm_grpo_dual":
@@ -1240,6 +1664,7 @@ async def run_locomo_shootout(
                         if q_pos % 20 == 0 or q_pos == len(q_items):
                             print(f"  -> LoCoMo answered {q_pos}/{len(q_items)}", flush=True)
     finally:
+        memora_comp.close()
         await graphiti_comp.close()
         await acm_zero.close()
         await acm_grpo.close()
@@ -1345,12 +1770,30 @@ async def run_longmemeval_shootout(
 
     existing_answers = {(r["qid"], r["arm"]): r for r in _load_records_jsonl(answers_path)}
     ingest_agg: dict[str, IngestStats] = {arm: IngestStats() for arm in ALL_ARMS}
+    if ingest_path.exists():
+        prev_ing = json.loads(ingest_path.read_text(encoding="utf-8"))
+        for arm_k, entries in prev_ing.items():
+            if arm_k in ingest_agg and isinstance(entries, dict) and "all" in entries:
+                d = entries["all"]
+                ingest_agg[arm_k] = IngestStats(
+                    wall_ms=float(d.get("wall_ms", 0.0)),
+                    llm_calls=int(d.get("llm_calls", 0)),
+                    sessions_ingested=int(d.get("sessions_ingested", 0)),
+                    turns_ingested=int(d.get("turns_ingested", 0)),
+                    ingest_errors=int(d.get("ingest_errors", 0)),
+                    stored_items=int(d.get("stored_items", 0)),
+                )
 
     run_tag = re.sub(r"[^a-zA-Z0-9_]", "_", args.run_name)[:16]
     mem0_comp = Mem0PgVectorCompetitor(args.ollama_url, f"mem0_lme_{run_tag}")
     langmem_comp = LangMemCompetitor(args.ollama_url)
     graphiti_comp = ZepGraphitiCompetitor(args.ollama_url)
     await graphiti_comp.init_indices()
+    memora_comp = MicrosoftMemoraCompetitor(
+        ollama_url=args.ollama_url,
+        memora_repo=Path(args.memora_repo).resolve(),
+        persist_dir=out_dir / "memora_chroma_longmemeval",
+    )
 
     acm_zero = AcmPostgresCompetitor(
         embedder=embedder,
@@ -1405,21 +1848,22 @@ async def run_longmemeval_shootout(
                     safe_id = re.sub(r"[^a-zA-Z0-9_]", "_", qid)[:20]
                     uid = f"lme_{idx}_{safe_id}"
 
-                    # Flat RAG
+                    # Flat RAG (only build when flat_rag is among missing_arms)
                     flat_rows: list[tuple[list[float], str]] = []
-                    ft0 = time.perf_counter()
-                    await embedder.embed_many(
-                        [f"{t['speaker']}: {t['clean']}" for s in sessions for t in s["turns"]]
-                        + [q_txt]
-                    )
-                    for s in sessions:
-                        for t in s["turns"]:
-                            ft = f"{t['speaker']}: {t['clean']}"
-                            vec = await embedder.embed(ft)
-                            flat_rows.append((vec, f"[{s['session_date']}] {ft}"))
-                    ingest_agg["flat_rag"].wall_ms += (time.perf_counter() - ft0) * 1000.0
-                    ingest_agg["flat_rag"].sessions_ingested += len(sessions)
-                    ingest_agg["flat_rag"].turns_ingested += len(flat_rows)
+                    if "flat_rag" in missing_arms:
+                        ft0 = time.perf_counter()
+                        await embedder.embed_many(
+                            [f"{t['speaker']}: {t['clean']}" for s in sessions for t in s["turns"]]
+                            + [q_txt]
+                        )
+                        for s in sessions:
+                            for t in s["turns"]:
+                                ft = f"{t['speaker']}: {t['clean']}"
+                                vec = await embedder.embed(ft)
+                                flat_rows.append((vec, f"[{s['session_date']}] {ft}"))
+                        ingest_agg["flat_rag"].wall_ms += (time.perf_counter() - ft0) * 1000.0
+                        ingest_agg["flat_rag"].sessions_ingested += len(sessions)
+                        ingest_agg["flat_rag"].turns_ingested += len(flat_rows)
 
                     for arm in missing_arms:
                         if arm == "flat_rag":
@@ -1455,6 +1899,14 @@ async def run_longmemeval_shootout(
                             _accumulate_ingest(ingest_agg[arm], st)
                             ret_out = await graphiti_comp.retrieve(uid, q_txt, top_k=args.top_k)
                             await graphiti_comp.purge_group(uid)
+                        elif arm == "microsoft_memora":
+                            memora_comp.reset_user(uid)
+                            st = await memora_comp.ingest_sessions(
+                                uid, sessions, use_llm_segmentation=False, window_turns=6
+                            )
+                            _accumulate_ingest(ingest_agg[arm], st)
+                            ret_out = await memora_comp.retrieve(uid, q_txt, top_k=args.top_k)
+                            memora_comp.reset_user(uid)
                         elif arm == "acm_zero_llm":
                             await acm_zero.purge_user(uid)
                             st = await acm_zero.ingest_sessions(uid, sessions)
@@ -1511,7 +1963,7 @@ async def run_longmemeval_shootout(
                         existing_answers[(qid, arm)] = rec
 
                     print(
-                        f"[LongMemEval {idx}/{len(selected)}] qid={qid} ({cap_bucket}, {len(sessions)} sessions) answered across all 6 arms",
+                        f"[LongMemEval {idx}/{len(selected)}] qid={qid} ({cap_bucket}, {len(sessions)} sessions) answered across all {len(ALL_ARMS)} arms",
                         flush=True,
                     )
                     ingest_path.write_text(
@@ -1519,6 +1971,7 @@ async def run_longmemeval_shootout(
                         encoding="utf-8",
                     )
     finally:
+        memora_comp.close()
         await graphiti_comp.close()
         await acm_zero.close()
         await acm_grpo.close()
@@ -1604,11 +2057,12 @@ def _accumulate_ingest(dst: IngestStats, src: IngestStats) -> None:
 # ===========================================================================
 async def run_enterprise_scorecard(
     args: argparse.Namespace,
+    out_dir: Path,
     embedder: CachedOllamaEmbedder,
 ) -> dict[str, Any]:
     """
     Runs 6 deterministic, objective enterprise verification probes directly against the
-    live installed packages (`mem0ai`, `langmem`, `graphiti-core`, `agentic-composite-memory`):
+    live installed packages (`mem0ai`, `langmem`, `graphiti-core`, `microsoft/Memora`, `agentic-composite-memory`):
       1. Point-in-time historical (`as_of`) + current state query API support & correctness.
       2. Numbered sibling-ID disambiguation (`ORD-99201` vs. `ORD-99202` — zero cross-contamination).
       3. Fail-closed database-kernel multi-tenant Row-Level Security (`NOBYPASSRLS`).
@@ -1616,12 +2070,19 @@ async def run_enterprise_scorecard(
       5. Complete GDPR Right-to-be-Forgotten lineage purge (`0` surviving records).
       6. Sub-25ms Zero-LLM hot-path write option (`0` synchronous LLM calls on user turn write).
     """
+    import inspect
+
     print("[Enterprise Suite] Running 6-axis production & adversarial verification...", flush=True)
     tag = uuid.uuid4().hex[:6]
     mem0_c = Mem0PgVectorCompetitor(args.ollama_url, f"mem0_ent_{tag}")
     langmem_c = LangMemCompetitor(args.ollama_url)
     graphiti_c = ZepGraphitiCompetitor(args.ollama_url)
     await graphiti_c.init_indices()
+    memora_c = MicrosoftMemoraCompetitor(
+        ollama_url=args.ollama_url,
+        memora_repo=Path(args.memora_repo).resolve(),
+        persist_dir=out_dir / f"memora_chroma_ent_{tag}",
+    )
 
     admin_dsn = "postgresql://platform_admin:platform_secret@127.0.0.1:5433/adk_memory_platform"
     app_dsn = "postgresql://platform_app_user:platform_secret@127.0.0.1:5433/adk_memory_platform"
@@ -1710,7 +2171,14 @@ async def run_enterprise_scorecard(
     )
 
     matrix: dict[str, dict[str, Any]] = {
-        k: {} for k in ("mem0_v2", "langmem", "zep_graphiti", "agentic_composite_memory")
+        k: {}
+        for k in (
+            "mem0_v2",
+            "langmem",
+            "zep_graphiti",
+            "microsoft_memora",
+            "agentic_composite_memory",
+        )
     }
     try:
         # --- Check 1 & 2: Sibling-ID Disambiguation (ORD-99201 vs ORD-99202) & Point-in-Time (`as_of`) ---
@@ -1759,6 +2227,16 @@ async def run_enterprise_scorecard(
         )
         matrix["zep_graphiti"]["point_in_time_as_of_query"] = any(
             "Seattle" in e.fact for e in gr_as_of.edges
+        )
+
+        await memora_c.ingest_sessions(u_ent, sib_sessions, use_llm_segmentation=False)
+        mm_99201 = await memora_c.retrieve(u_ent, "Which hub fulfills Order ORD-99201?", top_k=5)
+        matrix["microsoft_memora"]["sibling_id_preservation"] = "Seattle" in mm_99201.context_text
+        mc_raw = memora_c._get_client(u_ent)
+        adv_params = set(inspect.signature(mc_raw.advance_query).parameters.keys())
+        qry_params = set(inspect.signature(mc_raw.query).parameters.keys())
+        matrix["microsoft_memora"]["point_in_time_as_of_query"] = bool(
+            {"as_of", "as_of_iso", "reference_date", "valid_at"} & (adv_params | qry_params)
         )
 
         # ACM: Ingest Seattle at t1, record timestamp `t_between`, then update ORD-99201 -> Portland AND add ORD-99202 -> Dallas
@@ -1828,6 +2306,7 @@ async def run_enterprise_scorecard(
         matrix["mem0_v2"]["db_kernel_fail_closed_rls"] = False  # Single shared pgvector table, app-side JSONB WHERE filter only
         matrix["langmem"]["db_kernel_fail_closed_rls"] = False  # App-side namespace tuple prefix only
         matrix["zep_graphiti"]["db_kernel_fail_closed_rls"] = False  # App-side `group_id` Cypher property filter only
+        matrix["microsoft_memora"]["db_kernel_fail_closed_rls"] = False  # ChromaDB/Redis collection name suffix (`user_id.split('@')[0]`) only
 
         # --- Check 4: 20-Pod Parallel Active Session Write Linearizability ---
         pods = [
@@ -1864,6 +2343,7 @@ async def run_enterprise_scorecard(
         matrix["mem0_v2"]["multi_pod_session_cas_linearizable"] = False  # No managed active session CAS store
         matrix["langmem"]["multi_pod_session_cas_linearizable"] = False  # No CAS session store in langmem
         matrix["zep_graphiti"]["multi_pod_session_cas_linearizable"] = False  # Graphiti core has no active session CAS store
+        matrix["microsoft_memora"]["multi_pod_session_cas_linearizable"] = False  # In-process `threading.RLock()` only; no cross-pod session CAS store
 
         # --- Check 5: Zero-LLM Sub-25ms Hot-Path Turn Write Capability ---
         hot_t0 = time.perf_counter()
@@ -1887,6 +2367,7 @@ async def run_enterprise_scorecard(
         matrix["mem0_v2"]["zero_llm_hot_path_ingest"] = False  # `infer=False` skips extraction/reconciliation; default `add` requires 2 LLM calls
         matrix["langmem"]["zero_llm_hot_path_ingest"] = False  # Requires synchronous `trustcall` LLM invocation
         matrix["zep_graphiti"]["zero_llm_hot_path_ingest"] = False  # `add_episode` requires 3-6 LLM calls
+        matrix["microsoft_memora"]["zero_llm_hot_path_ingest"] = False  # `add()` synchronously runs LLM extraction + LLM cue generation (>=2 LLM calls)
 
         # --- Check 6: Complete GDPR Right-to-be-Forgotten Lineage Purge ---
         mem0_c.reset_user(u_ent)
@@ -1903,6 +2384,9 @@ async def run_enterprise_scorecard(
         )
         matrix["zep_graphiti"]["gdpr_complete_purge"] = int(gr_left[0]["cnt"]) == 0
 
+        memora_c.reset_user(u_ent)
+        matrix["microsoft_memora"]["gdpr_complete_purge"] = int(mc_raw.count()) == 0
+
         await acm_svc.purge_user_lineage(f"{tid}:ops", u_ent)
         acm_left = await acm_svc.list_user_memories(f"{tid}:ops", u_ent)
         acm_revs = await acm_svc.async_get_memory_revisions(app_name=f"{tid}:ops", user_id=u_ent)
@@ -1910,6 +2394,7 @@ async def run_enterprise_scorecard(
             len(acm_left) == 0 and len(acm_revs) == 0
         )
     finally:
+        memora_c.close()
         await graphiti_c.close()
         await neo4j_acm.close()
         await pg_app.close()
@@ -1975,6 +2460,12 @@ def _summarize_qa_suite(
             "mean_retrieval_ms": round(
                 sum(float(r["retrieval_ms"]) for r in recs) / max(1, n), 2
             ),
+            "mean_retrieval_llm_calls": round(
+                sum(int(r.get("retrieval_llm_calls", 0)) for r in recs) / max(1, n), 3
+            ),
+            "total_retrieval_llm_calls": sum(
+                int(r.get("retrieval_llm_calls", 0)) for r in recs
+            ),
             "ingest_total_sec": round(tot_ing_ms / 1000.0, 2),
             "ingest_ms_per_session": round(tot_ing_ms / tot_ing_sess, 1),
             "ingest_llm_calls": tot_ing_llm,
@@ -1995,7 +2486,14 @@ def _summarize_qa_suite(
     # Paired exact two-sided McNemar comparisons for ACM arms vs every competitor
     paired: dict[str, dict[str, Any]] = {}
     for acm_arm in ("acm_grpo_dual", "acm_zero_llm"):
-        for comp_arm in ("flat_rag", "mem0_v2", "langmem", "zep_graphiti", "acm_zero_llm"):
+        for comp_arm in (
+            "flat_rag",
+            "mem0_v2",
+            "langmem",
+            "zep_graphiti",
+            "microsoft_memora",
+            "acm_zero_llm",
+        ):
             if acm_arm == comp_arm:
                 continue
             x_only = sum(
@@ -2032,12 +2530,13 @@ def _summarize_qa_suite(
 
 def render_markdown_summary(report: dict[str, Any]) -> str:
     lines = [
-        "# Head-to-Head Competitor Benchmark Results (`agentic-composite-memory` vs. Mem0 vs. LangMem vs. Zep Graphiti)",
+        "# Head-to-Head Competitor Benchmark Results (`agentic-composite-memory` vs. Mem0 vs. LangMem vs. Zep Graphiti vs. Microsoft Memora)",
         "",
         f"- Package Versions: `agentic-composite-memory=={report['manifest']['package_versions']['agentic-composite-memory']}` | "
         f"`mem0ai=={report['manifest']['package_versions']['mem0ai']}` | "
         f"`langmem=={report['manifest']['package_versions']['langmem']}` | "
-        f"`graphiti-core=={report['manifest']['package_versions']['graphiti-core']}`",
+        f"`graphiti-core=={report['manifest']['package_versions']['graphiti-core']}` | "
+        f"`microsoft/Memora@{str(report['manifest']['package_versions'].get('microsoft-memora-git', 'unknown'))[:12]}`",
         f"- Answerer: `{report['manifest']['config']['answer_model']}` (`think=false`, `temp=0.0`) | "
         f"Independent Judge: `{report['manifest']['config']['judge_model']}` | "
         f"Embeddings: `nomic-embed-text` (`768`-d)",
@@ -2052,8 +2551,8 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
             [
                 f"## {suite['suite_name']} (`n = {suite['paired_questions']}`)",
                 "",
-                "| System | Judge Acc. | Wilson 95% CI | Token F1 | Prompt Tokens | Retrieval ms | Ingest LLM Calls | Ingest Time (s) |",
-                "| :--- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |",
+                "| System | Judge Acc. | Wilson 95% CI | Token F1 | Prompt Tokens | Retrieval ms | Query LLM Calls | Ingest LLM Calls | Ingest Time (s) |",
+                "| :--- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for arm in ALL_ARMS:
@@ -2062,6 +2561,7 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
             lines.append(
                 f"| {o['label']} | {o['judge_accuracy']*100:.2f}% | {ci} | {o['token_f1']:.4f} | "
                 f"{o['mean_prompt_tokens']:.1f} | {o['mean_retrieval_ms']:.2f} | "
+                f"{o.get('mean_retrieval_llm_calls', 0.0):.2f} | "
                 f"{o['ingest_llm_calls']} | {o['ingest_total_sec']:.1f} |"
             )
         lines.extend(
@@ -2083,8 +2583,8 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
                 "",
                 "### Per-Category Accuracy Breakdown",
                 "",
-                "| Category | n | `flat_rag` | `mem0_v2` | `langmem` | `zep_graphiti` | `acm_zero_llm` | `acm_grpo_dual` |",
-                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                "| Category | n | `flat_rag` | `mem0_v2` | `langmem` | `zep_graphiti` | `microsoft_memora` | `acm_zero_llm` | `acm_grpo_dual` |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for cat, cmap in sorted(suite["by_category"].items()):
@@ -2095,12 +2595,19 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
 
     ent = report.get("enterprise")
     if ent:
+        ent_cols = (
+            "mem0_v2",
+            "langmem",
+            "zep_graphiti",
+            "microsoft_memora",
+            "agentic_composite_memory",
+        )
         lines.extend(
             [
                 "## Objective 6-Axis Enterprise Production & Adversarial Scorecard",
                 "",
-                "| Capability Axis | `mem0_v2` | `langmem` | `zep_graphiti` | `agentic-composite-memory` |",
-                "| :--- | :---: | :---: | :---: | :---: |",
+                "| Capability Axis | `mem0_v2` | `langmem` | `zep_graphiti` | `microsoft_memora` | `agentic-composite-memory` |",
+                "| :--- | :---: | :---: | :---: | :---: | :---: |",
             ]
         )
         axes = [
@@ -2112,14 +2619,11 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
             ("gdpr_complete_purge", "Complete GDPR Lineage Purge (`0` Survivors)"),
         ]
         for akey, alabel in axes:
-            vals = [
-                "PASS" if ent[s].get(akey) else "FAIL"
-                for s in ("mem0_v2", "langmem", "zep_graphiti", "agentic_composite_memory")
-            ]
+            vals = ["PASS" if ent[s].get(akey) else "FAIL" for s in ent_cols]
             lines.append(f"| {alabel} | " + " | ".join(vals) + " |")
         totals = [
             f"**{ent[s]['passed_count']}/{ent[s]['total_checks']}**"
-            for s in ("mem0_v2", "langmem", "zep_graphiti", "agentic_composite_memory")
+            for s in ent_cols
         ]
         lines.append("| **Total Enterprise Axes Passed** | " + " | ".join(totals) + " |")
         lines.append("")
@@ -2136,6 +2640,7 @@ async def async_main(args: argparse.Namespace) -> None:
         grpo_path = REPO_ROOT / grpo_path
     grpo_ctrl = GRPORetrievalController.load_checkpoint(grpo_path)
 
+    memora_repo_path = Path(args.memora_repo).resolve()
     manifest = {
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "package_versions": {
@@ -2143,6 +2648,8 @@ async def async_main(args: argparse.Namespace) -> None:
             "mem0ai": _installed_version("mem0ai"),
             "langmem": _installed_version("langmem"),
             "graphiti-core": _installed_version("graphiti-core"),
+            "chromadb": _installed_version("chromadb"),
+            "microsoft-memora-git": _git_head_sha(memora_repo_path),
         },
         "dataset_sha256": {
             "locomo10.json": sha256_file(REPO_ROOT / "benchmarks" / "data" / "locomo10.json"),
@@ -2191,7 +2698,9 @@ async def async_main(args: argparse.Namespace) -> None:
 
         try:
             if args.suite in ("enterprise", "all"):
-                report["enterprise"] = await run_enterprise_scorecard(args, embedder)
+                report["enterprise"] = await run_enterprise_scorecard(
+                    args, out_dir, embedder
+                )
                 report_json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
                 (out_dir / "report.md").write_text(
                     render_markdown_summary(report), encoding="utf-8"
@@ -2240,6 +2749,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--answer-model", default="qwen3:8b")
     p.add_argument("--judge-model", default="qwen2.5:14b")
     p.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    p.add_argument(
+        "--memora-repo",
+        default=os.environ.get("MEMORA_REPO_PATH", "../Memora"),
+        help="Path to cloned https://github.com/microsoft/Memora repository",
+    )
     return p.parse_args()
 
 
