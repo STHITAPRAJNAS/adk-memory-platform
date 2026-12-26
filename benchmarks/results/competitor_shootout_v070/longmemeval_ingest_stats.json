@@ -1,0 +1,62 @@
+{
+  "flat_rag": {
+    "all": {
+      "wall_ms": 1221.2195000101929,
+      "llm_calls": 0,
+      "sessions_ingested": 36,
+      "turns_ingested": 418,
+      "ingest_errors": 0,
+      "stored_items": 0
+    }
+  },
+  "mem0_v2": {
+    "all": {
+      "wall_ms": 360835.61070000357,
+      "llm_calls": 75,
+      "sessions_ingested": 36,
+      "turns_ingested": 418,
+      "ingest_errors": 0,
+      "stored_items": 185
+    }
+  },
+  "langmem": {
+    "all": {
+      "wall_ms": 548101.0212000074,
+      "llm_calls": 86,
+      "sessions_ingested": 36,
+      "turns_ingested": 418,
+      "ingest_errors": 0,
+      "stored_items": 18
+    }
+  },
+  "zep_graphiti": {
+    "all": {
+      "wall_ms": 2520071.1721000047,
+      "llm_calls": 643,
+      "sessions_ingested": 36,
+      "turns_ingested": 418,
+      "ingest_errors": 12,
+      "stored_items": 63
+    }
+  },
+  "acm_zero_llm": {
+    "all": {
+      "wall_ms": 5139.4417000010435,
+      "llm_calls": 0,
+      "sessions_ingested": 36,
+      "turns_ingested": 418,
+      "ingest_errors": 0,
+      "stored_items": 418
+    }
+  },
+  "acm_grpo_dual": {
+    "all": {
+      "wall_ms": 2005843.2741000033,
+      "llm_calls": 90,
+      "sessions_ingested": 36,
+      "turns_ingested": 418,
+      "ingest_errors": 14,
+      "stored_items": 733
+    }
+  }
+}

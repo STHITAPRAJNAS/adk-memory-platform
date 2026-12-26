@@ -1,8 +1,12 @@
 # Session Handoff — `adk-memory-platform`
 
-1. **Last Updated**: 2026-12-25 14:55 EST (`Windows`)
+1. **Last Updated**: 2026-12-25 23:30 EST (`Windows`)
 2. **Current Goal & Status**:
-   - **`v0.7.0` Released (Committed, Pushed & Tagged) — PyTorch GRPO Policy + 50-Pod Optimistic-CAS + OpenSearch 2.18 Live Validation + Frozen LoCoMo (Cat 1–5) & Unmodified LongMemEval-S Benchmarks Complete (`45/45` pytest [`36` standalone unit/GRPO/CAS/stat + `9` live 4-container Docker + GPU Ollama E2E] + `ruff` 0 errors)**:
+   - **`v0.7.0` Live on PyPI & GitHub + Frozen-Hash Open-Source Competitor Benchmark (`Mem0 v2.2.1`, `LangMem v0.0.30`, `Zep Graphiti v1.0.1`) Published (`45/45` pytest + `ruff` 0 errors)**:
+     0. **Head-to-Head Open-Source Competitor Shootout (`benchmarks/competitor_shootout.py`, `docs/benchmarks_competitors.md`, `benchmarks/results/competitor_shootout_v070/`)**:
+        - Benchmarked `agentic-composite-memory==0.7.0` (`acm_zero_llm` + `acm_grpo_dual`) against unmodified upstream `mem0ai==2.2.1` (Docker Postgres `pgvector`), `langmem==0.0.30` (LangGraph `BaseStore` + `trustcall`), `graphiti-core==1.0.1` (Zep Neo4j 5), and `flat_rag` under identical `nomic-embed-text`, `qwen3:8b` (`think=false`) answerer, and independent `qwen2.5:14b` judge:
+        - **Held-Out LoCoMo Categories 1–5 (`n = 193`)**: `acm_grpo_dual` **`74.09%`** beats every competitor significantly ($p < 0.05$ across all 4: `+10.88 pp` vs Zep Graphiti `63.21%` [44W/23L, $p = 0.0139$, `3.47×` fewer ingest LLM calls, `3.06×` faster], `+8.29 pp` vs `flat_rag` `65.80%` [$p = 0.0402$], `+25.90 pp` vs Mem0 `48.19%` [$p < 10^{-8}$], `+49.22 pp` vs LangMem `24.87%` [$p < 10^{-16}$]); `acm_zero_llm` **`69.95%`** & **`#1` Token F1 `0.5443`** at `6.6s` (`0` LLM calls, `281×` faster than Graphiti).
+        - **LongMemEval-Oracle (`n = 21` stratified `3 × 7`) & 6-Axis Enterprise Scorecard**: `acm_zero_llm` leads all 4 memory libraries (`57.14%`, `#1` F1 `0.3138` in `5.1s` vs `47.62%` Mem0 [`360.8s`], `47.62%` Graphiti [`2,520.1s`], `33.33%` LangMem [`548.1s`]; 2-session `flat_rag` `71.43%` raw-essay tradeoff documented symmetrically), and passes **`6/6` Enterprise Production & Adversarial axes** (vs `3/6` Graphiti, `2/6` Mem0, `2/6` LangMem).
      1. **PyTorch GRPO Retrieval Policy Network, Controller & Trainer (`src/agentic_memory_sdk/grpo_policy.py`, `benchmarks/train_grpo_policy.py`, `benchmarks/models/grpo_locomo_c0_c1.pt`)**:
         - Implemented `GRPOPolicyNetwork(torch.nn.Module)` (Residual MLP + Multi-Head Candidate Self-Attention scoring `{STOP, RE_QUERY, EXPAND(f_1..f_M)}`), `GRPORetrievalController`, and `GRPOTrainer` (group-relative normalized advantages $\hat{A}_i = (R_i - \mu_G)/(\sigma_G + \epsilon)$, PPO-clipped importance ratios, and exact categorical $\mathbb{D}_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$), wired as `RetrievalStrategy.GRPO_POLICY = "grpo_policy"` (`ADK_GRPO_CHECKPOINT_PATH`) across SDK, FastAPI `POST /v1/memory/search`, and CLI (`[rl]` extra).
         - Trained `benchmarks/models/grpo_locomo_c0_c1.pt` (SHA-256 `43081d98d0859581...`) strictly on LoCoMo Conversations 0 & 1 (`233` queries): greedy reward rose from `4.2335` (untrained) / `4.5834` (BC warm-start $\pi_{\text{ref}}$) to **`4.6520`** (`76.10%` recall at `942.4` tokens, `-54.2%` vs unconditional 3-step expansion).
@@ -18,8 +22,8 @@
 3. **Recent Changes**:
    - `adk-memory-platform/src/agentic_memory_sdk/{grpo_policy.py,harmonic.py,models.py,ports.py,service.py,adk_integration.py,langgraph_integration.py,__init__.py,adapters/session_stores.py,adapters/opensearch_seed.py,server/api.py,sql/001_postgres_rls_and_partitions.sql}`
    - `adk-memory-platform/{docker-compose.yml,pyproject.toml,docs/sql/001_postgres_rls_and_partitions.sql}`
-   - `adk-memory-platform/benchmarks/{train_grpo_policy.py,locomo_ablation.py,longmemeval_ablation.py,models/grpo_locomo_c0_c1.pt,models/grpo_locomo_c0_c1_metrics.json,results/locomo_heldout_c2_cat1_5_pg_grpo/*,results/longmemeval_s_pg_grpo_63_ctx8k/*,results/longmemeval_s_pg_grpo_63/*}`
+   - `adk-memory-platform/benchmarks/{competitor_shootout.py,train_grpo_policy.py,locomo_ablation.py,longmemeval_ablation.py,models/grpo_locomo_c0_c1.pt,models/grpo_locomo_c0_c1_metrics.json,results/competitor_shootout_v070/*,results/locomo_heldout_c2_cat1_5_pg_grpo/*,results/longmemeval_s_pg_grpo_63_ctx8k/*,results/longmemeval_s_pg_grpo_63/*}`
    - `adk-memory-platform/tests/{test_composite_memory_platform.py,test_a2a_docker_e2e.py}`
-   - `adk-memory-platform/{README.md,docs/README.md,docs/benchmarks_locomo.md,docs/benchmarks_longmemeval.md,docs/api_and_mcp_reference.md}`
+   - `adk-memory-platform/{README.md,docs/README.md,docs/benchmarks_competitors.md,docs/benchmarks_locomo.md,docs/benchmarks_longmemeval.md,docs/api_and_mcp_reference.md}`
 4. **Next Steps / Blockers**:
    - Ready to commit/push to GitHub (excluding the local Medium article artifact) or cut a `v0.7.0` PyPI release whenever requested by the owner.
