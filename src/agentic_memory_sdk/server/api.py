@@ -636,7 +636,7 @@ def create_memory_platform_app(
     try:
         _api_version = _pkg_version("agentic-composite-memory")
     except PackageNotFoundError:
-        _api_version = "0.7.0"
+        _api_version = "0.7.1"
 
     app = FastAPI(
         title="ADK Enterprise Composite Memory Platform API",

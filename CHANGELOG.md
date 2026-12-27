@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-26
+
+### Added
+- **Zero-LLM Chronological 2–3 Hop Bridge Entity Resolver (`IterativePolicyRetriever._extract_bridge_requery`, `harmonic.py`)**:
+  - Added deterministic multi-hop bridge `RE_QUERY` resolution across 2- and 3-hop relational chains (`A -> B -> C`) where intermediate bridge entities are unnamed in the user query and may be overwritten over time. Inspects the latest chronologically dated anchor episode (`session_date`, `session_idx`, `session_turn_index`), computes uncovered query predicates (`q_tokens - anchor_ep_tokens`), and executes secondary `RE_QUERY` hops anchored on the discovered entity with `0` query-time LLM calls.
+- **Bounded Essay Segmentation & Starvation-Safe Parent-Segment Hydration (`TopicalConversationSegmenter`, `HarmonicFrontierExpander`, `harmonic.py`)**:
+  - Added `max_segment_chars: int = 3200` to `TopicalConversationSegmenter.segment_turns` (enforced once `min_turns_per_segment` is satisfied) so long multi-paragraph essay turns split cleanly into ~700-token segments.
+  - Added `_window_oversized_parent_text` empty-parent starvation protection to `HarmonicFrontierExpander.hydrate_parent_segments` so queries whose top parent segment exceeds `max_hydration_tokens` hydrate a query-focused passage window instead of returning `0` parents while keeping covered child turns un-collapsed.
+- **4-Suite 7-System Frozen-Hash Open-Source Competitor & Forgetting-Aware (`FAMA`) Benchmarks (`benchmarks/competitor_shootout.py`, `benchmarks/conflict_resolution_fama.py`, `docs/benchmarks_competitors.md`)**:
+  - Benchmarked `agentic-composite-memory` head-to-head against `microsoft/Memora@dec3f8f2444e` (`PromptedPolicyRetriever` + ChromaDB + BM25 RRF), `graphiti-core==1.0.1` (Zep Neo4j 5), `mem0ai==2.2.1` (PostgreSQL `pgvector`), `langmem==0.0.30` (LangGraph `BaseStore` + `trustcall`), and `flat_rag` under identical Docker DBs, `nomic-embed-text`, `qwen3:8b` (`think=false`), and independent `qwen2.5:14b` judge:
+    1. **Held-Out `LoCoMo` Categories 1–5 (`n = 193`, incl. Adversarial Abstention)**: `acm_grpo_dual` ranks **`#1` at `74.09%`** (`900`-token conversational budget: `+4.14 pp` over `microsoft/Memora` `69.95%` with `0` vs. `2.18` query LLM calls and `7.05×` fewer ingest LLM calls; `+10.88 pp` over Zep Graphiti `63.21%` [$p = 0.0139$]; `+8.29 pp` over `flat_rag` `65.80%` [$p = 0.0402$]; `+25.90 pp` over Mem0; `+49.22 pp` over LangMem), while `acm_zero_llm` reaches **`72.54%` (`#1` Token F1 `0.5275`, `#1` Single-Hop `84.88%`)** in `7.5 s` (`0` LLM calls) at generous `top-K = 15`.
+    2. **Unmodified `MemoryAgentBench` `Conflict_Resolution` & `FAMA` (`n = 100`, `455` counterfactual updates across `19` sessions)**: `acm_grpo_dual` ranks **`#1` at `87.00%` Judge Acc. / `87.00%` Official Substring EM / `0.8683` Token F1 / `92.73%` `#1` Overwritten `FAMA` (`5.45%` `#1` lowest stale leakage) / `70.00%` `#1` Multi-Hop Conflict / `100%` Retention Control**—statistically significantly ($p < 0.05$) beating every competitor and `flat_rag` (`+9.00 pp` over `microsoft/Memora` `78.00%` [$p = 0.0490$], `+9.00 pp` over `flat_rag` [$p = 0.0225$], `+11.00 pp` over Mem0 `76.00%` [$p = 0.0074$], `+15.00 pp` over Graphiti `72.00%` [$p = 0.0015$], `+86.00 pp` over LangMem [$p < 10^{-16}$]) at `0` query LLM calls, `9.01×` faster retrieval, and `2.41×` fewer prompt tokens; `acm_zero_llm` ranks **`#2` overall (`81.00%` / `82.00%` EM)** in `4.4 s` (`0` LLM calls).
+    3. **Unmodified `LongMemEval` All 7 Official Capabilities (`n = 21`)**: `acm_grpo_dual` ranks **`#1` at `85.71%` (`#1` Token F1 `0.3612`, `100%` on 5 of 7 buckets, `0` losses to Memora/Graphiti/Mem0/LangMem)**—beating `microsoft/Memora` (`76.19%`, `+9.52 pp`, `4.75×` fewer write LLM calls), `flat_rag` (`80.95%`), Graphiti (`47.62%`, $p = 0.0078$), Mem0 (`47.62%`, $p = 0.0078$), and LangMem (`33.33%`, $p = 0.0010$).
+    4. **6-Axis Enterprise Production & Security Scorecard**: `agentic-composite-memory` passes **`6/6`** vs. `3/6` Graphiti and `2/6` each for `microsoft/Memora`, Mem0, and LangMem.
+
+### Fixed
+- **Bounded Ollama JSON Output Generation & Single-GPU Context Stability (`llm_extractors.py`, `service.py`)**:
+  - Added `num_predict: int = 1024`, `num_ctx: int = 8192`, `seed: int = 42`, and model-family `think` guard to `build_ollama_json_llm_fn`, raised `_fetch_user_episodes_for_reconciliation` candidate window from `50` to `250`, and made `ADK_FACT_DISTILL_CONCURRENCY` configurable—eliminating unbounded JSON generation timeouts on long essay batches.
+
 ## [0.7.0] - 2026-12-25
 
 ### Added
