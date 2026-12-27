@@ -1,6 +1,6 @@
 # Session Handoff — `adk-memory-platform`
 
-1. **Last Updated**: 2026-12-26 19:15 EST (`Windows`)
+1. **Last Updated**: 2026-12-27 12:55 EST (`Windows`)
 2. **Current Goal & Status**:
    - **`v0.7.1` Released on PyPI & GitHub + Complete 4-Suite Competitor & Generous-Token Victory Benchmarks Published (`agentic-composite-memory` `#1` Across All 4 Suites vs. `microsoft/Memora@dec3f8f2444e`, `Zep Graphiti v1.0.1`, `Mem0 v2.2.1`, `LangMem v0.0.30`; `46/46` pytest [`37` standalone + `9` live Docker], `ruff` 0 errors)**:
      0. **General-Purpose SDK Retrieval & Hydration Upgrades + 4-Suite Frozen-Hash Competitor Wins (`src/agentic_memory_sdk/{harmonic.py,llm_extractors.py,service.py}`, `docs/benchmarks_competitors.md`)**:
@@ -18,6 +18,7 @@
    - `adk-memory-platform/tests/test_composite_memory_platform.py`
    - `adk-memory-platform/benchmarks/{competitor_shootout.py,conflict_resolution_fama.py}`
    - `adk-memory-platform/benchmarks/results/{competitor_shootout_v070_generous/*,fama_gen_v070/*}`
-   - `adk-memory-platform/{README.md,HANDOFF.md,docs/README.md,docs/benchmarks_competitors.md,docs/best_practices_guide.md,docs/local_setup_and_testing.md}`
+   - `adk-memory-platform/examples/{README.md,01_minimal_quickstart.py,02_adk_and_langgraph_v07.py}`
+   - `adk-memory-platform/{README.md,HANDOFF.md,docs/README.md,docs/api_and_mcp_reference.md,docs/benchmarks_competitors.md,docs/best_practices_guide.md,docs/local_setup_and_testing.md,docs/real_world_usage_and_recipes.md}`
 4. **Next Steps / Blockers**:
    - `v0.7.1` live on GitHub Releases & PyPI; optional cloud-model (`gpt-4.1-mini` / `gemini-2.5-flash`) leaderboard run when desired.

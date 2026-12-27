@@ -10,7 +10,7 @@ A lightweight-first, **Dual-Fidelity Conversational & Composite Memory SDK** for
 
 ## Documentation Hub (`docs/`)
 
-- **[Documentation Index](./docs/README.md)**
+- **[Documentation Index](./docs/README.md)** · **[Runnable Examples & Learning Path (`examples/`)](./examples/README.md)**
 - **[Enterprise Adoption & Step-by-Step Multi-Domain Rollout Guide (Infra, BYOA/RBAC, Auto-Graph & Human Steward APIs)](./docs/enterprise_adoption_and_rollout_guide.md)**
 - **[Domain Pack Authoring & Ontology Engineering Guide (6 Creation Methods + Retail & Payment Processing Blueprints)](./docs/domain_pack_authoring_guide.md)**
 - **[Enterprise Best Practices & Production Go-Live Guide](./docs/best_practices_guide.md)**
@@ -56,6 +56,60 @@ from agentic_composite_memory import CompositeMemoryService, RemoteCompositeMemo
 # or
 from agentic_memory_sdk import CompositeMemoryService, RemoteCompositeMemoryService
 ```
+
+---
+
+## 60-Second Quickstart (Zero Infrastructure Required)
+
+Run dual-fidelity cue-anchored memory, multi-hop bridge retrieval (`iterative_policy`), PII scrubbing, and single-call 5-layer prompt hydration locally in seconds using only the base install (`pydantic` + `httpx`), then swap one line for PostgreSQL (`pgvector` + RLS) or local Ollama (`qwen3:8b` + `nomic-embed-text`) — full runnable script in [`examples/01_minimal_quickstart.py`](./examples/01_minimal_quickstart.py):
+
+```python
+import asyncio
+from agentic_composite_memory import (
+    CompositeMemoryService, DeterministicHashEmbeddingAdapter,
+    Event, InMemoryUnifiedAdapter, RuleBasedMockExtractorAdapter, types,
+)
+
+def turn(text: str, author: str = "user") -> Event:
+    return Event(author=author, content=types.Content(role=author, parts=[types.Part.from_text(text=text)]))
+
+async def main() -> None:
+    store = InMemoryUnifiedAdapter()
+    # In production: CompositeMemoryService.from_postgres_stack(dsn="postgresql://...", ...)
+    memory = CompositeMemoryService(
+        registry_adapter=store, seed_store_adapter=store, graph_adapter=store,
+        embedding_adapter=DeterministicHashEmbeddingAdapter(dim=128),  # or OllamaEmbeddingAdapter()
+        extractor_adapter=RuleBasedMockExtractorAdapter(),             # or OllamaOntologyExtractorAdapter()
+    )
+
+    await memory.add_events_to_memory(
+        app_name="retail:concierge", user_id="maya", session_id="s1",
+        events=[
+            turn("Order ORD-88410 ships from FC-Seattle-01."),
+            turn("FC-Seattle-01 clears cold-chain freight via Kuehne-Nagel-01."),
+            turn("I prefer UPS Next Day Air delivery."),
+        ],
+    )
+
+    # Zero-LLM multi-hop bridge recall (`ORD-88410 -> FC-Seattle-01 -> Kuehne-Nagel-01`)
+    recalled, trace = await memory.search_memory_with_trace(
+        app_name="retail:concierge", user_id="maya",
+        query="Which customs broker handles ORD-88410 and what shipping speed do I prefer?",
+        retrieval_strategy="iterative_policy",
+    )
+    hydrated = await memory.hydrate_session_prompt(
+        app_name="retail:concierge", user_id="maya",
+        query="Summarize ORD-88410 routing and delivery preferences.", max_tokens=900,
+    )
+    print(
+        f"Recalled {len(recalled.memories)} blocks ({[s.action for s in trace]}) | "
+        f"Prompt tokens: {hydrated.estimated_tokens} (layers={hydrated.layers_included})"
+    )
+
+asyncio.run(main())
+```
+
+> **Next Starter Scripts:** Run [`examples/01_minimal_quickstart.py`](./examples/01_minimal_quickstart.py) and [`examples/02_adk_and_langgraph_v07.py`](./examples/02_adk_and_langgraph_v07.py), or browse the **[Progressive Examples Guide](./examples/README.md)**.
 
 ---
 
@@ -167,58 +221,84 @@ service = CompositeMemoryService.from_postgres_stack(
 )
 ```
 
-### Pattern 2: Co-Hosted FastAPI Service + `RemoteCompositeMemoryService` (Google ADK)
+### Pattern 2: Native Google ADK `BasePlugin` + Durable `BaseSessionService` (`v0.7+`)
 ```python
 from google.adk.agents import LlmAgent
 from google.adk.runners import Runner
 from agentic_composite_memory import (
+    CompositeAdkSessionService,
+    CompositeMemoryAdkPlugin,
     RemoteCompositeMemoryService,
     get_adk_memory_tools,
-    non_blocking_memory_commit_callback,
 )
 
 remote_memory = RemoteCompositeMemoryService(base_url="http://memory-platform:8095")
+
+# Durable multi-pod ADK session store with rolling window compaction & auto-consolidation
+session_service = CompositeAdkSessionService(
+    remote_memory, max_verbatim_events=12, auto_consolidate_every_n=4
+)
+
+# Zero-boilerplate plugin: auto-recalls before model, records tool traces, commits in background
+memory_plugin = CompositeMemoryAdkPlugin(
+    remote_memory,
+    default_app_name="nordstrom_global:order_concierge",
+    retrieval_strategy="iterative_policy",
+)
 
 agent = LlmAgent(
     name="order_concierge",
     model="gemini-2.5-flash",
     tools=get_adk_memory_tools(remote_memory, default_app_name="nordstrom_global:order_concierge"),
-    after_agent_callback=non_blocking_memory_commit_callback,
 )
 
-runner = Runner(app_name="nordstrom_global:order_concierge", agent=agent, memory_service=remote_memory)
+runner = Runner(
+    app_name="nordstrom_global:order_concierge",
+    agent=agent,
+    session_service=session_service,
+    memory_service=remote_memory,
+    plugins=[memory_plugin],
+)
 ```
 
-### Pattern 3: LangGraph & LangChain Integration (`BaseStore`, `StateGraph` Nodes & Tools)
+### Pattern 3: LangGraph Checkpointer, Model Hooks, `BaseStore` & Tools (`v0.7+`)
 ```python
 from agentic_composite_memory import (
+    CompositeLangGraphCheckpointer,
     LangGraphCompositeMemoryStore,
     RemoteCompositeMemoryService,
     create_langgraph_memory_nodes,
+    create_langgraph_model_hooks,
     get_langgraph_memory_tools,
 )
 
 remote_memory = RemoteCompositeMemoryService(base_url="http://memory-platform:8095")
 
-# A) Drop-in LangGraph BaseStore: builder.compile(store=lg_store)
-lg_store = LangGraphCompositeMemoryStore(
+# A) Durable JSON+base64 (zero-pickle) multi-pod Checkpointer + LangGraph BaseStore
+checkpointer = CompositeLangGraphCheckpointer(
     remote_memory,
     default_app_name="nordstrom_global:order_concierge",
     default_user_id="shopper_maya_lin",
 )
-
-# B) Pre-built StateGraph Nodes (recall_node, check_answerable_node, commit_node)
-nodes = create_langgraph_memory_nodes(
+lg_store = LangGraphCompositeMemoryStore(
     remote_memory,
     default_app_name="nordstrom_global:order_concierge",
-    inject_system_message=True,
+    default_user_id="shopper_maya_lin",
+    retrieval_strategy="iterative_policy",
 )
 
-# C) LangGraph ReAct / ToolNode Tools (StructuredTool compatible)
-tools = get_langgraph_memory_tools(
+# B) Zero-boilerplate pre/post model hooks for `create_react_agent`
+hooks = create_langgraph_model_hooks(
     remote_memory,
     default_app_name="nordstrom_global:order_concierge",
+    default_user_id="shopper_maya_lin",
 )
+# graph = create_react_agent(model, tools, checkpointer=checkpointer, store=lg_store,
+#                            pre_model_hook=hooks.pre_model_hook, post_model_hook=hooks.post_model_hook)
+
+# C) Or explicit StateGraph Nodes (`recall_node`, `commit_node`, `dream_node`) & StructuredTools
+nodes = create_langgraph_memory_nodes(remote_memory, default_app_name="nordstrom_global:order_concierge")
+tools = get_langgraph_memory_tools(remote_memory, default_app_name="nordstrom_global:order_concierge")
 ```
 
 ### Pattern 4: Model Context Protocol (MCP `2026-07-28` & `2025-11-25` Server)
@@ -323,10 +403,14 @@ See **[docs/api_and_mcp_reference.md](./docs/api_and_mcp_reference.md)** for ful
 You can test the full multi-backend platform locally using the included [`docker-compose.yml`](./docker-compose.yml):
 
 ```bash
+# 0. Run the zero-infrastructure 60-second quickstarts (<2 seconds, no Docker required)
+uv run python examples/01_minimal_quickstart.py
+uv run python examples/02_adk_and_langgraph_v07.py
+
 # 1. Start PostgreSQL 16 (pgvector + RLS), Neo4j 5, Redis 7, and OpenSearch 2.18
 docker compose up -d --wait
 
-# 2. Run the standalone unit, adversarial, GRPO, 50-writer CAS & statistical regression test suite (36 tests)
+# 2. Run the standalone unit, adversarial, GRPO, 50-writer CAS & statistical regression test suite (37 tests)
 uv run --extra dev pytest tests/test_composite_memory_platform.py tests/test_benchmark_stats.py -v
 
 # 3. Run the live 4-container Docker + GPU Ollama + OpenSearch 2.18 + 50-Pod CAS + Native ADK/LangGraph/MCP E2E suite (9 tests)

@@ -7,7 +7,10 @@ This guide provides complete, copy-pasteable production recipes for **`agentic-c
 4. **Database Topologies (100% PostgreSQL, 100% Redis, or Hybrid Multi-Backend)**
 5. **Enterprise Cloud Database Authentication & mTLS (AWS IAM, GCP Cloud SQL, Azure Entra ID)**
 6. **Multi-Provider LLM & Embedding Adapters (Gemini, Bedrock, OpenAI/vLLM, Ollama, Local HuggingFace)**
-7. **Harmonic Policy Retrieval, Topical Segmentation & Runbook Document Ingestion (`v0.4.0`)**
+7. **Harmonic Policy Retrieval, Topical Segmentation & Runbook Document Ingestion (`v0.4.0`–`v0.7.1`)**
+
+> [!TIP]
+> **New to the SDK?** Start with the zero-infrastructure starter scripts in [`examples/01_minimal_quickstart.py`](../examples/01_minimal_quickstart.py) and [`examples/02_adk_and_langgraph_v07.py`](../examples/02_adk_and_langgraph_v07.py) (indexed in [`examples/README.md`](../examples/README.md)) to see `CompositeAdkSessionService`, `CompositeMemoryAdkPlugin`, `CompositeLangGraphCheckpointer`, `create_langgraph_model_hooks`, `hydrate_session_prompt`, and `FactAwareSemanticCache` in ~100 lines.
 
 ---
 
@@ -78,19 +81,32 @@ await registrar.onboard_app(
 )
 
 # 4. Attach directly to a Google ADK Agent & Runner
+#    (`v0.7+` Zero-Boilerplate: `CompositeMemoryAdkPlugin` + `CompositeAdkSessionService` auto-handle
+#     before-model recall, tool-trace capture, rolling window compaction & background memory commits!)
+from agentic_composite_memory import CompositeAdkSessionService, CompositeMemoryAdkPlugin
+
+adk_sessions = CompositeAdkSessionService(service, max_verbatim_events=12, auto_consolidate_every_n=4)
+adk_plugin = CompositeMemoryAdkPlugin(
+    service,
+    default_app_name="aurora_retail:returns_concierge_agent",
+    retrieval_strategy="iterative_policy",
+)
+
 concierge_agent = LlmAgent(
     name="returns_concierge_agent",
     model="gemini-2.5-flash",
     instruction="You are a VIP Retail Returns Concierge. Always check composite memory first.",
     tools=get_adk_memory_tools(service, default_app_name="aurora_retail:returns_concierge_agent"),
-    after_agent_callback=non_blocking_memory_commit_callback,
 )
 
 runner = Runner(
     app_name="aurora_retail:returns_concierge_agent",
     agent=concierge_agent,
+    session_service=adk_sessions,
     memory_service=service,
+    plugins=[adk_plugin],
 )
+# (Legacy `after_agent_callback=non_blocking_memory_commit_callback` remains fully supported.)
 ```
 
 ---

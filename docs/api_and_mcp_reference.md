@@ -471,7 +471,7 @@ curl -X POST http://localhost:8095/mcp/http/ \
 ```
 
 #### Example C: Lightweight Stateless REST-to-MCP RPC (`POST /v1/mcp/call`)
-Ideal for microservices, webhook workers, or non-MCP HTTP clients that want to invoke any of the 18 MCP tools with plain JSON:
+Ideal for microservices, webhook workers, or non-MCP HTTP clients that want to invoke any of the 27 MCP tools with plain JSON:
 ```bash
 curl -X POST http://localhost:8095/v1/mcp/call \
   -H "Content-Type: application/json" \

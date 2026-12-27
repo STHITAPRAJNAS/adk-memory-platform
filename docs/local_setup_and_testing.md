@@ -6,17 +6,18 @@ This guide walks through setting up the complete local multi-backend infrastruct
 
 ## 1. Local Docker Infrastructure Setup
 
-The repository includes a ready-to-run [`docker-compose.yml`](../docker-compose.yml) that provisions all 3 production storage engines with healthchecks and automatic PostgreSQL Row-Level Security (RLS) + `pgvector` HNSW initialization ([`docs/sql/001_postgres_rls_and_partitions.sql`](./sql/001_postgres_rls_and_partitions.sql)):
+The repository includes a ready-to-run [`docker-compose.yml`](../docker-compose.yml) that provisions all 4 production storage engines with healthchecks and automatic PostgreSQL Row-Level Security (RLS) + `pgvector` HNSW initialization ([`docs/sql/001_postgres_rls_and_partitions.sql`](./sql/001_postgres_rls_and_partitions.sql)):
 
 | Container | Image | Host Port | Credentials / URI | Role in Platform |
 | :--- | :--- | :--- | :--- | :--- |
-| **`adk-memory-postgres`** | `pgvector/pgvector:pg16` | `5433 -> 5432` | Runtime (RLS-enforced): `postgresql://platform_app_user:platform_secret@127.0.0.1:5433/adk_memory_platform` · Admin DDL (`init-db` / `migrate-db`): `platform_admin` | Tenant Registry, Episodic & Seed Store (`pgvector` HNSW + BM25 GIN + RLS), Transactional Outbox |
+| **`adk-memory-postgres`** | `pgvector/pgvector:pg16` | `5433 -> 5432` | Runtime (RLS-enforced): `postgresql://platform_app_user:platform_secret@127.0.0.1:5433/adk_memory_platform` · Admin DDL (`init-db` / `migrate-db`): `platform_admin` | Tenant Registry, Episodic & Seed Store (`pgvector` HNSW + BM25 GIN + RLS), Sessions, Revisions, Transactional Outbox |
 | **`adk-memory-neo4j`** | `neo4j:5-community` | `7687` (Bolt), `7474` (HTTP) | `bolt://127.0.0.1:7687` (`neo4j` / `platform_secret`) | Tier-2 Bi-Temporal Knowledge Graph (`t_valid`, `t_invalid`) & Tier-3 Reasoning Traces |
-| **`adk-memory-redis`** | `redis:7-alpine` | `6379` | `redis://127.0.0.1:6379/0` | Sub-5ms Tier-3 Procedural Playbook Cache & Working Memory |
+| **`adk-memory-redis`** | `redis:7-alpine` | `6379` | `redis://127.0.0.1:6379/0` | Sub-5ms Tier-3 Procedural Playbook Cache, Semantic Cache, Lua-CAS Sessions & Working Memory |
+| **`adk-memory-opensearch`** | `opensearchproject/opensearch:2.18.0` | `9200` | `http://127.0.0.1:9200` | Optional Lucene k-NN + BM25 Episodic/Semantic Seed Store (`ADK_SEED_BACKEND=opensearch`) |
 
 ### Start the Containers
 ```bash
-# Start all 3 containers and wait until healthchecks pass
+# Start all 4 containers and wait until healthchecks pass
 docker compose up -d --wait
 
 # Verify container health
@@ -132,7 +133,7 @@ The benchmark executes **4 collaborating agent frameworks** (**Google ADK**, **L
 | **7. Pre-Flight Hallucination Gate (`check_answerable`)** *(Detects `"return on ad spend"` gap & unanswerable queries)* | **0.0%** | **100.0%** *(`ANSWERABLE` / `PARTIAL` / `UNANSWERABLE`)* | **`+100.0%` Pre-Flight Hallucination Prevention** |
 | **8. Autonomous Schema Induction & Evolution** *(SQL DDL + Ossie YAML + Steward Certify + `min_support_count=2` promotion)* | **N/A** | **100.0% Verified** *(Promoted `ColdChainShipment`, synthesized Entity Dossiers)* | **Zero-Touch Ontology Evolution** |
 | **9. Layer-0 Cognitive Memory Contracts** *(`p:PolicyGuardrail` & `p:EpisodicLesson` compaction immunity + `p:WorkingHypothesis` epistemic collapse protection)* | **0.0%** | **100.0% Verified** *(Pinned in Postgres + Neo4j active fact protected)* | **Compaction-Safe Guardrails & Epistemic Safety** |
-| **10. Enterprise Parity Layers (`v0.2.x`–`v0.3.0`)** *(Cognitive reconciliation `ADD/UPDATE/RESOLVE/EXPIRE/MANUAL_EDIT`, TTL sweep, Working Blocks, `/ui`, `/metrics`, 18 MCP tools)* | **0.0%** | **100.0% Verified** *(Live Postgres revisions & TTL sweep)* | **Full Lifecycle Governance & Observability** |
+| **10. Enterprise Parity Layers (`v0.2.x`–`v0.7.x`)** *(Cognitive reconciliation `ADD/UPDATE/RESOLVE/EXPIRE/MANUAL_EDIT`, TTL sweep, Working Blocks, `/ui`, `/metrics`, 27 MCP tools + `compact` Search Mode)* | **0.0%** | **100.0% Verified** *(Live Postgres revisions & TTL sweep)* | **Full Lifecycle Governance & Observability** |
 | **11. Dual-Fidelity Cue-Anchored & Iterative Policy Retrieval** *(`harmonic_cue_anchors` fail-closed RLS under `platform_app_user`, `cue_only` dereferencing, `iterative_policy` relative-pointer resolution)* | **0.0%** *(Single-shot misses pointer target)* | **100.0% Verified** *(`INIT_RETRIEVE -> EXPAND -> RE_QUERY -> STOP` resolves `Kuehne-Nagel-Broker-01`)* | **`+100.0%` Relative-Pointer & Multi-Cue Recall Lift** |
 | **12. Topical Segmentation, Multi-Query, 1–3 Filter, Runbook Builder & Redis Cues** *(`segment_topically`, `decompose_query`, `enable_relevance_filter`, `ingest_document` SOP -> Redis Playbook, live Redis `cue_only` + GDPR purge)* | **0.0%** | **100.0% Verified** *(Multi-clause recall + Redis SOP auto-registration + 0 residual cues post-purge)* | **Full Multi-Backend & Multi-Format Parity** |
 
