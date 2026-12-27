@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-27
+
 ### Added
 - **Versioned, SHA-256 Checksum-Verified PostgreSQL Schema Migrations (`sql/migrations/`, `PostgresPgVectorAdapter.run_migrations`, `adk-memory migrate-db --status`)**:
   - Replaced single-file DDL replay with numbered, per-version transactional SQL migrations (`001_baseline_rls_and_partitions.sql`, `002_sessions_and_background_tasks_rls.sql`) tracked in `platform_schema_migrations` (`version`, `filename`, `checksum_sha256`, `applied_at`).

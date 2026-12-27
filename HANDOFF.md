@@ -1,9 +1,9 @@
 # Session Handoff — `adk-memory-platform`
 
-1. **Last Updated**: 2026-12-27 16:25 EST (`Windows`)
+1. **Last Updated**: 2026-12-27 16:45 EST (`Windows`)
 2. **Current Goal & Status**:
-   - **Post-`v0.8.0` Principal-Engineer Hardening Complete on `main` (`v0.8.0` Live on PyPI & GitHub; `49/49` pytest [`40` standalone across 5 domain suites + `9` live 4-container Docker + GPU Ollama E2E] with `0` warnings, `mypy` `0` errors across 43 source files, `ruff` `0` errors)**:
-     0. **Post-`v0.8.0` Review Hardening (`harmonic*.py` + Domain Test Suites + Checksum SQL Migrations + `mypy` + Zero Deprecations)**:
+   - **`v0.8.1` Released on PyPI & GitHub (`49/49` pytest [`40` standalone across 5 domain suites + `9` live 4-container Docker + GPU Ollama E2E] with `0` warnings, `mypy` `0` errors across 43 source files, `ruff` `0` errors)**:
+     0. **`v0.8.1` Engineering Hardening (`harmonic*.py` + Domain Test Suites + Checksum SQL Migrations + `mypy` + Zero Deprecations)**:
         - Decomposed `harmonic.py` (`3,543 -> 1,614` lines) into `harmonic_distiller.py`, `harmonic_pipeline.py`, and `harmonic_documents.py` (100% backwards-compatible re-exports), and split `tests/test_composite_memory_platform.py` (`6,957` lines) into 4 focused domain test suites (`test_ontology_graph_and_governance.py`, `test_server_mcp_and_security.py`, `test_harmonic_retrieval_and_grpo.py`, `test_sessions_adapters_and_dreaming.py`).
         - Upgraded `PostgresPgVectorAdapter` and `adk-memory migrate-db` / `init-db` to numbered, SHA-256 checksum-verified transactional SQL migrations (`sql/migrations/001_baseline_rls_and_partitions.sql`, `002_sessions_and_background_tasks_rls.sql`) tracked in `platform_schema_migrations` with loud tamper detection and `adk-memory migrate-db --status`.
         - Added PEP 561 `py.typed`, `_ServiceMixinHost` `TYPE_CHECKING` contract, `[tool.mypy]` + `mypy` CI/Release gates (`0` errors across 43 source files; caught and fixed missing `PostgresPgVectorAdapter._ensure_tenant_partitions` and `AwsIamDatabaseAuthProvider` host/port/username defaults), narrowed overly broad `except Exception:` blocks, and added `CompositeAdkSessionService(default_tenant_id=...)` for ADK 2.x `google.adk.apps.App` (`0` pytest deprecation warnings).
@@ -21,4 +21,4 @@
    - `adk-memory-platform/tests/{test_ontology_graph_and_governance.py,test_server_mcp_and_security.py,test_harmonic_retrieval_and_grpo.py,test_sessions_adapters_and_dreaming.py}`
    - `adk-memory-platform/{pyproject.toml,.github/workflows/ci.yml,.github/workflows/release.yml,CHANGELOG.md,README.md,HANDOFF.md,docs/*}`
 4. **Next Steps / Blockers**:
-   - `v0.8.0` live on PyPI & GitHub Releases with post-`v0.8.0` engineering hardening on `main` (ready for `v0.8.1` / `v0.9.0` whenever requested); optional cloud-model (`gpt-4.1-mini` / `gemini-2.5-flash`) full-dataset sweep when desired in the future.
+   - `v0.8.1` live on PyPI & GitHub Releases; optional cloud-model (`gpt-4.1-mini` / `gemini-2.5-flash`) full-dataset sweep when desired in the future.
