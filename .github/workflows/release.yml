@@ -27,7 +27,7 @@ jobs:
         run: pip install torch --index-url https://download.pytorch.org/whl/cpu
 
       - name: Install dependencies
-        run: pip install -e ".[dev,server,ontology,adk,langgraph,rl]"
+        run: pip install -e ".[dev,server,ontology,adk,langgraph,rl,aws]"
 
       - name: Lint (ruff)
         run: ruff check src/ tests/ examples/ benchmarks/

@@ -6247,3 +6247,711 @@ async def test_multihop_bridge_requery_windowed_parent_hydration_and_max_segment
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_auto_adaptive_parent_hydration_and_grpo_chain_depth_guard():
+    """
+    Adversarial `v0.8.0` regression test verifying:
+      1. `HarmonicFrontierExpander.resolve_adaptive_hydration_tokens` & `max_hydration_tokens="auto"`
+         scaling automatically from ~900 tokens on short casual dialogue segments (median ~150 tokens)
+         up to ~2,800 tokens on long multi-paragraph essay segments (median ~820 tokens).
+      2. End-to-end `max_hydration_tokens="auto"` parity across SDK `search_memory_with_trace`,
+         FastAPI REST `POST /v1/memory/search`, `RemoteCompositeMemoryService`, and MCP `recall_context`.
+      3. `IterativePolicyRetriever._decide_step` respecting a `GRPORetrievalController` `STOP`
+         decision on 1-clause questions (`chain_ops < 2`) while overriding `STOP` on genuine
+         >=2-clause compositional chains (`A -> B -> C`).
+    """
+    from httpx import ASGITransport, AsyncClient
+
+    from agentic_memory_sdk import (
+        CompositeMemoryService,
+        DeterministicHashEmbeddingAdapter,
+        EpisodicRecord,
+        HarmonicFrontierExpander,
+        HarmonicQueryMode,
+        InMemoryUnifiedAdapter,
+        IterativePolicyRetriever,
+        PolicyRetrievalDecision,
+        RemoteCompositeMemoryService,
+        RetrievalStrategy,
+        RuleBasedMockExtractorAdapter,
+        create_memory_platform_app,
+    )
+    from agentic_memory_sdk.service import Event, types
+
+    # 1. Verify mathematical scaling across short chat vs. long essay parent geometries
+    short_parents = [
+        EpisodicRecord(
+            tenant_id="t_auto",
+            app_name="chat_app",
+            user_id="u1",
+            session_id="s1",
+            namespace="app:t_auto:chat_app",
+            author="TopicalEpisode",
+            content_text="Alice: Let's meet Tuesday at 4pm. " * 18,  # ~153 tokens
+            metadata={"is_parent_segment": True},
+        )
+        for _ in range(5)
+    ]
+    short_budget, short_med = HarmonicFrontierExpander.resolve_adaptive_hydration_tokens(
+        short_parents
+    )
+    assert 130 <= short_med <= 180
+    assert short_budget == 900
+
+    long_parents = [
+        EpisodicRecord(
+            tenant_id="t_auto",
+            app_name="essay_app",
+            user_id="u1",
+            session_id="s2",
+            namespace="app:t_auto:essay_app",
+            author="TopicalEpisode",
+            content_text="Architecture deep-dive paragraph covering distributed consensus. "
+            * 50,  # ~812 tokens
+            metadata={"is_parent_segment": True},
+        )
+        for _ in range(5)
+    ]
+    long_budget, long_med = HarmonicFrontierExpander.resolve_adaptive_hydration_tokens(
+        long_parents
+    )
+    assert 750 <= long_med <= 860
+    assert long_budget == 2800
+
+    # 2. Verify end-to-end `"auto"` hydration over SDK, REST `/v1/memory/search`, Remote client, and MCP
+    store = InMemoryUnifiedAdapter()
+    emb = DeterministicHashEmbeddingAdapter(dim=96)
+    svc = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        embedding_adapter=emb,
+        extractor_adapter=RuleBasedMockExtractorAdapter(),
+    )
+    await svc.add_events_to_memory(
+        app_name="t_auto:chat_app",
+        user_id="u1",
+        session_id="chat_s1",
+        segment_topically=True,
+        defer_extraction=True,
+        events=[
+            Event(
+                author="user",
+                content=types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_text(
+                            text="Order ORD-44100 ships via cold-chain carrier PolarFreight-01."
+                        )
+                    ],
+                ),
+            ),
+            Event(
+                author="agent",
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part.from_text(
+                            text="Confirmed: PolarFreight-01 departs Bay 7 at 06:00 UTC."
+                        )
+                    ],
+                ),
+            ),
+        ],
+    )
+
+    _resp, trace = await svc.search_memory_with_trace(
+        app_name="t_auto:chat_app",
+        user_id="u1",
+        query="Which carrier ships Order ORD-44100?",
+        retrieval_strategy=RetrievalStrategy.ITERATIVE_POLICY,
+        hydrate_parent_segments=True,
+        max_hydration_tokens="auto",
+    )
+    hyd_steps = [s for s in trace if s.action == "HYDRATE_PARENTS"]
+    assert hyd_steps and "auto_budget=900 tokens" in hyd_steps[0].reason
+
+    app = create_memory_platform_app(svc, enable_outbox_worker=False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        remote = RemoteCompositeMemoryService(base_url="http://test", http_client=http)
+        rem_resp, rem_trace = await remote.search_memory_with_trace(
+            app_name="t_auto:chat_app",
+            user_id="u1",
+            query="Which carrier ships Order ORD-44100?",
+            retrieval_strategy="iterative_policy",
+            hydrate_parent_segments=True,
+            max_hydration_tokens="auto",
+        )
+        assert rem_resp.memories
+        assert any("auto_budget=900 tokens" in str(st.get("reason", "")) for st in rem_trace)
+
+        mcp_res = await http.post(
+            "/v1/mcp/call",
+            json={
+                "tool_name": "recall_context",
+                "arguments": {
+                    "app_name": "t_auto:chat_app",
+                    "user_id": "u1",
+                    "query": "Which carrier ships Order ORD-44100?",
+                    "retrieval_strategy": "iterative_policy",
+                    "hydrate_parent_segments": True,
+                    "max_hydration_tokens": "auto",
+                },
+            },
+        )
+        assert mcp_res.status_code == 200
+
+    # 3. Verify GRPO early-STOP chain-depth guard: 1-clause STOP respected vs. >=2-clause bridge override
+    class _AlwaysStopGrpoStub:
+        async def decide(self, **_kwargs):
+            return PolicyRetrievalDecision(
+                action="STOP", confidence=0.94, reason="Learned GRPO early STOP"
+            )
+
+    await svc.add_events_to_memory(
+        app_name="t_auto:bridge_app",
+        user_id="u_br",
+        session_id="br_s1",
+        custom_metadata={"session_date": "2026-03-01", "session_idx": 1},
+        defer_extraction=True,
+        events=[
+            Event(
+                author="user",
+                content=types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_text(
+                            text="Melanie signed up for the pottery workshop in Portland."
+                        )
+                    ],
+                ),
+            ),
+            Event(
+                author="user",
+                content=types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_text(
+                            text="The author of Our Mutual Friend is Pius XII."
+                        )
+                    ],
+                ),
+            ),
+            Event(
+                author="user",
+                content=types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_text(
+                            text="The spouse of Pius XII is Sovereign Citizen."
+                        )
+                    ],
+                ),
+            ),
+        ],
+    )
+    br_ctx = await store.resolve_context("t_auto", "bridge_app", "u_br")
+    grpo_pol = IterativePolicyRetriever(
+        seed_store=store,
+        embedder=emb,
+        max_steps=3,
+        grpo_controller=_AlwaysStopGrpoStub(),
+    )
+
+    # 1-clause casual question ("for the"): GRPO STOP must NOT be overridden
+    _eps_1hop, tr_1hop = await grpo_pol.retrieve(
+        ctx=br_ctx,
+        query="When did Melanie sign up for the pottery workshop?",
+        query_mode=HarmonicQueryMode.BOTH,
+        top_k=3,
+    )
+    assert [s.action for s in tr_1hop] == ["INIT_RETRIEVE", "STOP"]
+
+    # >=2-clause compositional chain ("of ... of ..."): GRPO STOP is overridden by bridge RE_QUERY
+    _eps_mhop, tr_mhop = await grpo_pol.retrieve(
+        ctx=br_ctx,
+        query="Who is the spouse of the author of Our Mutual Friend?",
+        query_mode=HarmonicQueryMode.BOTH,
+        top_k=2,
+    )
+    assert any(s.action == "RE_QUERY" and "Pius XII" in s.query for s in tr_mhop)
+
+
+@pytest.mark.asyncio
+async def test_neptune_opencypher_local_http_sigv4_wire_protocol_and_stack_e2e():
+    """
+    Protocol-realistic local Amazon Neptune `/opencypher` + cryptographic AWS SigV4 wire test:
+      - Runs a real localhost HTTP server speaking Amazon Neptune's `POST /opencypher` JSON wire
+        protocol and cryptographically recomputing & enforcing AWS SigV4 (`AWS4-HMAC-SHA256`)
+        request signatures (`403 AccessDeniedException` on wrong secret key).
+      - Exercises real `boto3` `neptunedata` client -> `NeptuneOpenCypherAdapter` + `AwsIamDatabaseAuthProvider`
+        (zero mocks on `boto3`!) across bi-temporal functional edge invalidation (`t_invalid`),
+        point-in-time `as_of_iso` time travel, 2-hop subgraph expansion, reasoning trace persistence,
+        and GDPR lineage purge.
+    """
+    boto3 = pytest.importorskip("boto3")
+    from botocore.exceptions import ClientError
+    import hashlib
+    import hmac
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import threading
+    from typing import Any
+
+    TEST_ACCESS_KEY = "AKIANEPTUNELOCALTEST"
+    TEST_SECRET_KEY = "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"
+    TEST_REGION = "us-east-1"
+
+    def _hmac_sha256(key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+    def _verify_sigv4(
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body_bytes: bytes,
+        expected_akid: str,
+        secret_key: str,
+    ) -> bool:
+        low_hdrs = {k.lower(): v for k, v in headers.items()}
+        auth = low_hdrs.get("authorization", "")
+        amz_date = low_hdrs.get("x-amz-date", "")
+        if not auth.startswith("AWS4-HMAC-SHA256 ") or not amz_date:
+            return False
+        parts_map: dict[str, str] = {}
+        for seg in auth[len("AWS4-HMAC-SHA256 ") :].split(","):
+            if "=" in seg:
+                k, v = seg.strip().split("=", 1)
+                parts_map[k.strip()] = v.strip()
+        cred = parts_map.get("Credential", "")
+        signed_hdrs_str = parts_map.get("SignedHeaders", "")
+        provided_sig = parts_map.get("Signature", "")
+        cred_parts = cred.split("/")
+        if len(cred_parts) != 5 or cred_parts[0] != expected_akid:
+            return False
+        _akid, datestamp, region, service, term = cred_parts
+        if term != "aws4_request" or service != "neptune-db":
+            return False
+        signed_list = [h.strip().lower() for h in signed_hdrs_str.split(";") if h.strip()]
+        canon_headers = "".join(f"{h}:{' '.join(low_hdrs.get(h, '').strip().split())}\n" for h in signed_list)
+        payload_hash = hashlib.sha256(body_bytes).hexdigest()
+        canon_req = f"{method}\n{path}\n\n{canon_headers}\n{signed_hdrs_str}\n{payload_hash}"
+        scope = f"{datestamp}/{region}/{service}/aws4_request"
+        string_to_sign = (
+            f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n"
+            f"{hashlib.sha256(canon_req.encode('utf-8')).hexdigest()}"
+        )
+        k_date = _hmac_sha256(("AWS4" + secret_key).encode("utf-8"), datestamp)
+        k_region = _hmac_sha256(k_date, region)
+        k_service = _hmac_sha256(k_region, service)
+        k_signing = _hmac_sha256(k_service, "aws4_request")
+        expected_sig = hmac.new(
+            k_signing, string_to_sign.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(expected_sig, provided_sig)
+
+    graph_state: dict[str, Any] = {
+        "vertices": {},  # (tenant_id, vid) -> dict
+        "edges": [],  # list[dict]
+        "runs": {},  # (tenant_id, run_id) -> list[dict]
+        "requests_verified": 0,
+        "rejected_403": 0,
+    }
+    state_lock = threading.Lock()
+
+    class _LocalNeptuneWireHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length)
+            if not _verify_sigv4(
+                "POST",
+                self.path.split("?", 1)[0],
+                dict(self.headers),
+                raw_body,
+                TEST_ACCESS_KEY,
+                TEST_SECRET_KEY,
+            ):
+                with state_lock:
+                    graph_state["rejected_403"] += 1
+                err = json.dumps(
+                    {
+                        "code": "AccessDeniedException",
+                        "detailedMessage": "AWS SigV4 signature verification failed",
+                    }
+                ).encode("utf-8")
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+
+            payload = json.loads(raw_body.decode("utf-8"))
+            cypher = str(payload.get("query") or "")
+            params = json.loads(payload.get("parameters") or "{}")
+            results: list[dict[str, Any]] = []
+
+            with state_lock:
+                graph_state["requests_verified"] += 1
+                if "UNWIND $vertices AS v" in cypher:
+                    for v in params.get("vertices", []):
+                        key = (v["tenant_id"], v["vertex_id"])
+                        cur = graph_state["vertices"].get(key, {})
+                        cur.update(v)
+                        graph_state["vertices"][key] = cur
+                elif "UNWIND $func_edges AS fe" in cypher:
+                    tid = params["tenant_id"]
+                    for fe in params.get("func_edges", []):
+                        for r in graph_state["edges"]:
+                            if (
+                                r["tenant_id"] == tid
+                                and r["source_vertex_id"] == fe["source_vertex_id"]
+                                and r["predicate"] == fe["predicate"]
+                                and r["namespace"] == fe["namespace"]
+                                and r["t_invalid"] == "ACTIVE"
+                                and r["target_vertex_id"] != fe["target_vertex_id"]
+                            ):
+                                r["t_invalid"] = fe["t_valid"]
+                elif "UNWIND $edges AS e" in cypher:
+                    tid = params["tenant_id"]
+                    for e in params.get("edges", []):
+                        matched = next(
+                            (
+                                r
+                                for r in graph_state["edges"]
+                                if r["tenant_id"] == tid
+                                and r["source_vertex_id"] == e["source_vertex_id"]
+                                and r["target_vertex_id"] == e["target_vertex_id"]
+                                and r["predicate"] == e["predicate"]
+                                and r["namespace"] == e["namespace"]
+                                and r["t_invalid"] == "ACTIVE"
+                            ),
+                            None,
+                        )
+                        if matched is not None:
+                            matched["fact_summary"] = e["fact_summary"]
+                            matched["reinforcement_count"] = matched.get("reinforcement_count", 1) + 1
+                            matched["confidence"] = min(1.0, float(matched.get("confidence", 0.9)) + 0.03)
+                        else:
+                            rec = dict(e)
+                            rec["tenant_id"] = tid
+                            rec["t_invalid"] = "ACTIVE"
+                            rec["reinforcement_count"] = 1
+                            graph_state["edges"].append(rec)
+                elif "RETURN s.`~id` AS src_id" in cypher:
+                    tid = params["tenant_id"]
+                    seeds = set(params.get("seed_ids") or [])
+                    read_ns = set(params.get("read_ns") or [])
+                    as_of = str(params.get("as_of") or "")
+                    lim = int(params.get("limit") or 25)
+                    use_as_of = "$as_of" in cypher and bool(as_of)
+                    for r in graph_state["edges"]:
+                        if r["tenant_id"] != tid or r["namespace"] not in read_ns:
+                            continue
+                        s_v = graph_state["vertices"].get((tid, r["source_vertex_id"]))
+                        t_v = graph_state["vertices"].get((tid, r["target_vertex_id"]))
+                        if not s_v or not t_v:
+                            continue
+                        if s_v["namespace"] not in read_ns or t_v["namespace"] not in read_ns:
+                            continue
+                        if r["source_vertex_id"] not in seeds and r["target_vertex_id"] not in seeds:
+                            continue
+                        if use_as_of:
+                            if not (
+                                r["t_valid"] <= as_of
+                                and (r["t_invalid"] == "ACTIVE" or r["t_invalid"] > as_of)
+                            ):
+                                continue
+                        else:
+                            if r["t_invalid"] != "ACTIVE":
+                                continue
+                        results.append(
+                            {
+                                "src_id": s_v["vertex_id"],
+                                "src": s_v["canonical_name"],
+                                "src_cls": s_v.get("entity_class", "p:Concept"),
+                                "pred": r["predicate"],
+                                "tgt_id": t_v["vertex_id"],
+                                "tgt": t_v["canonical_name"],
+                                "tgt_cls": t_v.get("entity_class", "p:Concept"),
+                                "summary": r["fact_summary"],
+                                "t_valid": r["t_valid"],
+                                "t_invalid": r["t_invalid"],
+                                "ns": r["namespace"],
+                                "ep_id": r.get("source_episode_id", ""),
+                                "conf": float(r.get("confidence", 1.0)),
+                            }
+                        )
+                        if len(results) >= lim:
+                            break
+                elif "MERGE (run:AgentRun" in cypher:
+                    graph_state["runs"][(params["tenant_id"], params["run_id"])] = list(
+                        params.get("steps") or []
+                    )
+                elif "DELETE r" in cypher:
+                    tid = params["tenant_id"]
+                    ep_ids = set(params.get("ep_ids") or [])
+                    uid = params.get("uid")
+                    graph_state["edges"] = [
+                        r
+                        for r in graph_state["edges"]
+                        if not (
+                            r["tenant_id"] == tid
+                            and (r.get("source_episode_id") in ep_ids or r.get("user_id") == uid)
+                        )
+                    ]
+                elif "DETACH DELETE n" in cypher:
+                    tid = params["tenant_id"]
+                    u_ns = params["user_ns"]
+                    connected = {
+                        vid
+                        for r in graph_state["edges"]
+                        if r["tenant_id"] == tid
+                        for vid in (r["source_vertex_id"], r["target_vertex_id"])
+                    }
+                    for k in [
+                        k
+                        for k, v in graph_state["vertices"].items()
+                        if k[0] == tid and v.get("namespace") == u_ns and k[1] not in connected
+                    ]:
+                        del graph_state["vertices"][k]
+
+            out_bytes = json.dumps({"results": results}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out_bytes)))
+            self.end_headers()
+            self.wfile.write(out_bytes)
+
+        def log_message(self, *_args: Any) -> None:
+            return None
+
+    from agentic_memory_sdk import (
+        AwsIamDatabaseAuthProvider,
+        CompiledTBox,
+        GraphEdgeMutation,
+        GraphVertexUpsert,
+        NeptuneOpenCypherAdapter,
+        PlatformTenantContext,
+        ReasoningTraceStep,
+    )
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LocalNeptuneWireHandler)
+    port = server.server_address[1]
+    endpoint_url = f"http://127.0.0.1:{port}"
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        # 1. Negative Adversarial Check: Wrong AWS Secret Key MUST be rejected with HTTP 403 over the wire!
+        class _BadSigAuthProvider(AwsIamDatabaseAuthProvider):
+            def get_boto3_session(self):
+                return boto3.Session(
+                    aws_access_key_id=TEST_ACCESS_KEY,
+                    aws_secret_access_key="WRONG_SECRET_KEY_MUST_FAIL_403",
+                    region_name=TEST_REGION,
+                )
+
+        bad_neptune = NeptuneOpenCypherAdapter(
+            endpoint_url,
+            region=TEST_REGION,
+            aws_auth_provider=_BadSigAuthProvider(
+                host="127.0.0.1", port=port, username="iam_user", region=TEST_REGION, service="neptune-db"
+            ),
+        )
+        with pytest.raises(ClientError):
+            await bad_neptune.upsert_vertices_and_bitemporal_edges(
+                "t_nep",
+                [
+                    GraphVertexUpsert(
+                        vertex_id="v_fail",
+                        tenant_id="t_nep",
+                        namespace="domain:t_nep:retail",
+                        canonical_name="ORD-1",
+                        entity_class="RetailOrder",
+                        upper_class="p:Object",
+                        summary="Should fail SigV4",
+                    )
+                ],
+                [],
+            )
+        assert graph_state["rejected_403"] == 1
+
+        # 2. Valid AWS SigV4-Signed `NeptuneOpenCypherAdapter` Full Bi-Temporal + 2-Hop + Purge Lifecycle
+        class _ValidSigAuthProvider(AwsIamDatabaseAuthProvider):
+            def get_boto3_session(self):
+                return boto3.Session(
+                    aws_access_key_id=TEST_ACCESS_KEY,
+                    aws_secret_access_key=TEST_SECRET_KEY,
+                    region_name=TEST_REGION,
+                )
+
+        neptune = NeptuneOpenCypherAdapter(
+            {"t_nep": endpoint_url},
+            region=TEST_REGION,
+            aws_auth_provider=_ValidSigAuthProvider(
+                host="127.0.0.1", port=port, username="iam_user", region=TEST_REGION, service="neptune-db"
+            ),
+        )
+        ns = "domain:t_nep:retail"
+        u_ns = "user:t_nep:u_maya"
+        ctx = PlatformTenantContext(
+            tenant_id="t_nep",
+            app_name="concierge",
+            user_id="u_maya",
+            read_namespaces=[ns, u_ns, "app:t_nep:concierge"],
+            write_namespace=ns,
+            app_private_namespace="app:t_nep:concierge",
+            user_namespace=u_ns,
+            tbox=CompiledTBox(),
+        )
+
+        # Day 1 (`2026-05-01`): ORD-900 -> FC-Seattle-01 -> Kuehne-Nagel-01 (2-hop) + user vertex
+        await neptune.upsert_vertices_and_bitemporal_edges(
+            "t_nep",
+            [
+                GraphVertexUpsert(
+                    vertex_id="v_ord900",
+                    tenant_id="t_nep",
+                    namespace=ns,
+                    canonical_name="ORD-900",
+                    entity_class="RetailOrder",
+                    upper_class="p:Object",
+                    summary="Order ORD-900",
+                ),
+                GraphVertexUpsert(
+                    vertex_id="v_sea01",
+                    tenant_id="t_nep",
+                    namespace=ns,
+                    canonical_name="FC-Seattle-01",
+                    entity_class="Warehouse",
+                    upper_class="p:SpatialLocation",
+                    summary="Seattle FC 01",
+                ),
+                GraphVertexUpsert(
+                    vertex_id="v_reno02",
+                    tenant_id="t_nep",
+                    namespace=ns,
+                    canonical_name="FC-Reno-02",
+                    entity_class="Warehouse",
+                    upper_class="p:SpatialLocation",
+                    summary="Reno FC 02",
+                ),
+                GraphVertexUpsert(
+                    vertex_id="v_kn01",
+                    tenant_id="t_nep",
+                    namespace=ns,
+                    canonical_name="Kuehne-Nagel-01",
+                    entity_class="CustomsBroker",
+                    upper_class="p:Actor",
+                    summary="Customs broker",
+                ),
+                GraphVertexUpsert(
+                    vertex_id="v_u_maya",
+                    tenant_id="t_nep",
+                    namespace=u_ns,
+                    canonical_name="u_maya",
+                    entity_class="p:UserPreference",
+                    upper_class="p:UserPreference",
+                    summary="Maya user vertex",
+                ),
+            ],
+            [
+                GraphEdgeMutation(
+                    edge_id="e_ship_d1",
+                    tenant_id="t_nep",
+                    namespace=ns,
+                    source_vertex_id="v_ord900",
+                    target_vertex_id="v_sea01",
+                    predicate="SHIPPED_FROM_PRIMARY",
+                    is_functional=True,
+                    fact_summary="ORD-900 shipped from FC-Seattle-01",
+                    confidence=0.95,
+                    t_valid="2026-05-01T00:00:00+00:00",
+                    t_created="2026-05-01T00:00:00+00:00",
+                    source_episode_id="ep_d1",
+                    source_app="concierge",
+                    user_id="u_maya",
+                ),
+                GraphEdgeMutation(
+                    edge_id="e_broker",
+                    tenant_id="t_nep",
+                    namespace=ns,
+                    source_vertex_id="v_sea01",
+                    target_vertex_id="v_kn01",
+                    predicate="CLEARS_THROUGH_BROKER",
+                    is_functional=False,
+                    fact_summary="FC-Seattle-01 clears freight via Kuehne-Nagel-01",
+                    confidence=0.92,
+                    t_valid="2026-05-01T00:00:00+00:00",
+                    t_created="2026-05-01T00:00:00+00:00",
+                    source_episode_id="ep_d1",
+                    source_app="concierge",
+                    user_id="u_maya",
+                ),
+            ],
+        )
+
+        # Verify 2-hop expansion on Day 1 reaches Kuehne-Nagel-01
+        hop2_d1 = await neptune.expand_active_subgraph(ctx, ["v_ord900"], max_hops=2)
+        assert {f.target_name for f in hop2_d1} == {"FC-Seattle-01", "Kuehne-Nagel-01"}
+
+        # Day 5 (`2026-05-05`): Functional reroute ORD-900 -> FC-Reno-02 (closes `t_invalid` on FC-Seattle-01!)
+        await neptune.upsert_vertices_and_bitemporal_edges(
+            "t_nep",
+            [],
+            [
+                GraphEdgeMutation(
+                    edge_id="e_ship_d5",
+                    tenant_id="t_nep",
+                    namespace=ns,
+                    source_vertex_id="v_ord900",
+                    target_vertex_id="v_reno02",
+                    predicate="SHIPPED_FROM_PRIMARY",
+                    is_functional=True,
+                    fact_summary="ORD-900 rerouted to FC-Reno-02",
+                    confidence=0.97,
+                    t_valid="2026-05-05T00:00:00+00:00",
+                    t_created="2026-05-05T00:00:00+00:00",
+                    source_episode_id="ep_d5",
+                    source_app="concierge",
+                    user_id="u_maya",
+                )
+            ],
+        )
+
+        active_now = await neptune.expand_active_subgraph(ctx, ["v_ord900"], max_hops=1)
+        assert [f.target_name for f in active_now] == ["FC-Reno-02"]
+
+        historical_d3 = await neptune.expand_active_subgraph(
+            ctx, ["v_ord900"], as_of_iso="2026-05-03T00:00:00+00:00", max_hops=1
+        )
+        assert [f.target_name for f in historical_d3] == ["FC-Seattle-01"]
+
+        # Record Tier-3 Reasoning Trace & verify GDPR lineage purge
+        await neptune.record_reasoning_trace(
+            ctx,
+            run_id="run_nep_1",
+            session_id="sess_nep_1",
+            steps=[
+                ReasoningTraceStep(
+                    step_index=1,
+                    tool_name="reroute_order",
+                    tool_input_summary='{"order":"ORD-900"}',
+                    tool_output_summary='{"hub":"FC-Reno-02"}',
+                    touched_vertex_ids=["v_ord900", "v_reno02"],
+                )
+            ],
+        )
+        assert ("t_nep", "run_nep_1") in graph_state["runs"]
+
+        await neptune.purge_episode_lineage("t_nep", ["ep_d1", "ep_d5"], "u_maya")
+        after_purge = await neptune.expand_active_subgraph(ctx, ["v_ord900"], max_hops=2)
+        assert after_purge == []
+        assert ("t_nep", "v_u_maya") not in graph_state["vertices"]
+        assert graph_state["requests_verified"] >= 8
+    finally:
+        server.shutdown()
+        server.server_close()

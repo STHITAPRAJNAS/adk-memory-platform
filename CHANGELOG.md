@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-27
+
+### Added
+- **Corpus-Adaptive Parent-Segment Hydration (`max_hydration_tokens="auto"`, `HarmonicFrontierExpander.resolve_adaptive_hydration_tokens`)**:
+  - Automatically computes the parent-hydration token budget from the empirical median token length of candidate parent segments (`clamp(round(3.5 * median_parent_tokens), 900, 2800)`), scaling down to `~900` tokens on short conversational chat segments (suppressing distractor dates and false-premise noise) and scaling up to `~2,800` tokens on multi-paragraph essays, documents, and runbooks (preventing oversized-parent starvation)—with zero manual per-workload tuning.
+  - Threaded `max_hydration_tokens="auto"` across `CompositeMemoryService.search_memory` / `search_memory_with_trace`, `IterativePolicyRetriever.retrieve`, FastAPI `POST /v1/memory/search` (`SearchMemoryRequest`), `RemoteCompositeMemoryService`, `CompositeMemoryAdkPlugin`, and MCP `recall_context`, with resolved `(auto_budget=..., median_parent=...)` telemetry recorded in `HYDRATE_PARENTS` trace steps.
+- **Compositional Chain-Depth Guard on Neural GRPO `STOP` Override (`IterativePolicyRetriever._CHAIN_OPERATOR_RE`)**:
+  - Preserves `GRPORetrievalController` learned early `STOP` decisions on 1-clause dialogue/temporal/abstention queries (`chain_ops < 2`), while overriding `STOP` with zero-LLM chronological bridge `RE_QUERY` on genuine $\ge 2$-clause compositional chains (`A -> B -> C`).
+- **Protocol-Realistic Local Amazon Neptune `/opencypher` + Cryptographic AWS SigV4 Wire Test & Starter Quickstarts (`tests/test_composite_memory_platform.py`, `examples/`)**:
+  - Added an in-process localhost HTTP server speaking Amazon Neptune's `POST /opencypher` JSON wire protocol and cryptographically verifying `AWS4-HMAC-SHA256` request signatures (`403 AccessDeniedException` on bad credentials), testing real `boto3` `neptunedata` -> `NeptuneOpenCypherAdapter` + `AwsIamDatabaseAuthProvider` across bi-temporal functional invalidation, `as_of_iso` time travel, 2-hop expansion, reasoning traces, and GDPR purge (**`48/48` total tests**: `39` standalone unit/wire/stat + `9` live 4-container Docker + GPU Ollama E2E).
+  - Added 60-second zero-infra starter examples (`examples/01_minimal_quickstart.py`, `examples/02_adk_and_langgraph_v07.py`, `examples/README.md`).
+- **Unified Zero-Tuning `--max-hydration-tokens auto` 4-Suite Frozen-Hash Benchmarks (`benchmarks/results/competitor_shootout_v080_auto/`, `benchmarks/results/fama_auto_v080/`)**:
+  - Under a single unified `--max-hydration-tokens auto` configuration (`top-K = 15`, `max_chars = 12,800`), `acm_grpo_dual` simultaneously achieves **`87.00%` (`#1`, `70.00%` `#1` Multi-Hop, `92.73%` `#1` FAMA, $p = 0.0352$ vs. `microsoft/Memora` at `16.9×` faster retrieval `447.2 ms` vs. `7,546.8 ms`)** on `MemoryAgentBench` `Conflict_Resolution`, **`85.71%` (`#1`, `192.2 ms` = `5.16×` faster than `microsoft/Memora`, `0` losses)** on `LongMemEval`, **`72.02%` (`#1` Single-Hop `86.05%`, `-38.4%` fewer prompt tokens `1,711.9` vs. fixed `2,800`, `18.3×` faster than `microsoft/Memora`)** on `LoCoMo` Cat 1–5, and **`6/6`** on the Enterprise Production Scorecard.
+
+### Changed
+- **Modular Internal Domain Decomposition (`service*.py`, `server/schemas.py`)**:
+  - Decomposed the 6,546-line `service.py` monolith into focused domain modules (`_adk_types.py`, `service.py` [2,357 lines], `service_maintenance.py`, `service_governance.py`, `service_sessions.py`) and extracted 55+ FastAPI Pydantic schemas + `OPENAPI_TAGS` from `server/api.py` into `server/schemas.py` with **100% backwards-compatible public and internal imports**.
+
 ## [0.7.1] - 2026-12-26
 
 ### Added

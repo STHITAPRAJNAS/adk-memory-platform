@@ -28,7 +28,7 @@ docker compose ps
 
 ## 2. Running the Test Suites (Unit + Live Docker Multi-Agent A2A)
 
-### A. Standalone Unit & Statistical Suite (37 Tests, No Docker Required)
+### A. Standalone Unit, Wire-Protocol & Statistical Suite (39 Tests, No Docker Required)
 Tests all ontology formats (JSON, Pydantic, OWL/SHACL `.ttl`, SQL DDL, Apache Ossie YAML), bi-temporal conflict invalidation, point-in-time historical queries (`as_of_iso`), Two-Bucket overflow quarantine, bottom-up schema evolution, PII/Bearer scrubbing, circuit-breaker degradation, GDPR purge, FastAPI + MCP `2026-07-28` co-hosting, Cloud Auth providers, LLM/Embedding adapters (`qwen3:8b` `<think>` JSON parsing), BYOA/RBAC security hardening, Dual-Fidelity Cue-Anchored Representation & Iterative Policy Retrieval (including chronological multi-hop bridge `RE_QUERY`, `max_segment_chars=3200`, empty-parent starvation windowing, Concept Consolidation, PyTorch `GRPOPolicyNetwork`, 50-pod parallel session CAS, and `FactAwareSemanticCache`), atomic write rollback + single-fetch batch reconciliation, minimal zero-extra base imports (`pydantic` + `httpx` only), and Wilson/McNemar statistical helpers:
 
 ```bash

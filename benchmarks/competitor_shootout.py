@@ -145,6 +145,9 @@ FROZEN_SHOOTOUT_FILES = [
     "src/agentic_memory_sdk/harmonic.py",
     "src/agentic_memory_sdk/grpo_policy.py",
     "src/agentic_memory_sdk/service.py",
+    "src/agentic_memory_sdk/service_maintenance.py",
+    "src/agentic_memory_sdk/service_governance.py",
+    "src/agentic_memory_sdk/service_sessions.py",
     "src/agentic_memory_sdk/governance.py",
     "src/agentic_memory_sdk/llm_extractors.py",
     "src/agentic_memory_sdk/adapters/postgres_pgvector.py",
@@ -1337,7 +1340,7 @@ class AcmPostgresCompetitor:
         user_id: str,
         query: str,
         top_k: int = 15,
-        max_hydration_tokens: int = 2800,
+        max_hydration_tokens: int | str = "auto",
         max_chars: int = 12800,
     ) -> RetrievalOutput:
         assert self.store is not None
@@ -2836,9 +2839,16 @@ async def async_main(args: argparse.Namespace) -> None:
     print("\n" + md_summary, flush=True)
 
 
+def _parse_hydration_budget(val: str) -> int | str:
+    clean = str(val).strip().lower()
+    if clean == "auto":
+        return "auto"
+    return int(clean)
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Head-to-head open-source memory competitor shootout")
-    p.add_argument("--run-name", default="competitor_shootout_v070")
+    p.add_argument("--run-name", default="competitor_shootout_v080")
     p.add_argument(
         "--suite",
         choices=["locomo", "longmemeval", "enterprise", "all"],
@@ -2850,7 +2860,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--longmemeval-per-bucket", type=int, default=3)
     p.add_argument("--top-k", type=int, default=15)
     p.add_argument("--max-chars", type=int, default=12800)
-    p.add_argument("--max-hydration-tokens", type=int, default=2800)
+    p.add_argument("--max-hydration-tokens", type=_parse_hydration_budget, default="auto")
     p.add_argument(
         "--grpo-checkpoint", default="benchmarks/models/grpo_locomo_c0_c1.pt"
     )

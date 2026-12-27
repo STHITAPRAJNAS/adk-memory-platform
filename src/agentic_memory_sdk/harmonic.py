@@ -748,6 +748,37 @@ class HarmonicFrontierExpander:
         self.relaxed_frontier_threshold = relaxed_frontier_threshold
         self.visited_episode_ids: set[str] = set()
         self.visited_cues: set[str] = set()
+        self.last_resolved_hydration_budget: int | None = None
+        self.last_median_parent_tokens: int | None = None
+
+    @staticmethod
+    def resolve_adaptive_hydration_tokens(
+        candidate_parents: Sequence[EpisodicRecord],
+        *,
+        min_budget: int = 900,
+        max_budget: int = 2800,
+        target_segments: float = 3.5,
+    ) -> tuple[int, int]:
+        """
+        Computes a corpus-adaptive parent-hydration token budget `(budget_tokens, median_parent_tokens)`
+        strictly from the empirical median token length of candidate parent segments:
+          - Short conversational dialogue turns (median ~120-250 tokens/segment) -> `900` tokens
+            (hydrates ~3-4 top segments while suppressing adjacent distractor dates/false-premise noise).
+          - Multi-paragraph essays, documents & runbooks (median ~750-950 tokens/segment) -> `2,800` tokens
+            (prevents oversized-parent starvation on long technical/narrative segments).
+        """
+        if not candidate_parents:
+            return min_budget, 0
+        costs = sorted(max(25, len(p.content_text) // 4) for p in candidate_parents)
+        mid = len(costs) // 2
+        median_toks = (
+            costs[mid]
+            if len(costs) % 2 == 1
+            else (costs[mid - 1] + costs[mid]) // 2
+        )
+        scaled = int(round(target_segments * float(median_toks)))
+        budget = max(min_budget, min(max_budget, scaled))
+        return budget, median_toks
 
     def reset(self) -> None:
         self.visited_episode_ids.clear()
@@ -857,16 +888,26 @@ class HarmonicFrontierExpander:
         max_parents: int = 10,
         collapse_covered_children: bool = False,
         query: str = "",
-        max_hydration_tokens: int | None = None,
+        max_hydration_tokens: int | str | None = None,
     ) -> tuple[list[EpisodicRecord], list[str]]:
         """
         Dereferences `parent_segment_id` / `parent_segment_ids` links on atomic factual or child turn
         episodes so callers with `hydrate_parent_segments=True` receive coherent topical conversation
         episodes, ranked by corroborating child hit count, child score, and submodular marginal
-        query/evidence coverage per token when `max_hydration_tokens` is set.
+        query/evidence coverage per token when `max_hydration_tokens` is set (`int > 0` or `"auto"`).
         """
+        self.last_resolved_hydration_budget = None
+        self.last_median_parent_tokens = None
         if not hasattr(self.seed_store, "get_episodes_by_ids") or not episodes:
             return list(episodes), []
+
+        is_auto_budget = (
+            isinstance(max_hydration_tokens, str)
+            and max_hydration_tokens.strip().lower() == "auto"
+        ) or max_hydration_tokens == -1
+        has_budget = is_auto_budget or (
+            isinstance(max_hydration_tokens, int) and max_hydration_tokens > 0
+        )
 
         non_parent_episodes = [
             ep for ep in episodes if not ep.metadata.get("is_parent_segment")
@@ -897,7 +938,7 @@ class HarmonicFrontierExpander:
 
         fetched_active: list[EpisodicRecord] = []
         if missing_pids:
-            pool_cap = max(1, max_parents * 2 if max_hydration_tokens else max_parents)
+            pool_cap = max(1, max_parents * 2 if has_budget else max_parents)
             ranked_missing = sorted(
                 missing_pids,
                 key=lambda pid: parent_rank.get(pid, (0, 0.0)),
@@ -915,7 +956,18 @@ class HarmonicFrontierExpander:
         active_parents: list[EpisodicRecord] = []
         windowed_parent_ids: set[str] = set()
         if candidate_parents_by_id:
-            if max_hydration_tokens is not None and max_hydration_tokens > 0:
+            eff_budget: int | None = None
+            if is_auto_budget:
+                eff_budget, med_toks = self.resolve_adaptive_hydration_tokens(
+                    list(candidate_parents_by_id.values())
+                )
+                self.last_resolved_hydration_budget = eff_budget
+                self.last_median_parent_tokens = med_toks
+            elif isinstance(max_hydration_tokens, int) and max_hydration_tokens > 0:
+                eff_budget = max_hydration_tokens
+                self.last_resolved_hydration_budget = eff_budget
+
+            if eff_budget is not None and eff_budget > 0:
                 q_tokens = {
                     w.lower()
                     for w in HarmonicDistiller._meaningful_words(query)
@@ -934,16 +986,16 @@ class HarmonicFrontierExpander:
                     best_density = -1.0
                     best_cost = 0
                     best_windowed_ep: EpisodicRecord | None = None
-                    rem_budget = max_hydration_tokens - used_tokens
+                    rem_budget = eff_budget - used_tokens
                     for idx, cand_p in enumerate(remaining):
                         est_cost = max(25, len(cand_p.content_text) // 4)
                         allow_first = (
                             not active_parents
-                            and est_cost <= max(int(max_hydration_tokens * 1.4), 320)
+                            and est_cost <= max(int(eff_budget * 1.4), 320)
                         )
                         eval_ep = cand_p
                         is_win = False
-                        if used_tokens + est_cost > max_hydration_tokens and not allow_first:
+                        if used_tokens + est_cost > eff_budget and not allow_first:
                             # Starvation guard: if no full parent fits in `max_hydration_tokens`,
                             # hydrate a query-focused passage window of the best oversized parent.
                             if active_parents or rem_budget < 160:
@@ -1276,6 +1328,13 @@ class IterativePolicyRetriever:
         }
     )
 
+    _CHAIN_OPERATOR_RE = re.compile(
+        r"\b(?:of|whose|which|where|who\s+\w+ed|associated\s+with|played\s+by|performed\s+by|"
+        r"founded\s+by|married\s+to|employed\s+by|educated\s+at|educated\s+is|"
+        r"created\s+in|located\s+in|belongs\s+to|origin\s+for)\b",
+        re.I,
+    )
+
     @classmethod
     def _extract_bridge_requery(
         cls,
@@ -1284,6 +1343,7 @@ class IterativePolicyRetriever:
         current_query: str,
         working_set: Sequence[EpisodicRecord],
         queried_history: set[str],
+        min_chain_operators: int = 1,
     ) -> PolicyRetrievalDecision | None:
         """
         Zero-LLM multi-hop bridge-entity resolver:
@@ -1293,6 +1353,9 @@ class IterativePolicyRetriever:
         synthesizes a targeted `RE_QUERY` combining `B` with the unanswered question attributes.
         """
         if not working_set:
+            return None
+        chain_ops = len(cls._CHAIN_OPERATOR_RE.findall(user_question))
+        if chain_ops < min_chain_operators:
             return None
         low_q = f" {user_question.lower()} "
         rel_cue_hits = sum(1 for c in cls._MULTIHOP_RELATIONAL_CUES if c in low_q)
@@ -1556,6 +1619,7 @@ class IterativePolicyRetriever:
                     current_query=current_query,
                     working_set=working_set,
                     queried_history=queried_history,
+                    min_chain_operators=2,
                 )
                 if bridge_dec is not None:
                     return bridge_dec
@@ -1665,7 +1729,7 @@ class IterativePolicyRetriever:
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
         max_parent_segments: int = 10,
-        max_hydration_tokens: int | None = None,
+        max_hydration_tokens: int | str | None = None,
         collapse_covered_children: bool = False,
         hydrate_session_window: bool = False,
         chronological_order: bool = False,
@@ -1867,7 +1931,13 @@ class IterativePolicyRetriever:
                 query=query,
                 max_hydration_tokens=max_hydration_tokens,
             )
-            if parent_ids:
+            if parent_ids or self.expander.last_resolved_hydration_budget is not None:
+                budget_suffix = ""
+                if self.expander.last_median_parent_tokens is not None:
+                    budget_suffix = (
+                        f" (auto_budget={self.expander.last_resolved_hydration_budget} tokens, "
+                        f"median_parent={self.expander.last_median_parent_tokens} tokens)"
+                    )
                 trace.append(
                     PolicyRetrievalStep(
                         step=len(trace),
@@ -1876,7 +1946,7 @@ class IterativePolicyRetriever:
                         working_set_count=len(working_set),
                         frontier_size=len(frontier),
                         added_ids=parent_ids,
-                        reason=f"Hydrated {len(parent_ids)} linked parent topical conversation segment(s)",
+                        reason=f"Hydrated {len(parent_ids)} linked parent topical conversation segment(s){budget_suffix}",
                         duration_ms=round((time.perf_counter() - th) * 1000.0, 2),
                     )
                 )

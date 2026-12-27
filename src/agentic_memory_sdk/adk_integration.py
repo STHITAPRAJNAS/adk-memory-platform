@@ -474,6 +474,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         decompose_query: bool = False,
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
+        max_hydration_tokens: int | str | None = None,
         topics: Sequence[str] | None = None,
         entities: Sequence[str] | None = None,
         created_after: str | None = None,
@@ -494,6 +495,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
             decompose_query=decompose_query,
             enable_relevance_filter=enable_relevance_filter,
             hydrate_parent_segments=hydrate_parent_segments,
+            max_hydration_tokens=max_hydration_tokens,
             topics=topics,
             entities=entities,
             created_after=created_after,
@@ -518,6 +520,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         decompose_query: bool = False,
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
+        max_hydration_tokens: int | str | None = None,
         topics: Sequence[str] | None = None,
         entities: Sequence[str] | None = None,
         created_after: str | None = None,
@@ -541,6 +544,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "decompose_query": decompose_query,
                 "enable_relevance_filter": enable_relevance_filter,
                 "hydrate_parent_segments": hydrate_parent_segments,
+                "max_hydration_tokens": max_hydration_tokens,
                 "topics": list(topics) if topics else None,
                 "entities": list(entities) if entities else None,
                 "created_after": created_after,
@@ -1193,6 +1197,7 @@ class CompositeMemoryAdkPlugin(_AdkPluginBase):
         max_hops: int = 2,
         decompose_query: bool = False,
         hydrate_parent_segments: bool = False,
+        max_hydration_tokens: int | str | None = "auto",
         drain_on_close: bool = True,
     ):
         super().__init__(name=name)
@@ -1210,6 +1215,7 @@ class CompositeMemoryAdkPlugin(_AdkPluginBase):
         self.max_hops = max_hops
         self.decompose_query = decompose_query
         self.hydrate_parent_segments = hydrate_parent_segments
+        self.max_hydration_tokens = max_hydration_tokens
         self.drain_on_close = drain_on_close
 
         self._recalled_invocations: set[str] = set()
@@ -1271,6 +1277,7 @@ class CompositeMemoryAdkPlugin(_AdkPluginBase):
             retrieval_strategy=self.retrieval_strategy,
             decompose_query=self.decompose_query,
             hydrate_parent_segments=self.hydrate_parent_segments,
+            max_hydration_tokens=self.max_hydration_tokens if self.hydrate_parent_segments else None,
         )
         blocks: list[str] = []
         for m in resp.memories:

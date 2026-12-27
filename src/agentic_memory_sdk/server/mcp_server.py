@@ -132,6 +132,7 @@ class MemoryMcpServerTools:
         decompose_query: bool = False,
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
+        max_hydration_tokens: int | str | None = None,
         topics: list[str] | None = None,
         entities: list[str] | None = None,
         created_after: str | None = None,
@@ -159,6 +160,7 @@ class MemoryMcpServerTools:
             decompose_query=decompose_query,
             enable_relevance_filter=enable_relevance_filter,
             hydrate_parent_segments=hydrate_parent_segments,
+            max_hydration_tokens=max_hydration_tokens,
             topics=topics,
             entities=entities,
             created_after=created_after,
@@ -903,7 +905,7 @@ def create_mcp_server(
 
         _mcp_ver = _pkg_version("agentic-composite-memory")
     except Exception:
-        _mcp_ver = "0.7.1"
+        _mcp_ver = "0.8.0"
 
     try:
         mcp = _MCPServerClass(

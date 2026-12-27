@@ -1,0 +1,41 @@
+{
+  "created_at_utc": "2026-12-27T18:45:23.479305+00:00",
+  "package_versions": {
+    "agentic-composite-memory": "0.8.0",
+    "mem0ai": "2.2.1",
+    "langmem": "0.0.30",
+    "graphiti-core": "1.0.1",
+    "chromadb": "1.5.9",
+    "microsoft-memora-git": "dec3f8f2444eace7004fc084abe1be9f3d88270e"
+  },
+  "dataset_sha256": {
+    "locomo10.json": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
+    "longmemeval_oracle.json": "821a2034d219ab45846873dd14c14f12cfe7776e73527a483f9dac095d38620c",
+    "grpo_checkpoint": "43081d98d085958150c840cf8cc0320a63b80e1006b2ec850b0d7b83cd9ce483"
+  },
+  "source_sha256": {
+    "src/agentic_memory_sdk/harmonic.py": "24924ea2dba3f3aa2524f6685c3eaadd7b4bf6c6bd21ba8dfe2629a3864759cd",
+    "src/agentic_memory_sdk/grpo_policy.py": "ecd085d3a621a9ac05cab0203a45ea44603db0211b89e3d0c645276ade74245a",
+    "src/agentic_memory_sdk/service.py": "3c4253eeb227965e1a34e3446aa6f9f79ffee224bb9316bc0d4dc873f2974712",
+    "src/agentic_memory_sdk/service_maintenance.py": "5064f2fcbc459b3a2ae9f74456987b256c7532b20928ac7e2b893f029ffe0bd1",
+    "src/agentic_memory_sdk/service_governance.py": "a3755d5e6ce2a61ce834f0ea506f9d5f846c211068621521704335c569d857ff",
+    "src/agentic_memory_sdk/service_sessions.py": "23018a25cedc5a14ff8309e0b29a81397e8f417c878bc958b0705370bb9ea8bf",
+    "src/agentic_memory_sdk/governance.py": "47510c2505369f7410bc138c28ac49be243338c744311790a24a6a834d40f574",
+    "src/agentic_memory_sdk/llm_extractors.py": "61548e3f7b4f2fab43f239245da177ca17a8fe64258804642c97633d63dc6cbe",
+    "src/agentic_memory_sdk/adapters/postgres_pgvector.py": "13f2f5963f4675db9c1643b8f5dcd2d90df31550a32911908065b073f24e5ece",
+    "src/agentic_memory_sdk/adapters/session_stores.py": "6e819e1575249859ea5c32127e6b293fac21d129749a86b000e2526a09d3f38b",
+    "benchmarks/competitor_shootout.py": "384fbb8a00e4b6577be345c0c0fde57c40d8f1cf401b8bdd3dfd5626459e2b16",
+    "benchmarks/stats.py": "dc29b651c50445fd104bb10196ad5402094dc6b9e9b0941d8f3a68c6383b7bde"
+  },
+  "config": {
+    "suite": "all",
+    "locomo_conversations": "2",
+    "longmemeval_per_bucket": 3,
+    "top_k": 15,
+    "max_chars": 12800,
+    "max_hydration_tokens": "auto",
+    "answer_model": "qwen3:8b",
+    "judge_model": "qwen2.5:14b",
+    "ollama_url": "http://127.0.0.1:11434"
+  }
+}

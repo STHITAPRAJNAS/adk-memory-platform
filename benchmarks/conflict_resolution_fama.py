@@ -94,6 +94,9 @@ FROZEN_FAMA_FILES = [
     "src/agentic_memory_sdk/harmonic.py",
     "src/agentic_memory_sdk/grpo_policy.py",
     "src/agentic_memory_sdk/service.py",
+    "src/agentic_memory_sdk/service_maintenance.py",
+    "src/agentic_memory_sdk/service_governance.py",
+    "src/agentic_memory_sdk/service_sessions.py",
     "src/agentic_memory_sdk/governance.py",
     "src/agentic_memory_sdk/llm_extractors.py",
     "src/agentic_memory_sdk/semantic_cache.py",
@@ -1076,18 +1079,25 @@ async def async_main(args: argparse.Namespace) -> None:
     print("\n" + md, flush=True)
 
 
+def _parse_hydration_budget(val: str) -> int | str:
+    clean = str(val).strip().lower()
+    if clean == "auto":
+        return "auto"
+    return int(clean)
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Unmodified public MemoryAgentBench Conflict_Resolution & FAMA shootout"
     )
-    p.add_argument("--run-name", default="conflict_fama_v070")
+    p.add_argument("--run-name", default="conflict_fama_v080")
     p.add_argument("--scale", choices=["6k", "32k"], default="6k")
     p.add_argument("--facts-per-session", type=int, default=20)
     p.add_argument("--sh-questions", type=int, default=100)
     p.add_argument("--mh-questions", type=int, default=50)
     p.add_argument("--top-k", type=int, default=15)
     p.add_argument("--max-chars", type=int, default=12800)
-    p.add_argument("--max-hydration-tokens", type=int, default=2800)
+    p.add_argument("--max-hydration-tokens", type=_parse_hydration_budget, default="auto")
     p.add_argument("--grpo-checkpoint", default="benchmarks/models/grpo_locomo_c0_c1.pt")
     p.add_argument("--answer-model", default="qwen3:8b")
     p.add_argument("--judge-model", default="qwen2.5:14b")

@@ -1,0 +1,1197 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+import logging
+import time
+from typing import Any, Sequence
+
+from ._adk_types import (
+    Event,
+)
+
+from .governance import (
+    PlatformOntologyRegistrar,
+)
+from .models import (
+    AutoDreamConfig,
+    AutoDreamReport,
+    BackgroundTaskRecord,
+    EpisodicRecord,
+    ExtractionMode,
+    GraphEdgeMutation,
+    GraphVertexUpsert,
+    MemoryRevisionRecord,
+    OutboxOperation,
+    ReasoningTraceStep,
+)
+from .security import MemoryRole, get_current_principal
+
+logger = logging.getLogger(__name__)
+
+
+
+class MemoryMaintenanceAndLifecycleMixin:
+    """Outbox relay, Sleep-Time maintenance, GDPR purge, background workers, and 7-stage Auto-Dreaming."""
+
+    async def process_outbox_batch(self, batch_size: int = 25) -> int:
+        """Idempotent background relay syncing pending graph mutations to the Graph Adapter."""
+        ops = await self.episodic_store.fetch_pending_outbox(batch_size=batch_size)
+        processed = 0
+        for op in ops:
+            try:
+                if op.operation_type == "UPSERT_GRAPH_BATCH":
+                    vertices = [
+                        GraphVertexUpsert(**{**v, "embedding": []})
+                        for v in op.payload.get("vertices", [])
+                    ]
+                    edges = [
+                        GraphEdgeMutation(**e)
+                        for e in op.payload.get("edges", [])
+                    ]
+                    await self.graph.upsert_vertices_and_bitemporal_edges(
+                        op.tenant_id, vertices, edges
+                    )
+                await self.episodic_store.mark_outbox_processed(op.outbox_id)
+                processed += 1
+            except Exception as exc:
+                logger.error("Outbox op %s failed: %s", op.outbox_id, exc)
+                await self.episodic_store.mark_outbox_failed(op.outbox_id, str(exc))
+        return processed
+
+    async def start_outbox_worker(
+        self, interval_sec: float = 2.0, batch_size: int = 25
+    ) -> None:
+        """Starts an asynchronous background worker task that continuously drains the transactional outbox."""
+        if self._outbox_task is not None and not self._outbox_task.done():
+            return
+        self._outbox_stop_event = asyncio.Event()
+
+        async def _worker_loop() -> None:
+            while self._outbox_stop_event and not self._outbox_stop_event.is_set():
+                try:
+                    await self.process_outbox_batch(batch_size=batch_size)
+                except Exception as exc:
+                    logger.warning("Background outbox worker iteration error: %s", exc)
+                try:
+                    await asyncio.wait_for(
+                        self._outbox_stop_event.wait(), timeout=interval_sec
+                    )
+                except asyncio.TimeoutError:
+                    pass
+
+        self._outbox_task = asyncio.create_task(_worker_loop())
+
+    async def stop_outbox_worker(self) -> None:
+        """Cleanly stops the background transactional outbox worker."""
+        if self._outbox_stop_event is not None:
+            self._outbox_stop_event.set()
+        if self._outbox_task is not None:
+            try:
+                await asyncio.wait_for(self._outbox_task, timeout=5.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                self._outbox_task.cancel()
+            self._outbox_task = None
+
+    @property
+    def maintenance_worker_running(self) -> bool:
+        """Returns True if the built-in background Sleep-Time / Auto-Dreaming Worker is active."""
+        return (
+            (self._maintenance_task is not None and not self._maintenance_task.done())
+            or self.background_tasks.dream_scheduler_running
+        )
+
+    async def _run_maintenance_cycle_with_lock(
+        self,
+        *,
+        min_episodes_to_compact: int = 4,
+        min_overflow_confidence: float = 0.55,
+        advisory_lock_id: int = 8842102026,
+    ) -> dict[str, int] | None:
+        """
+        Executes a single Sleep-Time Maintenance cycle protected by:
+          1. In-process `asyncio.Lock` (prevents overlapping ticks in the same process).
+          2. PostgreSQL non-blocking session advisory lock (`pg_try_advisory_lock`) when backed
+             by PostgreSQL so multiple stateless API replicas never race on the same batch.
+        """
+        if self._maintenance_lock.locked():
+            self.observability.inc("maintenance_lock_skipped")
+            return None
+        async with self._maintenance_lock:
+            pg_conn = None
+            pool = None
+            acquired_pg_lock = False
+            try:
+                pg_lock_store = self._pg_lifecycle_store()
+                if pg_lock_store is not None:
+                    pool = await getattr(pg_lock_store, "_get_pool")()
+                    pg_conn = await pool.acquire()
+                    acquired_pg_lock = bool(
+                        await pg_conn.fetchval(
+                            "SELECT pg_try_advisory_lock($1)", advisory_lock_id
+                        )
+                    )
+                    if not acquired_pg_lock:
+                        self.observability.inc("maintenance_lock_skipped")
+                        return None
+
+                stats = await self.run_memory_maintenance(
+                    min_episodes_to_compact=min_episodes_to_compact,
+                    min_overflow_confidence=min_overflow_confidence,
+                )
+                self._maintenance_last_stats = dict(stats)
+                self.observability.inc("maintenance_cycles_completed")
+                return stats
+            finally:
+                if pg_conn is not None:
+                    try:
+                        if acquired_pg_lock:
+                            await pg_conn.execute(
+                                "SELECT pg_advisory_unlock($1)", advisory_lock_id
+                            )
+                    finally:
+                        if pool is not None:
+                            await pool.release(pg_conn)
+
+    async def start_maintenance_worker(
+        self,
+        *,
+        interval_sec: float = 300.0,
+        min_episodes_to_compact: int = 4,
+        min_overflow_confidence: float = 0.55,
+        run_immediately: bool = False,
+        advisory_lock_id: int = 8842102026,
+    ) -> None:
+        """
+        Starts an optional, multi-replica-safe background scheduler that periodically runs
+        `run_memory_maintenance()` (Sleep-Time batch ontology extraction, TTL expiration sweep,
+        ephemeral pruning, session compaction, and entity dossier synthesis).
+
+        Ideal for single-node / embedded deployments or as an opt-in alternative to an
+        external Kubernetes CronJob / Cloud Scheduler.
+        """
+        if self._maintenance_task is not None and not self._maintenance_task.done():
+            return
+        self._maintenance_stop_event = asyncio.Event()
+
+        async def _maintenance_loop() -> None:
+            first_tick = True
+            while self._maintenance_stop_event and not self._maintenance_stop_event.is_set():
+                if not (first_tick and not run_immediately):
+                    try:
+                        await self._run_maintenance_cycle_with_lock(
+                            min_episodes_to_compact=min_episodes_to_compact,
+                            min_overflow_confidence=min_overflow_confidence,
+                            advisory_lock_id=advisory_lock_id,
+                        )
+                    except Exception as exc:
+                        logger.warning("Background maintenance worker error: %s", exc)
+                first_tick = False
+                try:
+                    await asyncio.wait_for(
+                        self._maintenance_stop_event.wait(), timeout=interval_sec
+                    )
+                except asyncio.TimeoutError:
+                    pass
+
+        self._maintenance_task = asyncio.create_task(_maintenance_loop())
+
+    async def stop_maintenance_worker(self) -> None:
+        """Cleanly stops the built-in background Sleep-Time Maintenance Worker."""
+        if self._maintenance_stop_event is not None:
+            self._maintenance_stop_event.set()
+        if self._maintenance_task is not None:
+            try:
+                await asyncio.wait_for(self._maintenance_task, timeout=5.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                self._maintenance_task.cancel()
+            self._maintenance_task = None
+
+    async def purge_user_lineage(self, app_name: str, user_id: str) -> list[str]:
+        """
+        Complete GDPR Right-to-be-Forgotten deletion across ALL tiers:
+        Episodic, Seed, Bi-Temporal Graph, Working Memory Blocks, and Memory Revision History
+        (both in-memory and PostgreSQL).
+        """
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
+        purged_episode_ids = await self.episodic_store.purge_user_data(ctx)
+        if hasattr(self.semantic_store, "purge_user_semantic_seeds"):
+            await self.semantic_store.purge_user_semantic_seeds(ctx)
+        await self.graph.purge_episode_lineage(
+            ctx.tenant_id, purged_episode_ids, user_id
+        )
+        # Purge in-memory Working Memory Blocks & Memory Revisions for this (tenant_id, user_id)
+        block_keys_to_remove = [
+            k
+            for k in self.working_memory_blocks
+            if k[0] == ctx.tenant_id and k[2] == user_id
+        ]
+        for k in block_keys_to_remove:
+            del self.working_memory_blocks[k]
+        self.memory_revisions = [
+            rev
+            for rev in self.memory_revisions
+            if not (rev.tenant_id == ctx.tenant_id and rev.user_id == user_id)
+        ]
+        # Purge PostgreSQL Working Memory Blocks & Memory Revisions if backed by Postgres
+        pg_store = self._pg_lifecycle_store()
+        if pg_store is not None:
+            await self._ensure_pg_lifecycle_tables()
+            pool = await getattr(pg_store, "_get_pool")()
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", ctx.tenant_id
+                    )
+                    await conn.execute(
+                        "DELETE FROM working_memory_blocks WHERE tenant_id = $1 AND user_id = $2",
+                        ctx.tenant_id,
+                        user_id,
+                    )
+                    await conn.execute(
+                        "DELETE FROM memory_revisions WHERE tenant_id = $1 AND user_id = $2",
+                        ctx.tenant_id,
+                        user_id,
+                    )
+        await self.session_store.purge_user_sessions(ctx.tenant_id, "*", user_id)
+        await self.semantic_cache.invalidate_scope(ctx.tenant_id, user_id=user_id)
+        self._recent_content_hashes.pop((ctx.tenant_id, ctx.app_name, user_id), None)
+        return purged_episode_ids
+
+    async def run_memory_maintenance(
+        self,
+        *,
+        min_episodes_to_compact: int = 4,
+        min_overflow_confidence: float = 0.55,
+        tenant_filter: str | None = None,
+    ) -> dict[str, int]:
+        """
+        Behind-the-scenes Auto-Summarization & Auto-Cleanup janitor cycle:
+          1. Prunes ephemeral chitchat (`metadata.ephemeral == True`) and expired TTL episodes.
+          2. Compacts verbose multi-turn session episodes (`>= min_episodes_to_compact`) into
+             dense `[AUTO_SESSION_SUMMARY]` episodic records with fresh embeddings.
+          3. Cleans up low-confidence quarantined overflow edges (`confidence < min_overflow_confidence`).
+        """
+        pruned_ephemeral = 0
+        compacted_episodes = 0
+        summaries_created = 0
+        pruned_overflow_edges = 0
+        sleep_time_extracted_batches = 0
+        sleep_time_extracted_episodes = 0
+
+        # Supports InMemoryUnifiedAdapter directly and PostgresPgVectorAdapter via SQL maintenance
+        if hasattr(self.seed_store, "episodes"):
+            from collections import defaultdict
+
+            episodes_list: list[EpisodicRecord] = getattr(self.seed_store, "episodes")
+
+            # Step 0: Sleep-Time Batch Ontology Extraction for deferred hot-path episodes!
+            pending_by_session: dict[tuple[str, str, str, str], list[EpisodicRecord]] = (
+                defaultdict(list)
+            )
+            for ep in episodes_list:
+                if ep.metadata.get("extraction_pending") is True and not ep.metadata.get(
+                    "ephemeral"
+                ):
+                    pending_by_session[
+                        (ep.tenant_id, ep.app_name, ep.user_id, ep.session_id)
+                    ].append(ep)
+
+            for (t_id, a_name, u_id, _s_id), pending_eps in pending_by_session.items():
+                ctx = await self.registry.resolve_context(t_id, a_name, u_id)
+                batch_transcript = [
+                    f"{e.author}: {e.content_text}" for e in pending_eps
+                ]
+                v_upserts, e_mutations = await self._extract_entities_and_edges(
+                    ctx=ctx,
+                    sanitized_transcript=batch_transcript,
+                    source_ep_id=pending_eps[-1].episode_id,
+                    target_episodes=pending_eps,
+                )
+                outbox_op = None
+                if v_upserts or e_mutations:
+                    outbox_op = OutboxOperation(
+                        tenant_id=ctx.tenant_id,
+                        operation_type="UPSERT_GRAPH_BATCH",
+                        payload={
+                            "vertices": [
+                                v.model_dump(exclude={"embedding"}) for v in v_upserts
+                            ],
+                            "edges": [e.model_dump() for e in e_mutations],
+                        },
+                    )
+                if self.semantic_store is not self.episodic_store and v_upserts:
+                    await self.semantic_store.upsert_semantic_seeds(ctx, v_upserts)
+                    await self.episodic_store.commit_episodes_and_outbox(
+                        ctx, [], [], outbox_op
+                    )
+                else:
+                    await self.episodic_store.commit_episodes_and_outbox(
+                        ctx, [], v_upserts, outbox_op
+                    )
+                if self.sync_outbox_immediately and outbox_op is not None:
+                    await self.process_outbox_batch(batch_size=10)
+                for ep in pending_eps:
+                    ep.metadata.pop("extraction_pending", None)
+                sleep_time_extracted_batches += 1
+                sleep_time_extracted_episodes += len(pending_eps)
+
+            kept_episodes: list[EpisodicRecord] = []
+            for ep in episodes_list:
+                if ep.metadata.get("ephemeral") is True:
+                    pruned_ephemeral += 1
+                else:
+                    kept_episodes.append(ep)
+
+            # Group non-summary episodes by (tenant_id, app_name, user_id, session_id)
+            from collections import defaultdict
+
+            groups: dict[tuple[str, str, str, str], list[EpisodicRecord]] = defaultdict(list)
+            passthrough: list[EpisodicRecord] = []
+            for ep in kept_episodes:
+                if (
+                    ep.metadata.get("is_summary")
+                    or ep.metadata.get("pinned_cognitive")
+                    or ep.namespace.startswith("user:")
+                ):
+                    passthrough.append(ep)
+                else:
+                    groups[(ep.tenant_id, ep.app_name, ep.user_id, ep.session_id)].append(ep)
+
+            final_episodes: list[EpisodicRecord] = list(passthrough)
+            for (t_id, a_name, u_id, s_id), group in groups.items():
+                if len(group) >= min_episodes_to_compact:
+                    bullet_points = " | ".join(
+                        f"{e.author}: {e.content_text.strip()}" for e in group
+                    )
+                    summary_text = f"[AUTO_SESSION_SUMMARY ({len(group)} turns)]: {bullet_points[:600]}"
+                    sum_vec = await self.embedder.embed(summary_text)
+                    summary_ep = EpisodicRecord(
+                        tenant_id=t_id,
+                        app_name=a_name,
+                        user_id=u_id,
+                        session_id=s_id,
+                        namespace=group[0].namespace,
+                        author="memory_compactor",
+                        content_text=summary_text,
+                        embedding=sum_vec,
+                        metadata={
+                            "is_summary": True,
+                            "compacted_count": len(group),
+                            "source_episode_ids": [e.episode_id for e in group],
+                        },
+                    )
+                    final_episodes.append(summary_ep)
+                    compacted_episodes += len(group)
+                    summaries_created += 1
+                else:
+                    final_episodes.extend(group)
+
+            setattr(self.episodic_store, "episodes", final_episodes)
+        elif hasattr(self.episodic_store, "_get_pool"):
+            from collections import defaultdict
+
+            principal = get_current_principal()
+            if principal is not None and not (
+                principal.has_role(MemoryRole.PLATFORM_ADMIN) and principal.tenant_id == "*"
+            ):
+                rls_sweep_tenant = principal.tenant_id
+            else:
+                rls_sweep_tenant = tenant_filter or "*"
+
+            pool = await getattr(self.episodic_store, "_get_pool")()
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", rls_sweep_tenant
+                    )
+                    await conn.execute(
+                        "SELECT set_config('app.maintenance_sweep', 'true', true)"
+                    )
+                    # 1. Prune ephemeral chitchat in PostgreSQL
+                    del_rows = await conn.fetch(
+                        """
+                        DELETE FROM episodic_memories
+                        WHERE custom_metadata->>'ephemeral' = 'true'
+                        RETURNING episode_id::text
+                        """
+                    )
+                    pruned_ephemeral += len(del_rows)
+
+                    # 2. Fetch pending Sleep-Time episodes in PostgreSQL
+                    pending_rows = await conn.fetch(
+                        """
+                        SELECT episode_id::text, tenant_id, app_name, user_id, session_id,
+                               namespace, author, content_text, custom_metadata
+                        FROM episodic_memories
+                        WHERE custom_metadata->>'extraction_pending' = 'true'
+                        ORDER BY created_at ASC
+                        """
+                    )
+                pg_pending: dict[tuple[str, str, str, str], list[Any]] = defaultdict(list)
+                for r in pending_rows:
+                    pg_pending[
+                        (r["tenant_id"], r["app_name"], r["user_id"], r["session_id"])
+                    ].append(r)
+
+            for (t_id, a_name, u_id, _s_id), rows_group in pg_pending.items():
+                ctx = await self.registry.resolve_context(t_id, a_name, u_id)
+                batch_transcript = [
+                    f"{r['author']}: {r['content_text']}" for r in rows_group
+                ]
+                v_upserts, e_mutations = await self._extract_entities_and_edges(
+                    ctx=ctx,
+                    sanitized_transcript=batch_transcript,
+                    source_ep_id=rows_group[-1]["episode_id"],
+                )
+                outbox_op = None
+                if v_upserts or e_mutations:
+                    outbox_op = OutboxOperation(
+                        tenant_id=ctx.tenant_id,
+                        operation_type="UPSERT_GRAPH_BATCH",
+                        payload={
+                            "vertices": [
+                                v.model_dump(exclude={"embedding"}) for v in v_upserts
+                            ],
+                            "edges": [e.model_dump() for e in e_mutations],
+                        },
+                    )
+                if self.semantic_store is not self.episodic_store and v_upserts:
+                    await self.semantic_store.upsert_semantic_seeds(ctx, v_upserts)
+                    await self.episodic_store.commit_episodes_and_outbox(
+                        ctx, [], [], outbox_op
+                    )
+                else:
+                    await self.episodic_store.commit_episodes_and_outbox(
+                        ctx, [], v_upserts, outbox_op
+                    )
+                if self.sync_outbox_immediately and outbox_op is not None:
+                    await self.process_outbox_batch(batch_size=10)
+                async with pool.acquire() as conn:
+                    async with conn.transaction():
+                        await conn.execute(
+                            "SELECT set_config('app.tenant_id', $1, true)", t_id
+                        )
+                        await conn.execute(
+                            "SELECT set_config('app.maintenance_sweep', 'true', true)"
+                        )
+                        await conn.execute(
+                            """
+                            UPDATE episodic_memories
+                            SET custom_metadata = custom_metadata - 'extraction_pending'
+                            WHERE tenant_id = $1 AND episode_id = ANY($2::uuid[])
+                            """,
+                            t_id,
+                            [r["episode_id"] for r in rows_group],
+                        )
+                sleep_time_extracted_batches += 1
+                sleep_time_extracted_episodes += len(rows_group)
+
+            # 3. Compact verbose multi-turn sessions in PostgreSQL
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", rls_sweep_tenant
+                    )
+                    await conn.execute(
+                        "SELECT set_config('app.maintenance_sweep', 'true', true)"
+                    )
+                    non_sum_rows = await conn.fetch(
+                        """
+                        SELECT episode_id::text, tenant_id, app_name, user_id, session_id,
+                               namespace, author, content_text, custom_metadata
+                        FROM episodic_memories
+                        WHERE COALESCE(custom_metadata->>'is_summary', 'false') != 'true'
+                          AND COALESCE(custom_metadata->>'pinned_cognitive', 'false') != 'true'
+                          AND namespace NOT LIKE 'user:%'
+                        ORDER BY created_at ASC
+                        """
+                    )
+            pg_groups: dict[tuple[str, str, str, str], list[Any]] = defaultdict(list)
+            for r in non_sum_rows:
+                pg_groups[
+                    (r["tenant_id"], r["app_name"], r["user_id"], r["session_id"])
+                ].append(r)
+
+            for (t_id, a_name, u_id, s_id), group in pg_groups.items():
+                if len(group) >= min_episodes_to_compact:
+                    bullet_points = " | ".join(
+                        f"{r['author']}: {str(r['content_text']).strip()}"
+                        for r in group
+                    )
+                    summary_text = f"[AUTO_SESSION_SUMMARY ({len(group)} turns)]: {bullet_points[:600]}"
+                    sum_vec = await self.embedder.embed(summary_text)
+                    summary_ep = EpisodicRecord(
+                        tenant_id=t_id,
+                        app_name=a_name,
+                        user_id=u_id,
+                        session_id=s_id,
+                        namespace=group[0]["namespace"],
+                        author="memory_compactor",
+                        content_text=summary_text,
+                        embedding=sum_vec,
+                        metadata={
+                            "is_summary": True,
+                            "compacted_count": len(group),
+                            "source_episode_ids": [r["episode_id"] for r in group],
+                        },
+                    )
+                    ctx = await self.registry.resolve_context(t_id, a_name, u_id)
+                    await self.episodic_store.commit_episodes_and_outbox(
+                        ctx, [summary_ep], [], None
+                    )
+                    async with pool.acquire() as conn:
+                        async with conn.transaction():
+                            await conn.execute(
+                                "SELECT set_config('app.tenant_id', $1, true)", t_id
+                            )
+                            await conn.execute(
+                                "SELECT set_config('app.maintenance_sweep', 'true', true)"
+                            )
+                            await conn.execute(
+                                """
+                                DELETE FROM episodic_memories
+                                WHERE tenant_id = $1 AND episode_id = ANY($2::uuid[])
+                                """,
+                                t_id,
+                                [r["episode_id"] for r in group],
+                            )
+                    compacted_episodes += len(group)
+                    summaries_created += 1
+
+        if hasattr(self.graph, "edges"):
+            edges_list: list[dict[str, Any]] = getattr(self.graph, "edges")
+            kept_edges: list[dict[str, Any]] = []
+            for edge in edges_list:
+                is_app_overflow = str(edge.get("namespace", "")).startswith("app:") and edge.get("predicate") == "RELATED_TO"
+                if is_app_overflow and float(edge.get("confidence", 1.0)) < min_overflow_confidence:
+                    pruned_overflow_edges += 1
+                else:
+                    kept_edges.append(edge)
+            setattr(self.graph, "edges", kept_edges)
+        elif hasattr(self.graph, "_run_cypher"):
+            pruned_rows = await getattr(self.graph, "_run_cypher")(
+                self.default_tenant_id,
+                """
+                MATCH ()-[r:RELATES]->()
+                WHERE r.namespace STARTS WITH 'app:'
+                  AND r.predicate = 'RELATED_TO'
+                  AND coalesce(r.confidence, 1.0) < $min_conf
+                WITH r
+                DELETE r
+                RETURN count(*) AS pruned
+                """,
+                {"min_conf": min_overflow_confidence},
+            )
+            if pruned_rows:
+                pruned_overflow_edges += int(pruned_rows[0].get("pruned", 0))
+
+        # Step 4 (Graphiti Gc / Letta Sleep-Time Compute): Synthesize Layer 3 Entity Dossiers
+        # Enriches each semantic seed vertex's summary with its active 1-hop relational neighborhood
+        synthesized_dossiers = 0
+        if hasattr(self.semantic_store, "seeds") and hasattr(self.graph, "edges"):
+            seeds_dict: dict[tuple[str, str], GraphVertexUpsert] = getattr(
+                self.semantic_store, "seeds"
+            )
+            edges_list = getattr(self.graph, "edges")
+            from collections import defaultdict
+
+            active_rels_by_vid: dict[tuple[str, str], list[str]] = defaultdict(list)
+            for edge in edges_list:
+                if edge.get("t_invalid") != "ACTIVE":
+                    continue
+                t_id = str(edge.get("tenant_id", ""))
+                src_vid = str(edge.get("source_vertex_id", ""))
+                tgt_vid = str(edge.get("target_vertex_id", ""))
+                tgt_seed = seeds_dict.get((t_id, tgt_vid))
+                if tgt_seed:
+                    active_rels_by_vid[(t_id, src_vid)].append(
+                        f"{edge['predicate']}->{tgt_seed.canonical_name}"
+                    )
+
+            for (t_id, vid), rel_strs in active_rels_by_vid.items():
+                seed = seeds_dict.get((t_id, vid))
+                if seed and rel_strs:
+                    base_summary = seed.summary.split(" [Dossier:")[0].strip()
+                    dossier_str = ", ".join(dict.fromkeys(rel_strs[:5]))
+                    new_sum = f"{base_summary} [Dossier: {dossier_str}]"
+                    d_vec = await self.embedder.embed(f"{seed.canonical_name}: {new_sum}")
+                    await self.semantic_store.update_seed_dossier(
+                        t_id, vid, new_sum, embedding=d_vec
+                    )
+                    synthesized_dossiers += 1
+        elif hasattr(self.graph, "_run_cypher") and hasattr(
+            self.semantic_store, "update_seed_dossier"
+        ):
+            from collections import defaultdict
+
+            cypher_rels = await getattr(self.graph, "_run_cypher")(
+                self.default_tenant_id,
+                """
+                MATCH (s:Entity)-[r:RELATES {t_invalid: 'ACTIVE'}]->(t:Entity)
+                RETURN s.tenant_id AS tenant_id,
+                       s.`~id` AS src_vid,
+                       coalesce(s.canonical_name, '') AS src_name,
+                       coalesce(s.summary, '') AS src_summary,
+                       r.predicate AS pred,
+                       t.canonical_name AS tgt_name
+                """,
+                {},
+            )
+            rels_by_vid: dict[tuple[str, str], list[str]] = defaultdict(list)
+            base_by_vid: dict[tuple[str, str], tuple[str, str]] = {}
+            for row in cypher_rels:
+                if row.get("tenant_id") and row.get("src_vid") and row.get("tgt_name"):
+                    key_vid = (str(row["tenant_id"]), str(row["src_vid"]))
+                    rels_by_vid[key_vid].append(f"{row['pred']}->{row['tgt_name']}")
+                    base_by_vid.setdefault(
+                        key_vid,
+                        (str(row.get("src_name") or ""), str(row.get("src_summary") or "")),
+                    )
+            for (t_id, vid), rel_strs in rels_by_vid.items():
+                src_name, src_sum = base_by_vid.get((t_id, vid), ("", ""))
+                base_summary = src_sum.split(" [Dossier:")[0].strip()
+                dossier_str = ", ".join(dict.fromkeys(rel_strs[:5]))
+                new_summary = (
+                    f"{base_summary} [Dossier: {dossier_str}]"
+                    if base_summary
+                    else f"[Dossier: {dossier_str}]"
+                )
+                d_vec = await self.embedder.embed(f"{src_name}: {new_summary}")
+                updated = await self.semantic_store.update_seed_dossier(
+                    t_id, vid, new_summary, embedding=d_vec
+                )
+                if updated:
+                    synthesized_dossiers += 1
+
+        # Step 5: TTL Expiration Sweep (InMemory & PostgreSQL)
+        expired_memories = 0
+        now_iso_maint = datetime.now(timezone.utc).isoformat()
+        if hasattr(self.seed_store, "episodes"):
+            eps_list_exp: list[EpisodicRecord] = getattr(self.seed_store, "episodes")
+            unexpired_eps: list[EpisodicRecord] = []
+            for ep in eps_list_exp:
+                exp_ts = ep.expires_at or ep.metadata.get("expires_at")
+                if exp_ts and str(exp_ts) <= now_iso_maint:
+                    expired_memories += 1
+                    self.memory_revisions.append(
+                        MemoryRevisionRecord(
+                            tenant_id=ep.tenant_id,
+                            app_name=ep.app_name,
+                            user_id=ep.user_id,
+                            memory_id=ep.episode_id,
+                            action="EXPIRE",
+                            previous_content=ep.content_text,
+                            reason=f"TTL expired at {exp_ts}",
+                            actor="retention_policy_sweeper",
+                        )
+                    )
+                else:
+                    unexpired_eps.append(ep)
+            setattr(self.seed_store, "episodes", unexpired_eps)
+        elif hasattr(self.episodic_store, "_get_pool"):
+            principal_exp = get_current_principal()
+            if principal_exp is not None and not (
+                principal_exp.has_role(MemoryRole.PLATFORM_ADMIN)
+                and principal_exp.tenant_id == "*"
+            ):
+                rls_exp_tenant = principal_exp.tenant_id
+            else:
+                rls_exp_tenant = tenant_filter or "*"
+            pool = await getattr(self.episodic_store, "_get_pool")()
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", rls_exp_tenant
+                    )
+                    await conn.execute(
+                        "SELECT set_config('app.maintenance_sweep', 'true', true)"
+                    )
+                    exp_rows = await conn.fetch(
+                        """
+                        DELETE FROM episodic_memories
+                        WHERE custom_metadata ? 'expires_at'
+                          AND (custom_metadata->>'expires_at') <= $1
+                        RETURNING episode_id::text, tenant_id, app_name, user_id, content_text
+                        """,
+                        now_iso_maint,
+                    )
+                expired_memories += len(exp_rows)
+                for er in exp_rows:
+                    await self._persist_revision(
+                        MemoryRevisionRecord(
+                            tenant_id=er["tenant_id"],
+                            app_name=er["app_name"],
+                            user_id=er["user_id"],
+                            memory_id=er["episode_id"],
+                            action="EXPIRE",
+                            previous_content=er["content_text"],
+                            reason="TTL expired in PostgreSQL",
+                            actor="retention_policy_sweeper",
+                        )
+                    )
+        if expired_memories:
+            self.observability.inc("expired_memories", expired_memories)
+
+        return {
+            "sleep_time_extracted_batches": sleep_time_extracted_batches,
+            "sleep_time_extracted_episodes": sleep_time_extracted_episodes,
+            "pruned_ephemeral_episodes": pruned_ephemeral,
+            "expired_memories": expired_memories,
+            "compacted_raw_episodes": compacted_episodes,
+            "summaries_created": summaries_created,
+            "pruned_low_confidence_overflow_edges": pruned_overflow_edges,
+            "synthesized_entity_dossiers": synthesized_dossiers,
+        }
+
+    # ========================================================================
+    # APP-MANAGED BACKGROUND TASK SUPERVISOR & 7-STAGE AUTO-DREAMING ENGINE
+    # ========================================================================
+    async def start_background_workers(
+        self,
+        *,
+        enable_queue_workers: bool = True,
+        enable_outbox_relay: bool = True,
+        enable_auto_dream: bool | None = None,
+        run_dream_immediately: bool = False,
+    ) -> dict[str, Any]:
+        """Starts the app-managed background queue workers, outbox relay, and Auto-Dreaming scheduler."""
+        return await self.background_tasks.start(
+            enable_queue_workers=enable_queue_workers,
+            enable_outbox_relay=enable_outbox_relay,
+            enable_auto_dream=enable_auto_dream,
+            run_dream_immediately=run_dream_immediately,
+        )
+
+    async def stop_background_workers(
+        self, *, drain: bool = True, timeout_sec: float = 10.0
+    ) -> None:
+        """Gracefully drains in-flight background jobs and stops all managed daemons."""
+        await self.background_tasks.stop(drain=drain, timeout_sec=timeout_sec)
+        await self.stop_outbox_worker()
+        await self.stop_maintenance_worker()
+
+    async def drain_background_tasks(self, timeout_sec: float = 15.0) -> bool:
+        """Blocks until all queued background ingestion, trace, and dreaming tasks complete."""
+        return await self.background_tasks.drain(timeout_sec=timeout_sec)
+
+    async def enqueue_events_to_memory(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        events: Sequence[Event],
+        session_id: str | None = None,
+        custom_metadata: dict[str, Any] | None = None,
+        defer_extraction: bool | None = None,
+        extraction_mode: ExtractionMode | str | None = None,
+        segment_topically: bool = False,
+        extract_atomic_facts: bool = False,
+    ) -> BackgroundTaskRecord:
+        """
+        Enqueues turn ingestion onto the app-managed `BackgroundTaskManager` queue with
+        captured `AuthPrincipal` security context, exponential-backoff retries, and tracking.
+        """
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        events_snapshot = list(events)
+        meta_snapshot = dict(custom_metadata or {})
+
+        async def _run() -> dict[str, Any]:
+            await self.add_events_to_memory(
+                app_name=f"{tenant_id}:{clean_app}",
+                user_id=user_id,
+                events=events_snapshot,
+                session_id=session_id,
+                custom_metadata=meta_snapshot,
+                defer_extraction=defer_extraction,
+                extraction_mode=extraction_mode,
+                segment_topically=segment_topically,
+                extract_atomic_facts=extract_atomic_facts,
+            )
+            return {
+                "events_ingested": len(events_snapshot),
+                "session_id": session_id or "default_session",
+                "segment_topically": segment_topically,
+                "extract_atomic_facts": extract_atomic_facts,
+            }
+
+        return await self.background_tasks.submit_job(
+            task_type="INGEST_EVENTS",
+            tenant_id=tenant_id,
+            app_name=clean_app,
+            user_id=user_id,
+            payload_summary={
+                "events_count": len(events_snapshot),
+                "session_id": session_id or "default_session",
+                "extraction_mode": str(
+                    extraction_mode.value
+                    if isinstance(extraction_mode, ExtractionMode)
+                    else (extraction_mode or self.default_extraction_mode.value)
+                ),
+            },
+            runner_factory=_run,
+        )
+
+    async def enqueue_document_ingestion(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        content: str | bytes = "",
+        content_base64: str | None = None,
+        document_title: str = "Document",
+        filename: str = "",
+        mime_type: str = "",
+        session_id: str | None = None,
+        extract_ontology: bool = True,
+        register_playbooks: bool = True,
+        share_playbooks_in_domain: bool = True,
+    ) -> BackgroundTaskRecord:
+        """Enqueues multi-format document/SOP ingestion onto the managed background queue."""
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+
+        async def _run() -> dict[str, Any]:
+            rep = await self.ingest_document(
+                app_name=f"{tenant_id}:{clean_app}",
+                user_id=user_id,
+                content=content,
+                content_base64=content_base64,
+                document_title=document_title,
+                filename=filename,
+                mime_type=mime_type,
+                session_id=session_id,
+                extract_ontology=extract_ontology,
+                register_playbooks=register_playbooks,
+                share_playbooks_in_domain=share_playbooks_in_domain,
+            )
+            return rep.model_dump()
+
+        return await self.background_tasks.submit_job(
+            task_type="INGEST_DOCUMENT",
+            tenant_id=tenant_id,
+            app_name=clean_app,
+            user_id=user_id,
+            payload_summary={"document_title": document_title, "filename": filename},
+            runner_factory=_run,
+        )
+
+    async def enqueue_decision_trace(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        run_id: str,
+        session_id: str,
+        steps: Sequence[ReasoningTraceStep],
+    ) -> BackgroundTaskRecord:
+        """Enqueues Tier-3 procedural tool-trace persistence onto the managed background queue."""
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        steps_snapshot = list(steps)
+
+        async def _run() -> dict[str, Any]:
+            await self.record_decision_trace(
+                app_name=f"{tenant_id}:{clean_app}",
+                user_id=user_id,
+                run_id=run_id,
+                session_id=session_id,
+                steps=steps_snapshot,
+            )
+            return {"run_id": run_id, "steps_recorded": len(steps_snapshot)}
+
+        return await self.background_tasks.submit_job(
+            task_type="RECORD_TRACE",
+            tenant_id=tenant_id,
+            app_name=clean_app,
+            user_id=user_id,
+            payload_summary={"run_id": run_id, "steps_count": len(steps_snapshot)},
+            runner_factory=_run,
+        )
+
+    async def enqueue_auto_dream(
+        self,
+        *,
+        app_name: str | None = None,
+        tenant_id: str | None = None,
+        triggered_by: str = "api_async",
+        registrar: PlatformOntologyRegistrar | None = None,
+    ) -> BackgroundTaskRecord:
+        """Enqueues an asynchronous 7-Stage Auto-Dreaming consolidation cycle."""
+        principal = get_current_principal()
+        resolved_tenant = tenant_id
+        resolved_app = "*"
+        if app_name:
+            resolved_tenant, resolved_app = self._split_tenant_app(app_name)
+        elif principal is not None and principal.tenant_id != "*":
+            resolved_tenant = principal.tenant_id
+        eff_tenant = resolved_tenant or self.default_tenant_id
+
+        async def _run() -> dict[str, Any]:
+            rep = await self.background_tasks.run_dream_with_distributed_lock(
+                triggered_by=triggered_by,
+                tenant_id=resolved_tenant,
+                app_name=None if resolved_app == "*" else resolved_app,
+                registrar=registrar,
+            )
+            return rep.model_dump()
+
+        return await self.background_tasks.submit_job(
+            task_type="AUTO_DREAM_CYCLE",
+            tenant_id=eff_tenant,
+            app_name=resolved_app,
+            user_id=principal.subject if principal is not None else "dream_scheduler",
+            payload_summary={"triggered_by": triggered_by, "app_filter": resolved_app},
+            runner_factory=_run,
+        )
+
+    async def _synthesize_playbooks_from_recurring_traces(
+        self,
+        *,
+        min_support: int = 2,
+        tenant_filter: str | None = None,
+        app_filter: str | None = None,
+    ) -> int:
+        """
+        Stage 5 (Procedural Dreaming):
+        Discovers recurring multi-step tool trajectories (`>= min_support` runs with `>= 2` steps)
+        across recorded decision traces (both in-process & Neo4j/Neptune `:AgentRun -> :ToolCall`)
+        and synthesizes reusable Tier-3 `PlaybookRecord` SOPs into `self.playbook_adapter`.
+        """
+        from collections import defaultdict
+
+        trajectories: list[tuple[str, str, tuple[str, ...], str]] = []
+        seen_runs: set[tuple[str, str]] = set()
+
+        for tr in self._recorded_trace_history:
+            t_id = str(tr["tenant_id"])
+            a_name = str(tr["app_name"])
+            r_id = str(tr["run_id"])
+            if tenant_filter and t_id != tenant_filter:
+                continue
+            if app_filter and a_name != app_filter:
+                continue
+            seen_runs.add((t_id, r_id))
+            ordered_steps = sorted(
+                tr.get("steps") or [], key=lambda s: int(s.get("step_index", 0))
+            )
+            tool_seq = tuple(
+                str(s["tool_name"]).strip()
+                for s in ordered_steps
+                if str(s.get("tool_name", "")).strip()
+            )
+            if len(tool_seq) >= 2:
+                first_in = str(ordered_steps[0].get("tool_input_summary") or "")[:100]
+                trajectories.append((t_id, a_name, tool_seq, first_in))
+
+        if hasattr(self.graph, "_run_cypher"):
+            c_tid = tenant_filter or self.default_tenant_id
+            cypher_runs = await getattr(self.graph, "_run_cypher")(
+                c_tid,
+                """
+                MATCH (run:AgentRun)-[es:EXECUTED_STEP]->(tc:ToolCall)
+                RETURN run.tenant_id AS tenant_id,
+                       coalesce(run.app_name, 'agent') AS app_name,
+                       run.`~id` AS run_id,
+                       es.step_index AS step_index,
+                       tc.tool_name AS tool_name,
+                       coalesce(tc.input_summary, '') AS input_summary
+                ORDER BY run.`~id` ASC, es.step_index ASC
+                LIMIT 400
+                """,
+                {},
+            )
+            by_run: dict[tuple[str, str, str], list[tuple[int, str, str]]] = defaultdict(list)
+            for r in cypher_runs:
+                t_id = str(r.get("tenant_id") or "")
+                a_name = str(r.get("app_name") or "agent")
+                r_id = str(r.get("run_id") or "")
+                if not t_id or not r_id or (t_id, r_id) in seen_runs:
+                    continue
+                if tenant_filter and t_id != tenant_filter:
+                    continue
+                if app_filter and a_name != app_filter:
+                    continue
+                by_run[(t_id, a_name, r_id)].append(
+                    (
+                        int(r.get("step_index") or 0),
+                        str(r.get("tool_name") or ""),
+                        str(r.get("input_summary") or ""),
+                    )
+                )
+            for (t_id, a_name, _r_id), st_list in by_run.items():
+                st_list.sort(key=lambda x: x[0])
+                tool_seq = tuple(t for (_idx, t, _inp) in st_list if t)
+                if len(tool_seq) >= 2:
+                    trajectories.append((t_id, a_name, tool_seq, st_list[0][2][:100]))
+
+        grouped: dict[tuple[str, str, tuple[str, ...]], list[str]] = defaultdict(list)
+        for t_id, a_name, seq, sample_in in trajectories:
+            grouped[(t_id, a_name, seq)].append(sample_in)
+
+        synthesized = 0
+        for (t_id, a_name, seq), inputs in grouped.items():
+            if len(inputs) < min_support:
+                continue
+            existing_pbs = await self.list_playbooks(f"{t_id}:{a_name}", user_id="auto_dreamer")
+            if any(tuple(pb.workflow_steps) == seq for pb in existing_pbs):
+                continue
+            readable_chain = " -> ".join(seq)
+            intent_str = f"[AUTO_DREAM_SOP] {a_name} workflow: {readable_chain}"
+            sample_hint = next((s for s in inputs if s.strip()), "")
+            summary_str = (
+                f"Auto-synthesized during Dream Consolidation from {len(inputs)} recurring "
+                f"executions ({readable_chain}). Sample trigger context: {sample_hint or 'standard run'}."
+            )
+            pb = await self.register_playbook(
+                app_name=f"{t_id}:{a_name}",
+                user_id="auto_dreamer",
+                trigger_intent=intent_str,
+                workflow_steps=list(seq),
+                resolution_summary=summary_str,
+                share_in_domain=True,
+            )
+            await self._persist_revision(
+                MemoryRevisionRecord(
+                    tenant_id=t_id,
+                    app_name=a_name,
+                    user_id="auto_dreamer",
+                    memory_id=f"playbook:{pb.playbook_id}",
+                    action="AUTO_DREAM_PLAYBOOK",
+                    new_content=intent_str,
+                    reason=f"Synthesized from {len(inputs)} recurring tool traces during Auto-Dreaming",
+                    actor="auto_dream_engine",
+                )
+            )
+            synthesized += 1
+        return synthesized
+
+    async def run_auto_dream_cycle(
+        self,
+        *,
+        triggered_by: str = "manual",
+        tenant_id: str | None = None,
+        app_name: str | None = None,
+        config: AutoDreamConfig | None = None,
+        registrar: PlatformOntologyRegistrar | None = None,
+    ) -> AutoDreamReport:
+        """
+        Executes the full 7-Stage Auto-Dreaming Cognitive Consolidation Pipeline:
+          1. Sleep-Time Deferred Ontology Extraction (& optional Atomic-Fact Distillation)
+          2. Transactional Graph Outbox Relay Drain
+          3. Ephemeral Chitchat & Expired TTL Memory Sweep
+          4. Verbose Multi-Turn Session Compaction (`[AUTO_SESSION_SUMMARY]`)
+          5. Procedural Dreaming: Implicit Playbook Synthesis from Recurring Tool Traces
+          6. Ontology Dreaming: Bucket-2 Overflow Consensus Scan (Recommend or Auto-Promote)
+          7. Semantic Dreaming: Layer-3 Relational Entity Dossier Synthesis & Re-Embedding
+        """
+        principal = get_current_principal()
+        if principal is not None:
+            is_global = (
+                principal.has_role(MemoryRole.PLATFORM_ADMIN)
+                and principal.tenant_id == "*"
+            )
+            if not is_global:
+                if not (
+                    principal.has_role(MemoryRole.ONTOLOGY_STEWARD)
+                    or principal.has_role(MemoryRole.PLATFORM_ADMIN)
+                    or principal.has_role(MemoryRole.AGENT)
+                ):
+                    raise PermissionError(
+                        f"Forbidden: Auto-Dreaming requires AGENT, ONTOLOGY_STEWARD, or PLATFORM_ADMIN (caller '{principal.subject}')"
+                    )
+                if tenant_id and tenant_id != principal.tenant_id:
+                    raise PermissionError(
+                        f"Tenant isolation violation: principal '{principal.subject}' cannot trigger Auto-Dreaming for tenant '{tenant_id}'"
+                    )
+                tenant_id = principal.tenant_id
+
+        clean_app = app_name.split(":", 1)[-1] if app_name else None
+        if app_name and ":" in app_name and not tenant_id:
+            tenant_id = app_name.split(":", 1)[0]
+
+        cfg = config or self.background_tasks.dream_config
+        t0 = time.perf_counter()
+
+        # Stage 2 pre-drain + Stages 1, 3, 4, 7 via core maintenance & semantic dossier pass
+        outbox_flushed = await self.process_outbox_batch(batch_size=50)
+        maint = await self.run_memory_maintenance(
+            min_episodes_to_compact=cfg.min_episodes_to_compact,
+            min_overflow_confidence=cfg.min_overflow_confidence,
+            tenant_filter=tenant_id,
+        )
+        outbox_flushed += await self.process_outbox_batch(batch_size=50)
+
+        # Stage 5: Procedural Dreaming — Synthesize Playbooks from Recurring Multi-Step Tool Traces
+        synthesized_pbs = 0
+        if cfg.synthesize_playbooks_from_traces:
+            synthesized_pbs = await self._synthesize_playbooks_from_recurring_traces(
+                min_support=cfg.min_trace_support_for_playbook,
+                tenant_filter=tenant_id,
+                app_filter=clean_app,
+            )
+
+        # Stage 6: Ontology Dreaming — Scan Bucket-2 Overflow across registered apps
+        auto_evolved_apps: list[str] = []
+        overflow_recommendations: list[dict[str, Any]] = []
+        registered_apps = await self.list_registered_apps(tenant_id=tenant_id)
+        for app_row in registered_apps:
+            t_id = str(app_row["tenant_id"])
+            a_name = str(app_row["app_name"])
+            if clean_app and a_name != clean_app:
+                continue
+            ov = await self.inspect_app_ontology_overflow(f"{t_id}:{a_name}")
+            qualifying_classes = [
+                c
+                for c in ov.get("candidate_classes", [])
+                if int(c.get("support_count", 0)) >= cfg.auto_evolve_min_support
+                and not c.get("already_in_tbox")
+            ]
+            qualifying_rels = [
+                r
+                for r in ov.get("candidate_relations", [])
+                if int(r.get("support_count", 0)) >= cfg.auto_evolve_min_support
+                and float(r.get("max_confidence", 0.0)) >= cfg.auto_evolve_min_confidence
+                and not r.get("already_in_tbox")
+            ]
+            if qualifying_classes or qualifying_rels:
+                if cfg.auto_evolve_overflow:
+                    await self.evolve_app_ontology_from_overflow(
+                        f"{t_id}:{a_name}",
+                        min_confidence_to_promote=cfg.auto_evolve_min_confidence,
+                        min_support_count=cfg.auto_evolve_min_support,
+                        registrar=registrar,
+                    )
+                    auto_evolved_apps.append(f"{t_id}:{a_name}")
+                else:
+                    overflow_recommendations.append(
+                        {
+                            "app_name": f"{t_id}:{a_name}",
+                            "recommended_classes": [
+                                c["proposed_class"] for c in qualifying_classes
+                            ],
+                            "recommended_relations": [
+                                r["proposed_predicate"] for r in qualifying_rels
+                            ],
+                        }
+                    )
+
+        return AutoDreamReport(
+            triggered_by=triggered_by,
+            tenant_filter=tenant_id,
+            app_filter=clean_app,
+            sleep_time_extracted_batches=int(maint.get("sleep_time_extracted_batches", 0)),
+            sleep_time_extracted_episodes=int(maint.get("sleep_time_extracted_episodes", 0)),
+            outbox_flushed=outbox_flushed,
+            pruned_ephemeral_episodes=int(maint.get("pruned_ephemeral_episodes", 0)),
+            expired_ttl_episodes=int(maint.get("expired_memories", 0)),
+            compacted_raw_episodes=int(maint.get("compacted_raw_episodes", 0)),
+            summaries_created=int(maint.get("summaries_created", 0)),
+            pruned_low_confidence_overflow_edges=int(
+                maint.get("pruned_low_confidence_overflow_edges", 0)
+            ),
+            synthesized_playbooks=synthesized_pbs,
+            auto_evolved_apps=auto_evolved_apps,
+            overflow_recommendations=overflow_recommendations,
+            synthesized_entity_dossiers=int(maint.get("synthesized_entity_dossiers", 0)),
+            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        )
