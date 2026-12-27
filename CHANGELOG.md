@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Versioned, SHA-256 Checksum-Verified PostgreSQL Schema Migrations (`sql/migrations/`, `PostgresPgVectorAdapter.run_migrations`, `adk-memory migrate-db --status`)**:
+  - Replaced single-file DDL replay with numbered, per-version transactional SQL migrations (`001_baseline_rls_and_partitions.sql`, `002_sessions_and_background_tasks_rls.sql`) tracked in `platform_schema_migrations` (`version`, `filename`, `checksum_sha256`, `applied_at`).
+  - Fails loudly with `RuntimeError` if a previously applied migration file is modified on disk (checksum mismatch), skips verified already-applied versions in $O(1)$ without re-executing DDL, and adds `adk-memory migrate-db --status` (`get_migration_status`) for CI/CD pre-deploy inspection.
+- **PEP 561 Static Typing (`py.typed`) & Enforced `mypy` Gate Across SDK, CI & Release**:
+  - Added PEP 561 `py.typed` markers to both `agentic_memory_sdk` and `agentic_composite_memory`, `_ServiceMixinHost` `TYPE_CHECKING` structural contract for service mixins, `[tool.mypy]` configuration in `pyproject.toml`, and `mypy src/agentic_memory_sdk src/agentic_composite_memory` gates in `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+- **Multi-Tenant `default_tenant_id` on `CompositeAdkSessionService` for ADK 2.x `google.adk.apps.App` Compatibility (`adk_integration.py`)**:
+  - Added `default_tenant_id: str | None = None` (`_qualify_app_name`) so ADK 2.x `App(name="...", root_agent=..., plugins=[...])` (which forbids `:` in `App.name`) maps cleanly to tenant-scoped `"tenant:app"` session keys with `0` deprecation warnings.
+
+### Changed
+- **Decomposed `harmonic.py` (`3,543 -> 1,614` lines) & Split 6,957-Line Test Monolith into Focused Domain Suites**:
+  - Extracted `harmonic_distiller.py` (`AtomicFactCueDistiller`, `ConceptAbstractionConsolidator`), `harmonic_pipeline.py` (`QueryDecompositionPlanner`, `TopicalConversationSegmenter`, `CognitiveConflictReconciler`, `IterativePolicyRetriever`, `CandidateRelevanceFilter`), and `harmonic_documents.py` (`HierarchicalDocumentIngestor`) with 100% backwards-compatible re-exports from `harmonic.py`.
+  - Split `tests/test_composite_memory_platform.py` into 4 domain test modules (`test_ontology_graph_and_governance.py`, `test_server_mcp_and_security.py`, `test_harmonic_retrieval_and_grpo.py`, `test_sessions_adapters_and_dreaming.py`).
+- **Product Positioning & Benchmark Power Disclosures (`README.md`, `docs/benchmarks_competitors.md`)**:
+  - Added a "Core Center of Gravity" overview to `README.md` and explicit sample-size / statistical-power / local-model scope disclosures to `docs/benchmarks_competitors.md`.
+
+### Fixed
+- **Missing `PostgresPgVectorAdapter._ensure_tenant_partitions` & `AwsIamDatabaseAuthProvider` Default Arguments (`postgres_pgvector.py`, `auth.py`)**:
+  - Added `_ensure_tenant_partitions` on `PostgresPgVectorAdapter` (invoked by `PostgresSemanticAdapter.upsert_seed_vertices`) and sensible defaults for `host`, `port`, and `username` on `AwsIamDatabaseAuthProvider` when instantiated for OpenSearch/Neptune SigV4 signing in `server/main.py`, plus narrowed overly broad `except Exception:` blocks across adapters and server routes.
+
 ## [0.8.0] - 2026-12-27
 
 ### Added

@@ -92,6 +92,16 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                 )
                 yield conn
 
+    async def _ensure_tenant_partitions(self, tenant_id: str) -> None:
+        if tenant_id in self._provisioned_tenants:
+            return
+        pool = await self._get_pool()
+        async with pool.acquire() as pconn:
+            await pconn.execute(
+                "SELECT provision_tenant_memory_partitions($1)", tenant_id
+            )
+        self._provisioned_tenants.add(tenant_id)
+
     async def register_app(
         self,
         tenant_id: str,
@@ -171,50 +181,202 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                 max_active_vertices=row["max_active_vertices"],
             )
 
-    async def init_schema(
-        self, embedding_dim: int = 1536, default_tenant: str = "t1"
-    ) -> None:
+    @staticmethod
+    def discover_migrations(
+        migrations_dir: Any = None,
+    ) -> list[tuple[str, str, str]]:
         """
-        Programmatically initializes the PostgreSQL + pgvector RLS schema, partitions,
-        HNSW vector indexes, and non-superuser role with configurable embedding dimensions.
+        Discovers ordered `(version, filename, sql_text)` migrations from either an explicit
+        filesystem `migrations_dir` or bundled `agentic_memory_sdk.sql.migrations`.
         """
         from importlib import resources as _pkg_resources
         from pathlib import Path
+        import re
 
-        ddl: str | None = None
-        try:
-            bundled = _pkg_resources.files("agentic_memory_sdk.sql").joinpath(
-                "001_postgres_rls_and_partitions.sql"
-            )
-            if bundled.is_file():
-                ddl = bundled.read_text(encoding="utf-8")
-        except Exception:
-            ddl = None
+        entries: list[tuple[str, str, str]] = []
+        if migrations_dir is not None:
+            mdir = Path(migrations_dir)
+            if not mdir.is_dir():
+                raise FileNotFoundError(f"Migrations directory does not exist: {mdir}")
+            for fp in sorted(mdir.glob("*.sql")):
+                m = re.match(r"^(\d+)[_-]", fp.name)
+                if m:
+                    entries.append((m.group(1), fp.name, fp.read_text(encoding="utf-8")))
+        else:
+            try:
+                mig_pkg = _pkg_resources.files("agentic_memory_sdk.sql.migrations")
+                for item in sorted(mig_pkg.iterdir(), key=lambda x: x.name):
+                    if item.is_file() and item.name.endswith(".sql"):
+                        m = re.match(r"^(\d+)[_-]", item.name)
+                        if m:
+                            entries.append(
+                                (m.group(1), item.name, item.read_text(encoding="utf-8"))
+                            )
+            except (FileNotFoundError, ModuleNotFoundError, TypeError, OSError):
+                entries = []
 
-        if ddl is None:
-            sql_path = (
-                Path(__file__).resolve().parents[3]
-                / "docs"
-                / "sql"
-                / "001_postgres_rls_and_partitions.sql"
-            )
-            if sql_path.exists():
-                ddl = sql_path.read_text(encoding="utf-8")
+            if not entries:
+                repo_mig = (
+                    Path(__file__).resolve().parents[3]
+                    / "docs"
+                    / "sql"
+                    / "migrations"
+                )
+                if repo_mig.is_dir():
+                    for fp in sorted(repo_mig.glob("*.sql")):
+                        m = re.match(r"^(\d+)[_-]", fp.name)
+                        if m:
+                            entries.append(
+                                (m.group(1), fp.name, fp.read_text(encoding="utf-8"))
+                            )
 
-        if ddl is None:
+        if not entries:
             raise FileNotFoundError(
-                "Could not locate bundled PostgreSQL schema '001_postgres_rls_and_partitions.sql' "
-                "in package resources ('agentic_memory_sdk.sql') or repository 'docs/sql/'."
+                "Could not locate numbered PostgreSQL migrations in "
+                "'agentic_memory_sdk.sql.migrations' or 'docs/sql/migrations/'."
             )
+        entries.sort(key=lambda t: (int(t[0]), t[1]))
+        return entries
 
+    async def run_migrations(
+        self,
+        *,
+        embedding_dim: int = 1536,
+        default_tenant: str = "t1",
+        migrations_dir: Any = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Applies numbered SQL migrations with SHA-256 checksum verification tracked in
+        `platform_schema_migrations`. Fails loudly (`RuntimeError`) if any previously
+        applied migration's checksum has been modified.
+        """
+        import hashlib
+
+        migrations = self.discover_migrations(migrations_dir=migrations_dir)
         pool = await self._get_pool()
-        ddl = ddl.replace("vector(1536)", f"vector({embedding_dim})")
+        report: list[dict[str, Any]] = []
+
         async with pool.acquire() as conn:
-            await conn.execute(ddl)
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS platform_schema_migrations (
+                    version         TEXT PRIMARY KEY,
+                    filename        TEXT NOT NULL,
+                    checksum_sha256 TEXT NOT NULL,
+                    embedding_dim   INTEGER NOT NULL DEFAULT 1536,
+                    applied_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                """
+            )
+            applied_rows = await conn.fetch(
+                "SELECT version, filename, checksum_sha256 FROM platform_schema_migrations ORDER BY version"
+            )
+            applied_by_ver = {str(r["version"]): dict(r) for r in applied_rows}
+
+            for version, filename, raw_sql in migrations:
+                rendered_sql = raw_sql.replace("vector(1536)", f"vector({embedding_dim})")
+                checksum = hashlib.sha256(rendered_sql.encode("utf-8")).hexdigest()
+                existing = applied_by_ver.get(version)
+                if existing is not None:
+                    if str(existing["checksum_sha256"]) != checksum:
+                        raise RuntimeError(
+                            f"PostgreSQL migration checksum mismatch for version '{version}' ({filename}): "
+                            f"database recorded {existing['checksum_sha256']}, disk has {checksum}."
+                        )
+                    report.append(
+                        {
+                            "version": version,
+                            "filename": filename,
+                            "checksum_sha256": checksum,
+                            "status": "already_applied",
+                        }
+                    )
+                    continue
+
+                async with conn.transaction():
+                    await conn.execute(rendered_sql)
+                    await conn.execute(
+                        """
+                        INSERT INTO platform_schema_migrations
+                            (version, filename, checksum_sha256, embedding_dim, applied_at)
+                        VALUES ($1, $2, $3, $4, NOW())
+                        """,
+                        version,
+                        filename,
+                        checksum,
+                        embedding_dim,
+                    )
+                report.append(
+                    {
+                        "version": version,
+                        "filename": filename,
+                        "checksum_sha256": checksum,
+                        "status": "applied",
+                    }
+                )
+
             if default_tenant != "t1":
                 await conn.execute(
                     "SELECT provision_tenant_memory_partitions($1)", default_tenant
                 )
+        return report
+
+    async def get_migration_status(
+        self,
+        *,
+        embedding_dim: int = 1536,
+        migrations_dir: Any = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Inspects applied vs. pending numbered SQL migrations and verifies SHA-256 integrity.
+        """
+        import hashlib
+
+        migrations = self.discover_migrations(migrations_dir=migrations_dir)
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            exists = await conn.fetchval(
+                "SELECT to_regclass('public.platform_schema_migrations') IS NOT NULL"
+            )
+            applied_by_ver: dict[str, dict[str, Any]] = {}
+            if exists:
+                rows = await conn.fetch(
+                    "SELECT version, filename, checksum_sha256, applied_at FROM platform_schema_migrations"
+                )
+                applied_by_ver = {str(r["version"]): dict(r) for r in rows}
+
+        status_list: list[dict[str, Any]] = []
+        for version, filename, raw_sql in migrations:
+            rendered_sql = raw_sql.replace("vector(1536)", f"vector({embedding_dim})")
+            checksum = hashlib.sha256(rendered_sql.encode("utf-8")).hexdigest()
+            rec = applied_by_ver.get(version)
+            if rec is None:
+                st = "pending"
+            elif str(rec["checksum_sha256"]) == checksum:
+                st = "applied"
+            else:
+                st = "checksum_mismatch"
+            status_list.append(
+                {
+                    "version": version,
+                    "filename": filename,
+                    "checksum_sha256": checksum,
+                    "status": st,
+                    "applied_at": str(rec["applied_at"]) if rec else None,
+                }
+            )
+        return status_list
+
+    async def init_schema(
+        self, embedding_dim: int = 1536, default_tenant: str = "t1"
+    ) -> None:
+        """
+        Programmatically initializes and migrates the PostgreSQL + pgvector RLS schema,
+        partitions, HNSW vector indexes, and non-superuser role via tracked migrations.
+        """
+        await self.run_migrations(
+            embedding_dim=embedding_dim, default_tenant=default_tenant
+        )
 
     async def resolve_existing_vertex_id(
         self,
@@ -317,13 +479,7 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         RLS-scoped PostgreSQL ACID transaction (`conn.transaction()`).
         """
         # Auto-provision tenant partitions & auxiliary tables before opening the ACID write tx
-        if ctx.tenant_id not in self._provisioned_tenants:
-            pool = await self._get_pool()
-            async with pool.acquire() as pconn:
-                await pconn.execute(
-                    "SELECT provision_tenant_memory_partitions($1)", ctx.tenant_id
-                )
-            self._provisioned_tenants.add(ctx.tenant_id)
+        await self._ensure_tenant_partitions(ctx.tenant_id)
         if cue_anchors or any(p.get("unlink_cues") for p in reconciliation_patches):
             await self._ensure_cue_table()
         if revisions:

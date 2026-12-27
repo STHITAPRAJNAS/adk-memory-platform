@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import httpx
 
@@ -56,7 +56,7 @@ except ImportError:
                 return event
             actions = getattr(event, "actions", None)
             state_delta = getattr(actions, "state_delta", None) if actions else None
-            if state_delta and hasattr(session, "state"):
+            if state_delta and actions is not None and hasattr(session, "state"):
                 for k, v in list(state_delta.items()):
                     if str(k).startswith("temp:"):
                         session.state[k] = v
@@ -294,7 +294,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
             session_id=session.id,
         )
 
-    async def add_events_to_memory(
+    async def add_events_to_memory(  # type: ignore[override]
         self,
         *,
         app_name: str,
@@ -311,9 +311,11 @@ class RemoteCompositeMemoryService(BaseMemoryService):
     ) -> dict[str, Any] | None:
         serialized_events = []
         for ev in events:
-            if not getattr(ev, "content", None) or not getattr(ev.content, "parts", None):
+            ev_content = getattr(ev, "content", None)
+            ev_parts = getattr(ev_content, "parts", None) if ev_content is not None else None
+            if not ev_parts:
                 continue
-            text_parts = [p.text for p in ev.content.parts if getattr(p, "text", None)]
+            text_parts = [str(p.text) for p in ev_parts if getattr(p, "text", None)]
             if text_parts:
                 serialized_events.append(
                     {
@@ -427,7 +429,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         app_name: str,
         user_id: str,
         memories: Sequence[MemoryEntry],
-        custom_metadata: dict[str, Any] | None = None,
+        custom_metadata: Mapping[str, Any] | None = None,
     ) -> None:
         synthetic_events = [
             Event(author=m.author or "user", content=m.content)
@@ -438,7 +440,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
             app_name=app_name,
             user_id=user_id,
             events=synthetic_events,
-            custom_metadata=custom_metadata,
+            custom_metadata=dict(custom_metadata) if custom_metadata is not None else None,
         )
 
     async def delete_memory(
@@ -1316,11 +1318,11 @@ class CompositeMemoryAdkPlugin(_AdkPluginBase):
         tool_name = str(getattr(tool, "name", None) or getattr(tool, "__name__", None) or tool)
         try:
             in_sum = json.dumps(tool_args, default=str)[:300]
-        except Exception:
+        except (TypeError, ValueError, OverflowError):
             in_sum = str(tool_args)[:300]
         try:
             out_sum = json.dumps(result, default=str)[:300]
-        except Exception:
+        except (TypeError, ValueError, OverflowError):
             out_sum = str(result)[:300]
         steps.append(
             ReasoningTraceStep(
@@ -1540,7 +1542,7 @@ def get_adk_memory_tools(
         user_id: str = default_user_id,
     ) -> dict[str, Any]:
         """Search 3-Tier Composite Memory (Playbooks + Bi-Temporal Knowledge Graph + Episodic Memory), optionally at a historical timestamp."""
-        resp = await memory_service.search_memory(  # type: ignore[attr-defined]
+        resp = await getattr(memory_service, "search_memory")(
             app_name=app_name,
             user_id=user_id,
             query=query,
@@ -1549,9 +1551,11 @@ def get_adk_memory_tools(
         )
         blocks = []
         for m in resp.memories:
-            if getattr(m, "content", None) and getattr(m.content, "parts", None):
+            m_content = getattr(m, "content", None)
+            m_parts = getattr(m_content, "parts", None) if m_content is not None else None
+            if m_parts:
                 text = "\n".join(
-                    p.text for p in m.content.parts if getattr(p, "text", None)
+                    str(p.text) for p in m_parts if getattr(p, "text", None)
                 )
                 blocks.append({"author": m.author, "timestamp": m.timestamp, "text": text})
         return {"query": query, "as_of": as_of_timestamp, "memories": blocks}
@@ -1717,6 +1721,7 @@ class CompositeAdkSessionService(_AdkSessionServiceBase):
         self,
         memory_service: Any,
         *,
+        default_tenant_id: str | None = None,
         ttl_seconds: int | None = None,
         max_verbatim_events: int = 12,
         max_window_tokens: int = 2400,
@@ -1727,6 +1732,7 @@ class CompositeAdkSessionService(_AdkSessionServiceBase):
         summarizer_llm_fn: Any = None,
     ) -> None:
         self.memory_service = memory_service
+        self.default_tenant_id = default_tenant_id
         self.ttl_seconds = ttl_seconds
         self.max_verbatim_events = max_verbatim_events
         self.max_window_tokens = max_window_tokens
@@ -1736,13 +1742,18 @@ class CompositeAdkSessionService(_AdkSessionServiceBase):
         self.inject_rolling_summary_event = inject_rolling_summary_event
         self.summarizer_llm_fn = summarizer_llm_fn
 
+    def _qualify_app_name(self, app_name: str) -> str:
+        if self.default_tenant_id and ":" not in app_name:
+            return f"{self.default_tenant_id}:{app_name}"
+        return app_name
+
     @staticmethod
     def _turn_to_adk_event(turn: ActiveSessionTurn) -> Event:
         if turn.raw_event_json and hasattr(Event, "model_validate"):
             try:
                 return Event.model_validate(turn.raw_event_json)
-            except Exception:
-                pass
+            except (ValueError, TypeError, AttributeError) as exc:
+                logger.debug("Fallback ADK Event reconstruction used: %s", exc)
         return Event(
             author=turn.author,
             content=types.Content(
@@ -1776,7 +1787,7 @@ class CompositeAdkSessionService(_AdkSessionServiceBase):
         if hasattr(event, "model_dump"):
             try:
                 raw_json = event.model_dump(mode="json")
-            except Exception:
+            except (ValueError, TypeError, AttributeError):
                 raw_json = None
         ts = float(getattr(event, "timestamp", None) or 0.0)
         if ts <= 0.0:
@@ -1861,7 +1872,7 @@ class CompositeAdkSessionService(_AdkSessionServiceBase):
         session_id: str | None = None,
     ) -> Session:
         rec = await self.memory_service.create_managed_session(
-            app_name=app_name,
+            app_name=self._qualify_app_name(app_name),
             user_id=user_id,
             state=state,
             session_id=session_id,
@@ -1878,7 +1889,7 @@ class CompositeAdkSessionService(_AdkSessionServiceBase):
         config: GetSessionConfig | None = None,
     ) -> Session | None:
         rec = await self.memory_service.get_managed_session(
-            app_name=app_name,
+            app_name=self._qualify_app_name(app_name),
             user_id=user_id,
             session_id=session_id,
         )
@@ -1890,7 +1901,7 @@ class CompositeAdkSessionService(_AdkSessionServiceBase):
         self, *, app_name: str, user_id: str | None = None
     ) -> ListSessionsResponse:
         recs = await self.memory_service.list_managed_sessions(
-            app_name=app_name, user_id=user_id
+            app_name=self._qualify_app_name(app_name), user_id=user_id
         )
         lightweight_sessions: list[Session] = []
         for r in recs:
@@ -1911,7 +1922,7 @@ class CompositeAdkSessionService(_AdkSessionServiceBase):
         self, *, app_name: str, user_id: str, session_id: str
     ) -> None:
         await self.memory_service.delete_managed_session(
-            app_name=app_name,
+            app_name=self._qualify_app_name(app_name),
             user_id=user_id,
             session_id=session_id,
             consolidate_before_delete=self.consolidate_on_delete,
@@ -1921,7 +1932,7 @@ class CompositeAdkSessionService(_AdkSessionServiceBase):
         self, *, app_name: str, user_id: str
     ) -> dict[str, Any]:
         return await self.memory_service.get_managed_user_state(
-            app_name=app_name, user_id=user_id
+            app_name=self._qualify_app_name(app_name), user_id=user_id
         )
 
     async def append_event(self, session: Session, event: Event) -> Event:
@@ -1935,7 +1946,7 @@ class CompositeAdkSessionService(_AdkSessionServiceBase):
             if not str(k).startswith(_AdkState.TEMP_PREFIX)
         }
         await self.memory_service.append_managed_session_turn(
-            app_name=session.app_name,
+            app_name=self._qualify_app_name(session.app_name),
             user_id=session.user_id,
             session_id=session.id,
             turn=turn,

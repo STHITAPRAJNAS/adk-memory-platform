@@ -757,9 +757,11 @@ def create_memory_platform_app(
         serialized = []
         for m in resp.memories:
             text_val = ""
-            if getattr(m, "content", None) and getattr(m.content, "parts", None):
+            m_content = getattr(m, "content", None)
+            m_parts = getattr(m_content, "parts", None) if m_content is not None else None
+            if m_parts:
                 text_val = "\n".join(
-                    p.text for p in m.content.parts if getattr(p, "text", None)
+                    str(p.text) for p in m_parts if getattr(p, "text", None)
                 )
             serialized.append(
                 {
@@ -1326,7 +1328,7 @@ def create_memory_platform_app(
                         raw_parsed = json.loads(body_bytes.decode("utf-8"))
                         if isinstance(raw_parsed, dict):
                             parsed_body = raw_parsed
-                    except Exception:
+                    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
                         parsed_body = None
 
             # 1. Determine required RBAC role & global-admin requirement
@@ -1347,7 +1349,8 @@ def create_memory_platform_app(
                     )
             elif (path.startswith("/mcp/http") or path.startswith("/mcp/sse")) and isinstance(parsed_body, dict):
                 rpc_method = str(parsed_body.get("method", "") or "")
-                rpc_params = parsed_body.get("params") if isinstance(parsed_body.get("params"), dict) else {}
+                raw_params = parsed_body.get("params")
+                rpc_params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
                 if rpc_method == "tools/call":
                     mcp_tool_name = str(rpc_params.get("name", "") or "")
                     if isinstance(rpc_params.get("arguments"), dict):

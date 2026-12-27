@@ -31,13 +31,13 @@ from .models import (
     SemanticCacheEntry,
     WorkingMemoryBlock,
 )
+from ._service_mixin_host import _ServiceMixinHost
 from .security import MemoryRole, get_current_principal
 
 logger = logging.getLogger(__name__)
 
 
-
-class SessionCacheAndMemoryCrudMixin:
+class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
     """User memory CRUD/revisions, working blocks, multi-pod sessions, semantic cache, intent router, and prompt hydration."""
 
     # ========================================================================
@@ -862,9 +862,9 @@ class SessionCacheAndMemoryCrudMixin:
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
         scope_lock_key = (tenant_id, clean_app, user_id, session_id)
         if len(self._session_write_locks) > 4096 and scope_lock_key not in self._session_write_locks:
-            unlocked = [k for k, lk in self._session_write_locks.items() if not lk.locked()]
-            for k in unlocked[:2048]:
-                self._session_write_locks.pop(k, None)
+            unlocked = [lk_key for lk_key, lk in self._session_write_locks.items() if not lk.locked()]
+            for lk_key in unlocked[:2048]:
+                self._session_write_locks.pop(lk_key, None)
         in_proc_lock = self._session_write_locks.setdefault(scope_lock_key, asyncio.Lock())
 
         clean_turn = turn.model_copy(update={"text": PIIScrubber.scrub(turn.text)})
@@ -1278,7 +1278,7 @@ class SessionCacheAndMemoryCrudMixin:
             author = getattr(m, "author", None) or "memory"
             txt = ""
             if getattr(m, "content", None) and getattr(m.content, "parts", None):
-                txt = "\n".join(p.text for p in m.content.parts if getattr(p, "text", None))
+                txt = "\n".join(str(p.text) for p in (m.content.parts or []) if getattr(p, "text", None))
             if not txt.strip():
                 continue
             if author == "working_memory_blocks":

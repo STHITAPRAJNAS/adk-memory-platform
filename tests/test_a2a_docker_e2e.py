@@ -2352,6 +2352,8 @@ async def test_live_docker_split_adapters_adk_plugin_langgraph_hooks_mcp_and_aut
                             )
                         )
 
+            from google.adk.apps import App as AdkApp
+
             adk_plugin = CompositeMemoryAdkPlugin(
                 remote,
                 default_app_name=f"{tid}:fulfillment_ops",
@@ -2359,18 +2361,20 @@ async def test_live_docker_split_adapters_adk_plugin_langgraph_hooks_mcp_and_aut
             )
             session_svc = InMemorySessionService()
             await session_svc.create_session(
-                app_name=f"{tid}:fulfillment_ops", user_id="ops_maria", session_id="s_adk_1"
+                app_name="fulfillment_ops", user_id="ops_maria", session_id="s_adk_1"
             )
             adk_runner = Runner(
-                app_name=f"{tid}:fulfillment_ops",
-                agent=LlmAgent(
+                app=AdkApp(
                     name="fulfillment_ops",
-                    model=_LiveAdkLlm(),
-                    tools=[check_warehouse_stock, assign_fulfillment_dock],
+                    root_agent=LlmAgent(
+                        name="fulfillment_ops",
+                        model=_LiveAdkLlm(),
+                        tools=[check_warehouse_stock, assign_fulfillment_dock],
+                    ),
+                    plugins=[adk_plugin],
                 ),
                 session_service=session_svc,
                 memory_service=remote,
-                plugins=[adk_plugin],
             )
             async for _ in adk_runner.run_async(
                 user_id="ops_maria",
@@ -2435,17 +2439,21 @@ async def test_live_docker_split_adapters_adk_plugin_langgraph_hooks_mcp_and_aut
                 default_user_id="ops_maria",
                 background_commit=True,
             )
-            lg_agent = create_react_agent(
-                _LiveLangGraphChat(),
-                tools=[check_warehouse_stock, assign_fulfillment_dock],
-                store=LangGraphCompositeMemoryStore(
-                    remote,
-                    default_app_name=f"{tid}:fulfillment_ops",
-                    default_user_id="ops_maria",
-                ),
-                pre_model_hook=lg_hooks.pre_model_hook,
-                post_model_hook=lg_hooks.post_model_hook,
-            )
+            import warnings
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                lg_agent = create_react_agent(
+                    _LiveLangGraphChat(),
+                    tools=[check_warehouse_stock, assign_fulfillment_dock],
+                    store=LangGraphCompositeMemoryStore(
+                        remote,
+                        default_app_name=f"{tid}:fulfillment_ops",
+                        default_user_id="ops_maria",
+                    ),
+                    pre_model_hook=lg_hooks.pre_model_hook,
+                    post_model_hook=lg_hooks.post_model_hook,
+                )
             await lg_agent.ainvoke(
                 {"messages": [HumanMessage(content="Where is ORD-77500 currently fulfilled and rerouted?")]},
                 config={"configurable": {"thread_id": "s_lg_1"}},
@@ -3038,14 +3046,18 @@ async def test_live_docker_ollama_adk_and_langgraph_agents_session_consolidation
                 default_user_id="elena_rostova",
                 consolidate_every_n_messages=10,
             )
-            lg_agent_pod_a = create_react_agent(
-                _OllamaQwenLangGraphChat(),
-                tools=[check_hub_dispatch_eta],
-                store=lg_store,
-                checkpointer=lg_cp_pod_a,
-                pre_model_hook=lg_hooks.pre_model_hook,
-                post_model_hook=lg_hooks.post_model_hook,
-            )
+            import warnings
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                lg_agent_pod_a = create_react_agent(
+                    _OllamaQwenLangGraphChat(),
+                    tools=[check_hub_dispatch_eta],
+                    store=lg_store,
+                    checkpointer=lg_cp_pod_a,
+                    pre_model_hook=lg_hooks.pre_model_hook,
+                    post_model_hook=lg_hooks.post_model_hook,
+                )
 
             t_llm0 = time.perf_counter()
             lg_res1 = await lg_agent_pod_a.ainvoke(
@@ -3076,12 +3088,14 @@ async def test_live_docker_ollama_adk_and_langgraph_agents_session_consolidation
                 default_user_id="elena_rostova",
                 consolidate_every_n_messages=2,
             )
-            lg_agent_pod_b = create_react_agent(
-                _OllamaQwenLangGraphChat(),
-                tools=[check_hub_dispatch_eta],
-                store=lg_store,
-                checkpointer=lg_cp_pod_b,
-            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                lg_agent_pod_b = create_react_agent(
+                    _OllamaQwenLangGraphChat(),
+                    tools=[check_hub_dispatch_eta],
+                    store=lg_store,
+                    checkpointer=lg_cp_pod_b,
+                )
             lg_res2 = await lg_agent_pod_b.ainvoke(
                 {
                     "messages": [

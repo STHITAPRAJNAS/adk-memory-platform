@@ -160,9 +160,9 @@ class AwsIamDatabaseAuthProvider(CachedTokenAuthProviderBase):
 
     def __init__(
         self,
-        host: str,
-        port: int,
-        username: str,
+        host: str = "",
+        port: int = 443,
+        username: str = "iam_user",
         region: str = "us-east-1",
         service: str = "rds",
         cluster_name: str | None = None,

@@ -6,6 +6,11 @@ A lightweight-first, **Dual-Fidelity Conversational & Composite Memory SDK** for
 [![Python Versions](https://img.shields.io/pypi/pyversions/agentic-composite-memory.svg)](https://pypi.org/project/agentic-composite-memory/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
+> **Core Center of Gravity — Why Teams Adopt `agentic-composite-memory`:**
+> 1. **Dual-Fidelity Retrieval + Zero-Query-LLM GRPO Policy (`harmonic*.py`, `grpo_policy.py`):** Indexes verbatim conversational segments alongside atomic cue-anchored facts, resolves 2–3 hop chronological bridges and adaptive parent-segment hydration (`max_hydration_tokens="auto"`) with **`0` query-time LLM calls** (`16×–18×` faster retrieval than prompted-LLM memory policies), and bounds prompt tokens via submodular selection.
+> 2. **Fail-Closed Multi-Tenant Durability & Multi-Pod Session CAS (`postgres_pgvector.py`, `redis_playbook.py`):** Enforces database-kernel PostgreSQL Row-Level Security (`NOBYPASSRLS`, `FORCE ROW LEVEL SECURITY`), single-transaction ACID ingestion + SHA-256 checksum-verified SQL migrations (`platform_schema_migrations`), and 50-pod linearizable session state (`SELECT ... FOR UPDATE` / Redis Lua `EVAL` CAS) for Google ADK and LangGraph.
+> 3. **Opt-In Modular Layers (Pay Only for What You Use):** Base install is **only `pydantic` + `httpx`** (`Typing :: Typed` / PEP 561 `py.typed`). Domain-pack ontology governance (OWL/SHACL, SQL DDL, Ossie YAML), Tier-2 Bi-Temporal Knowledge Graphs (Neo4j / Amazon Neptune SigV4), OpenSearch k-NN, FastAPI + MCP (`2026-07-28`), and 7-Stage Auto-Dreaming remain strictly modular opt-in extras.
+
 ---
 
 ## Documentation Hub (`docs/`)
@@ -21,7 +26,7 @@ A lightweight-first, **Dual-Fidelity Conversational & Composite Memory SDK** for
 - **[Open-Source Competitor Benchmark: `agentic-composite-memory` vs. Microsoft Memora vs. Zep Graphiti vs. Mem0 vs. LangMem](./docs/benchmarks_competitors.md)**
 - **[LoCoMo Public Benchmark: Flat RAG vs. Dual-Fidelity RRF vs. Iterative & PyTorch GRPO Policy](./docs/benchmarks_locomo.md)**
 - **[LongMemEval-S Unmodified Public Benchmark (~122K-Token Multi-Session Haystacks)](./docs/benchmarks_longmemeval.md)**
-- **[PostgreSQL RLS + `pgvector` HNSW Partitioned DDL](./docs/sql/001_postgres_rls_and_partitions.sql)**
+- **[PostgreSQL RLS + `pgvector` HNSW Partitioned DDL & Versioned Migrations](./docs/sql/migrations/)** ([baseline](./docs/sql/001_postgres_rls_and_partitions.sql))
 
 ---
 
@@ -410,8 +415,9 @@ uv run python examples/02_adk_and_langgraph_v07.py
 # 1. Start PostgreSQL 16 (pgvector + RLS), Neo4j 5, Redis 7, and OpenSearch 2.18
 docker compose up -d --wait
 
-# 2. Run the standalone unit, adversarial, GRPO, local Neptune SigV4 wire, 50-writer CAS & statistical regression test suite (39 tests)
-uv run --extra dev pytest tests/test_composite_memory_platform.py tests/test_benchmark_stats.py -v
+# 2. Run static type checks (mypy) & the standalone unit, adversarial, GRPO, local Neptune SigV4 wire, SQL migration, 50-writer CAS & statistical regression suite (40 tests across 5 domain suites)
+uv run --extra dev mypy src/agentic_memory_sdk src/agentic_composite_memory
+uv run --extra dev pytest tests/ --ignore=tests/test_a2a_docker_e2e.py -v
 
 # 3. Run the live 4-container Docker + GPU Ollama + OpenSearch 2.18 + 50-Pod CAS + Native ADK/LangGraph/MCP E2E suite (9 tests)
 uv run --extra all --extra dev pytest tests/test_a2a_docker_e2e.py -v -s

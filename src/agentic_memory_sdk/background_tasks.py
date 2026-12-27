@@ -406,8 +406,9 @@ class BackgroundTaskManager:
 
         clean_app = app_name.split(":", 1)[-1] if app_name else None
         if clean_app and allowed_apps is not None and clean_app not in allowed_apps:
+            subj = principal.subject if principal is not None else "anonymous"
             raise PermissionError(
-                f"App scope violation: principal '{principal.subject}' is not authorized for app '{clean_app}'"
+                f"App scope violation: principal '{subj}' is not authorized for app '{clean_app}'"
             )
 
         pg_rows = await self._list_task_records_pg(
@@ -637,8 +638,8 @@ class BackgroundTaskManager:
                         cur = await redis_client.get(redis_lock_key)
                         if cur == redis_lock_token:
                             await redis_client.delete(redis_lock_key)
-                    except Exception:
-                        pass
+                    except (OSError, RuntimeError) as exc:
+                        logger.debug("Redis distributed lock cleanup error: %s", exc)
 
     # ------------------------------------------------------------------
     # Optional Durable PostgreSQL Task State Persistence (RLS-Scoped)
@@ -746,7 +747,8 @@ class BackgroundTaskManager:
             if not row:
                 return None
             return self._row_to_task_record(dict(row))
-        except Exception:
+        except (OSError, RuntimeError, ValueError, KeyError) as exc:
+            logger.debug("PostgreSQL background task fetch skipped: %s", exc)
             return None
 
     async def _list_task_records_pg(
@@ -790,7 +792,8 @@ class BackgroundTaskManager:
                         *args,
                     )
             return [self._row_to_task_record(dict(r)) for r in rows]
-        except Exception:
+        except (OSError, RuntimeError, ValueError, KeyError) as exc:
+            logger.debug("PostgreSQL background task list skipped: %s", exc)
             return []
 
     @staticmethod

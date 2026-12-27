@@ -39,6 +39,13 @@ from ..models import (
     ExtractionPayload,
 )
 from ..ontology_loader import DomainPackLoader
+from ..ports import (
+    EmbeddingAdapter,
+    GraphStoreAdapter,
+    OntologyExtractorAdapter,
+    PlaybookStoreAdapter,
+    RegistryStoreAdapter,
+)
 from ..security import AuthPolicyConfig
 from ..service import CompositeMemoryService
 from .api import create_memory_platform_app
@@ -297,6 +304,7 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
         "gemini" if use_live_gemini else "rules",
     ).lower()
 
+    embedder: EmbeddingAdapter
     if emb_provider == "gemini":
         embedder = GeminiEmbeddingAdapter(
             model=os.environ.get("ADK_EMBEDDING_MODEL", "text-embedding-004"),
@@ -333,6 +341,7 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
         embedder = DeterministicHashEmbeddingAdapter(dim=1536)
 
     ollama_json_fn = None
+    extractor: OntologyExtractorAdapter
     if llm_provider == "gemini":
         extractor = GeminiOntologyExtractorAdapter(
             model=os.environ.get("ADK_LLM_MODEL", "gemini-2.5-flash")
@@ -405,6 +414,7 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
         graph_type = os.environ.get("ADK_GRAPH_BACKEND", "neo4j").lower()
         pb_type = os.environ.get("ADK_PLAYBOOK_BACKEND", "postgres").lower()
 
+        registry_adapter: RegistryStoreAdapter
         if reg_type == "postgres":
             registry_adapter = PostgresPgVectorAdapter(
                 dsn=os.environ.get("POSTGRES_REGISTRY_DSN", pg_dsn)
@@ -457,6 +467,7 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
                 "REDIS_SEMANTIC_URL",
             )
 
+        graph_adapter: GraphStoreAdapter
         if graph_type == "neo4j":
             graph_adapter = Neo4jGraphAdapter(
                 uri=neo4j_uri, auth=(neo4j_user, neo4j_password)
@@ -478,6 +489,7 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
                 f"Unsupported ADK_GRAPH_BACKEND='{graph_type}'. Choose from: neo4j, neptune, postgres, redis, memory."
             )
 
+        playbook_adapter: PlaybookStoreAdapter
         if pb_type == "postgres":
             playbook_adapter = PostgresPlaybookAdapter(
                 dsn=os.environ.get("POSTGRES_PLAYBOOK_DSN", pg_dsn)

@@ -171,8 +171,10 @@ class MemoryMcpServerTools:
         )
         blocks = []
         for m in resp.memories:
-            if getattr(m, "content", None) and getattr(m.content, "parts", None):
-                text = "\n".join(p.text for p in m.content.parts if getattr(p, "text", None))
+            m_content = getattr(m, "content", None)
+            m_parts = getattr(m_content, "parts", None) if m_content is not None else None
+            if m_parts:
+                text = "\n".join(str(p.text) for p in m_parts if getattr(p, "text", None))
                 blocks.append({"author": m.author, "timestamp": m.timestamp, "text": text})
         return {
             "query": query,
@@ -872,15 +874,17 @@ def create_mcp_server(
         `memory://audit/ontology`, and template `memory://apps/{tenant_id}/{app_name}/tbox`)
       - 2 MCP Prompts (`memory_grounded_assistant`, `ontology_steward_domain_designer`)
     """
+    _MCPServerClass: Any
     try:
         from mcp.server.mcpserver import MCPServer as _MCPServerClass
     except ImportError:
-        from mcp.server.fastmcp import FastMCP as _MCPServerClass
+        from mcp.server.fastmcp import FastMCP as _MCPServerClass  # type: ignore[attr-defined,no-redef]
 
+    _ToolAnnotations: Any
     try:
-        from mcp.types import ToolAnnotations
+        from mcp.types import ToolAnnotations as _ToolAnnotations
     except ImportError:  # pragma: no cover
-        ToolAnnotations = None  # type: ignore[assignment]
+        _ToolAnnotations = None
 
     def _ann(
         title: str,
@@ -890,9 +894,9 @@ def create_mcp_server(
         idempotent: bool = False,
         open_world: bool = False,
     ) -> Any:
-        if ToolAnnotations is None:
+        if _ToolAnnotations is None:
             return None
-        return ToolAnnotations(
+        return _ToolAnnotations(
             title=title,
             read_only_hint=read_only,
             destructive_hint=destructive,
@@ -901,10 +905,10 @@ def create_mcp_server(
         )
 
     try:
-        from importlib.metadata import version as _pkg_version
+        from importlib.metadata import PackageNotFoundError, version as _pkg_version
 
         _mcp_ver = _pkg_version("agentic-composite-memory")
-    except Exception:
+    except PackageNotFoundError:
         _mcp_ver = "0.8.0"
 
     try:

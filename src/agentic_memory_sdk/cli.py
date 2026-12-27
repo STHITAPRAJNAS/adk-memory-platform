@@ -135,6 +135,11 @@ def main(argv: list[str] | None = None) -> int:
         default="t1",
         help="Initial tenant ID to provision partitions for (default: t1)",
     )
+    p_init.add_argument(
+        "--status",
+        action="store_true",
+        help="Inspect applied vs. pending numbered SQL migrations without mutating schema",
+    )
 
     # 4. flush-outbox: Drain pending transactional outbox batch
     p_outbox = sub.add_parser(
@@ -222,16 +227,24 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command in ("init-db", "migrate-db"):
+        import json as _json
         from .adapters.postgres_pgvector import PostgresPgVectorAdapter
 
         async def _run_init() -> None:
             adapter = PostgresPgVectorAdapter(dsn=args.dsn, min_pool_size=1, max_pool_size=2)
             try:
-                await adapter.init_schema(
+                if args.status:
+                    st = await adapter.get_migration_status(embedding_dim=args.embedding_dim)
+                    print(_json.dumps(st, indent=2))
+                    return
+                rep = await adapter.run_migrations(
                     embedding_dim=args.embedding_dim, default_tenant=args.tenant
                 )
+                applied_n = sum(1 for r in rep if r["status"] == "applied")
                 print(
-                    f"Initialized PostgreSQL + pgvector RLS schema (dim={args.embedding_dim}, tenant={args.tenant})."
+                    f"Initialized PostgreSQL + pgvector RLS schema "
+                    f"(dim={args.embedding_dim}, tenant={args.tenant}, "
+                    f"migrations_applied={applied_n}/{len(rep)})."
                 )
             finally:
                 await adapter.close()

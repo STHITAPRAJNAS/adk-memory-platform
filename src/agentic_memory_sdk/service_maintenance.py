@@ -25,13 +25,13 @@ from .models import (
     OutboxOperation,
     ReasoningTraceStep,
 )
+from ._service_mixin_host import _ServiceMixinHost
 from .security import MemoryRole, get_current_principal
 
 logger = logging.getLogger(__name__)
 
 
-
-class MemoryMaintenanceAndLifecycleMixin:
+class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
     """Outbox relay, Sleep-Time maintenance, GDPR purge, background workers, and 7-stage Auto-Dreaming."""
 
     async def process_outbox_batch(self, batch_size: int = 25) -> int:
@@ -514,27 +514,27 @@ class MemoryMaintenanceAndLifecycleMixin:
                     (r["tenant_id"], r["app_name"], r["user_id"], r["session_id"])
                 ].append(r)
 
-            for (t_id, a_name, u_id, s_id), group in pg_groups.items():
-                if len(group) >= min_episodes_to_compact:
+            for (t_id, a_name, u_id, s_id), row_group in pg_groups.items():
+                if len(row_group) >= min_episodes_to_compact:
                     bullet_points = " | ".join(
                         f"{r['author']}: {str(r['content_text']).strip()}"
-                        for r in group
+                        for r in row_group
                     )
-                    summary_text = f"[AUTO_SESSION_SUMMARY ({len(group)} turns)]: {bullet_points[:600]}"
+                    summary_text = f"[AUTO_SESSION_SUMMARY ({len(row_group)} turns)]: {bullet_points[:600]}"
                     sum_vec = await self.embedder.embed(summary_text)
                     summary_ep = EpisodicRecord(
                         tenant_id=t_id,
                         app_name=a_name,
                         user_id=u_id,
                         session_id=s_id,
-                        namespace=group[0]["namespace"],
+                        namespace=row_group[0]["namespace"],
                         author="memory_compactor",
                         content_text=summary_text,
                         embedding=sum_vec,
                         metadata={
                             "is_summary": True,
-                            "compacted_count": len(group),
-                            "source_episode_ids": [r["episode_id"] for r in group],
+                            "compacted_count": len(row_group),
+                            "source_episode_ids": [r["episode_id"] for r in row_group],
                         },
                     )
                     ctx = await self.registry.resolve_context(t_id, a_name, u_id)
@@ -555,9 +555,9 @@ class MemoryMaintenanceAndLifecycleMixin:
                                 WHERE tenant_id = $1 AND episode_id = ANY($2::uuid[])
                                 """,
                                 t_id,
-                                [r["episode_id"] for r in group],
+                                [r["episode_id"] for r in row_group],
                             )
-                    compacted_episodes += len(group)
+                    compacted_episodes += len(row_group)
                     summaries_created += 1
 
         if hasattr(self.graph, "edges"):

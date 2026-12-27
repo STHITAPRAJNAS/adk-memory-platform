@@ -8,7 +8,7 @@ import math
 import os
 import time
 import uuid
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 
 from ._adk_types import (
@@ -757,7 +757,7 @@ class CompositeMemoryService(
     # ========================================================================
     # ADK CONTRACT 2: Delta Event Ingestion (Hot-Path OR Sleep-Time Batch Mode)
     # ========================================================================
-    async def add_events_to_memory(
+    async def add_events_to_memory(  # type: ignore[override]
         self,
         *,
         app_name: str,
@@ -818,10 +818,12 @@ class CompositeMemoryService(
         prev_text: str | None = None
         session_turn_idx = 0
         for ev in events:
-            if not getattr(ev, "content", None) or not getattr(ev.content, "parts", None):
+            ev_content = getattr(ev, "content", None)
+            ev_parts = getattr(ev_content, "parts", None) if ev_content is not None else None
+            if not ev_parts:
                 continue
             raw_text = "\n".join(
-                p.text for p in ev.content.parts if getattr(p, "text", None)
+                str(p.text) for p in ev_parts if getattr(p, "text", None)
             )
             if not raw_text.strip():
                 continue
@@ -1549,7 +1551,7 @@ class CompositeMemoryService(
         app_name: str,
         user_id: str,
         memories: Sequence[MemoryEntry],
-        custom_metadata: dict[str, Any] | None = None,
+        custom_metadata: Mapping[str, Any] | None = None,
     ) -> None:
         synthetic_events = [
             Event(author=m.author or "user", content=m.content)
@@ -1560,7 +1562,7 @@ class CompositeMemoryService(
             app_name=app_name,
             user_id=user_id,
             events=synthetic_events,
-            custom_metadata=custom_metadata,
+            custom_metadata=dict(custom_metadata) if custom_metadata is not None else None,
         )
 
     async def ingest_document(

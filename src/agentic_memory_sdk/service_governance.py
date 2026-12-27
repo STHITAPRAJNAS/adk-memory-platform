@@ -20,13 +20,13 @@ from .models import (
     PlaybookRecord,
     RelationRule,
 )
+from ._service_mixin_host import _ServiceMixinHost
 from .security import MemoryRole, get_current_principal
 
 logger = logging.getLogger(__name__)
 
 
-
-class OntologyAndGraphGovernanceMixin:
+class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
     """Bottom-up ontology evolution, cold-start induction, answerability gate, and HITL graph/playbook governance."""
 
     async def evolve_app_ontology_from_overflow(

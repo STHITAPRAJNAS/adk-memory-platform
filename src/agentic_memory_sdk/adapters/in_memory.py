@@ -456,33 +456,33 @@ class InMemoryUnifiedAdapter(
 
         for e in edges:
             if e.is_functional:
-                for existing in self.edges:
+                for ex_edge in self.edges:
                     if (
-                        existing["tenant_id"] == tenant_id
-                        and existing["source_vertex_id"] == e.source_vertex_id
-                        and existing["predicate"] == e.predicate
-                        and existing["namespace"] == e.namespace
-                        and existing["t_invalid"] == "ACTIVE"
-                        and existing["target_vertex_id"] != e.target_vertex_id
+                        ex_edge["tenant_id"] == tenant_id
+                        and ex_edge["source_vertex_id"] == e.source_vertex_id
+                        and ex_edge["predicate"] == e.predicate
+                        and ex_edge["namespace"] == e.namespace
+                        and ex_edge["t_invalid"] == "ACTIVE"
+                        and ex_edge["target_vertex_id"] != e.target_vertex_id
                     ):
-                        existing["t_invalid"] = e.t_valid
+                        ex_edge["t_invalid"] = e.t_valid
 
             # Idempotent check on (source_vertex_id, predicate, target_vertex_id, namespace, ACTIVE)
             # HippoRAG-inspired Associative Reinforcement: re-confirming an active edge boosts salience!
             already_active = False
-            for existing in self.edges:
+            for ex_edge in self.edges:
                 if (
-                    existing["tenant_id"] == tenant_id
-                    and existing["source_vertex_id"] == e.source_vertex_id
-                    and existing["target_vertex_id"] == e.target_vertex_id
-                    and existing["predicate"] == e.predicate
-                    and existing["namespace"] == e.namespace
-                    and existing["t_invalid"] == "ACTIVE"
+                    ex_edge["tenant_id"] == tenant_id
+                    and ex_edge["source_vertex_id"] == e.source_vertex_id
+                    and ex_edge["target_vertex_id"] == e.target_vertex_id
+                    and ex_edge["predicate"] == e.predicate
+                    and ex_edge["namespace"] == e.namespace
+                    and ex_edge["t_invalid"] == "ACTIVE"
                 ):
-                    existing["fact_summary"] = e.fact_summary
-                    existing["reinforcement_count"] = int(existing.get("reinforcement_count", 1)) + 1
-                    existing["confidence"] = min(
-                        1.0, max(float(existing.get("confidence", 0.9)), e.confidence) + 0.03
+                    ex_edge["fact_summary"] = e.fact_summary
+                    ex_edge["reinforcement_count"] = int(ex_edge.get("reinforcement_count", 1)) + 1
+                    ex_edge["confidence"] = min(
+                        1.0, max(float(ex_edge.get("confidence", 0.9)), e.confidence) + 0.03
                     )
                     already_active = True
                     break

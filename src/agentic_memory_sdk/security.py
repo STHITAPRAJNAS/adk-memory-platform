@@ -543,7 +543,7 @@ class MemoryObservability:
             from opentelemetry import trace  # type: ignore[import-not-found]
 
             self._otel_tracer = trace.get_tracer(service_name)
-        except Exception:
+        except ImportError:
             self._otel_tracer = None
 
     def inc(self, metric_name: str, amount: int = 1) -> None:

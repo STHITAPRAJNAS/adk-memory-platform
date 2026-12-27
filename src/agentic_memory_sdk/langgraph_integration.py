@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 import uuid
 
 from .adk_integration import RemoteCompositeMemoryService
@@ -167,17 +167,18 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
         self,
         namespace: tuple[str, ...],
         key: str,
-        value: dict[str, Any],
+        value: Mapping[str, Any],
         index: Any = None,
         *,
-        ttl: float | None = None,
+        ttl: Any = None,
     ) -> None:
         ns = tuple(namespace)
+        val_dict = dict(value)
         now = datetime.now(timezone.utc)
         existing = self._items.get((ns, key))
         created = existing.created_at if existing else now
         self._items[(ns, key)] = Item(
-            value=value,
+            value=val_dict,
             key=key,
             namespace=ns,
             created_at=created,
@@ -189,15 +190,15 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
 
         app_name, user_id = self._resolve_app_and_user(ns)
         text = (
-            value.get("text")
-            or value.get("content")
-            or value.get("memory")
-            or value.get("fact")
-            or json.dumps(value)
+            val_dict.get("text")
+            or val_dict.get("content")
+            or val_dict.get("memory")
+            or val_dict.get("fact")
+            or json.dumps(val_dict)
         )
-        author = str(value.get("author") or value.get("role") or "user")
-        session_id = str(value.get("session_id") or value.get("thread_id") or key)
-        mode = value.get("extraction_mode") or self.extraction_mode
+        author = str(val_dict.get("author") or val_dict.get("role") or "user")
+        session_id = str(val_dict.get("session_id") or val_dict.get("thread_id") or key)
+        mode = val_dict.get("extraction_mode") or self.extraction_mode
 
         ev = Event(
             author=author,
@@ -300,7 +301,7 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
                 text_val = ""
                 if getattr(m, "content", None) and getattr(m.content, "parts", None):
                     text_val = "\n".join(
-                        p.text for p in m.content.parts if getattr(p, "text", None)
+                        str(p.text) for p in (m.content.parts or []) if getattr(p, "text", None)
                     )
                 author = getattr(m, "author", None) or "memory"
                 score = round(max(0.1, 1.0 - (idx * 0.08)), 3)
@@ -635,7 +636,7 @@ def create_langgraph_memory_nodes(
         for m in resp.memories:
             if getattr(m, "content", None) and getattr(m.content, "parts", None):
                 text = "\n".join(
-                    p.text for p in m.content.parts if getattr(p, "text", None)
+                    str(p.text) for p in (m.content.parts or []) if getattr(p, "text", None)
                 )
                 if text:
                     blocks.append(text)
@@ -838,7 +839,7 @@ def create_langgraph_model_hooks(
             for m in resp.memories:
                 if getattr(m, "content", None) and getattr(m.content, "parts", None):
                     txt = "\n".join(
-                        p.text for p in m.content.parts if getattr(p, "text", None)
+                        str(p.text) for p in (m.content.parts or []) if getattr(p, "text", None)
                     )
                     if txt:
                         blocks.append(txt)
@@ -1004,7 +1005,7 @@ def get_langgraph_memory_tools(
         for m in resp.memories:
             if getattr(m, "content", None) and getattr(m.content, "parts", None):
                 text = "\n".join(
-                    p.text for p in m.content.parts if getattr(p, "text", None)
+                    str(p.text) for p in (m.content.parts or []) if getattr(p, "text", None)
                 )
                 blocks.append({"author": m.author, "timestamp": m.timestamp, "text": text})
         return {"query": query, "as_of": as_of_timestamp, "memories": blocks}
@@ -1281,7 +1282,7 @@ class CompositeMemoryChatMessageHistory(_LCChatHistoryBase):
             text_val = ""
             if getattr(m, "content", None) and getattr(m.content, "parts", None):
                 text_val = "\n".join(
-                    p.text for p in m.content.parts if getattr(p, "text", None)
+                    str(p.text) for p in (m.content.parts or []) if getattr(p, "text", None)
                 )
             author = getattr(m, "author", None) or "user"
             if author in ("user", "human"):

@@ -32,8 +32,11 @@ jobs:
       - name: Lint (ruff)
         run: ruff check src/ tests/ examples/ benchmarks/
 
+      - name: Type check (mypy)
+        run: mypy src/agentic_memory_sdk src/agentic_composite_memory
+
       - name: Run Unit & Security Regression Suite
-        run: pytest tests/test_composite_memory_platform.py tests/test_benchmark_stats.py -v
+        run: pytest tests/ --ignore=tests/test_a2a_docker_e2e.py -v
 
   build:
     name: Build distribution

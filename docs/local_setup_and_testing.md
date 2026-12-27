@@ -28,11 +28,12 @@ docker compose ps
 
 ## 2. Running the Test Suites (Unit + Live Docker Multi-Agent A2A)
 
-### A. Standalone Unit, Wire-Protocol & Statistical Suite (39 Tests, No Docker Required)
-Tests all ontology formats (JSON, Pydantic, OWL/SHACL `.ttl`, SQL DDL, Apache Ossie YAML), bi-temporal conflict invalidation, point-in-time historical queries (`as_of_iso`), Two-Bucket overflow quarantine, bottom-up schema evolution, PII/Bearer scrubbing, circuit-breaker degradation, GDPR purge, FastAPI + MCP `2026-07-28` co-hosting, Cloud Auth providers, LLM/Embedding adapters (`qwen3:8b` `<think>` JSON parsing), BYOA/RBAC security hardening, Dual-Fidelity Cue-Anchored Representation & Iterative Policy Retrieval (including chronological multi-hop bridge `RE_QUERY`, `max_segment_chars=3200`, empty-parent starvation windowing, Concept Consolidation, PyTorch `GRPOPolicyNetwork`, 50-pod parallel session CAS, and `FactAwareSemanticCache`), atomic write rollback + single-fetch batch reconciliation, minimal zero-extra base imports (`pydantic` + `httpx` only), and Wilson/McNemar statistical helpers:
+### A. Standalone Unit, Wire-Protocol, SQL Migration & Statistical Suite (40 Tests Across 5 Domain Suites, No Docker Required)
+Tests are organized into 5 focused domain test files (`test_ontology_graph_and_governance.py`, `test_server_mcp_and_security.py`, `test_harmonic_retrieval_and_grpo.py`, `test_sessions_adapters_and_dreaming.py`, and `test_benchmark_stats.py`) covering all ontology formats (JSON, Pydantic, OWL/SHACL `.ttl`, SQL DDL, Apache Ossie YAML), bi-temporal conflict invalidation, point-in-time historical queries (`as_of_iso`), Two-Bucket overflow quarantine, bottom-up schema evolution, PII/Bearer scrubbing, circuit-breaker degradation, GDPR purge, FastAPI + MCP `2026-07-28` co-hosting, Cloud Auth providers, local Amazon Neptune `/opencypher` AWS SigV4 wire verification, SHA-256 checksum-verified SQL migrations (`platform_schema_migrations`), LLM/Embedding adapters (`qwen3:8b` `<think>` JSON parsing), BYOA/RBAC security hardening, Dual-Fidelity Cue-Anchored Representation & Iterative/GRPO Policy Retrieval (`max_hydration_tokens="auto"`, chronological multi-hop bridge `RE_QUERY`, 50-pod parallel session CAS, `FactAwareSemanticCache`), atomic write rollback + single-fetch batch reconciliation, minimal zero-extra base imports (`pydantic` + `httpx` only), and Wilson/McNemar statistical helpers:
 
 ```bash
-uv run --extra dev pytest tests/test_composite_memory_platform.py tests/test_benchmark_stats.py -v
+uv run --extra dev mypy src/agentic_memory_sdk src/agentic_composite_memory
+uv run --extra dev pytest tests/ --ignore=tests/test_a2a_docker_e2e.py -v
 ```
 
 ### B. Live 4-Container Docker + Split Adapters + Multi-Domain ADK/LangGraph/MCP + Auto-Dreaming End-to-End Suite (9 Tests)

@@ -58,8 +58,11 @@ MEMORY_JWT_SECRET="replace-with-32-plus-byte-random-secret" \
 # 3. Start standalone MCP server over stdio (for Claude Desktop / Cursor / Windsurf / local MCP hosts)
 adk-memory serve-mcp --backend memory
 
-# 4. Initialize or idempotently migrate PostgreSQL + pgvector RLS schema (adds platform_app_user, revisions & blocks)
+# 4. Run versioned, SHA-256 checksum-verified PostgreSQL + pgvector RLS migrations (tracked in platform_schema_migrations)
 adk-memory migrate-db --dsn postgresql://platform_admin:platform_secret@127.0.0.1:5433/adk_memory_platform
+
+# 5. Inspect applied vs. pending SQL schema migrations and verify checksums without mutating DDL
+adk-memory migrate-db --status --dsn postgresql://platform_admin:platform_secret@127.0.0.1:5433/adk_memory_platform
 ```
 
 ### Environment Variables (`agentic_memory_sdk/server/main.py`)

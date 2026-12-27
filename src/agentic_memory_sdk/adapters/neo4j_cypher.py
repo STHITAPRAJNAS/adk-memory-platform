@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from ..auth import CloudAuthProvider, EnterpriseTlsConfig
 from .neptune_cypher import NeptuneOpenCypherAdapter
+
+logger = logging.getLogger(__name__)
 
 
 class Neo4jGraphAdapter(NeptuneOpenCypherAdapter):
@@ -69,8 +72,8 @@ class Neo4jGraphAdapter(NeptuneOpenCypherAdapter):
                     await idx_session.run(
                         "CREATE INDEX entity_tenant_vid IF NOT EXISTS FOR (n:Entity) ON (n.tenant_id, n.vertex_id)"
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Neo4j composite index creation skipped: %s", exc)
 
         neo_query = query.replace("`~id`", "vertex_id")
         async with self._driver.session(database=self.database) as session:
