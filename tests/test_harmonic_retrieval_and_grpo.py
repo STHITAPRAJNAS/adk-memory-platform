@@ -797,6 +797,7 @@ BLOCKED_PREFIXES = (
     "langgraph",
     "langchain_core",
     "sentence_transformers",
+    "torch",
 )
 
 class BlockOptionalExtrasFinder(importlib.abc.MetaPathFinder):
@@ -846,6 +847,29 @@ async def _run():
         assert "agentic-composite-memory[server]" in str(exc)
     else:
         raise AssertionError("Expected ImportError when FastAPI is not installed")
+
+    for grpo_call in (
+        lambda: acm.GRPORetrievalController(),
+        lambda: acm.GRPORetrievalController.load_checkpoint("missing.pt"),
+    ):
+        try:
+            grpo_call()
+        except ImportError as exc:
+            assert "agentic-composite-memory[rl]" in str(exc)
+        else:
+            raise AssertionError("Expected ImportError when PyTorch is not installed")
+
+    try:
+        await svc.search_memory(
+            app_name="t_min:core_app",
+            user_id="u1",
+            query="runtime",
+            retrieval_strategy=RetrievalStrategy.GRPO_POLICY,
+        )
+    except ImportError as exc:
+        assert "agentic-composite-memory[rl]" in str(exc)
+    else:
+        raise AssertionError("Expected ImportError for GRPO_POLICY without PyTorch")
 
 asyncio.run(_run())
 """

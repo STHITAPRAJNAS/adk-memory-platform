@@ -171,7 +171,13 @@ class CompositeMemoryService(
         self.grpo_controller = grpo_controller
         eff_grpo_ckpt = grpo_checkpoint_path or os.environ.get("ADK_GRPO_CHECKPOINT_PATH")
         if self.grpo_controller is None and eff_grpo_ckpt:
-            from .grpo_policy import GRPORetrievalController
+            try:
+                from .grpo_policy import GRPORetrievalController
+            except ImportError as exc:
+                raise ImportError(
+                    "PyTorch is required to load a GRPO neural retrieval checkpoint. "
+                    "Install with: pip install 'agentic-composite-memory[rl]'"
+                ) from exc
 
             self.grpo_controller = GRPORetrievalController.load_checkpoint(eff_grpo_ckpt)
         if playbook_adapter is not None:
@@ -1864,7 +1870,13 @@ class CompositeMemoryService(
             if strategy == RetrievalStrategy.GRPO_POLICY:
                 eff_grpo = grpo_controller or self.grpo_controller
                 if eff_grpo is None:
-                    from .grpo_policy import GRPORetrievalController
+                    try:
+                        from .grpo_policy import GRPORetrievalController
+                    except ImportError as exc:
+                        raise ImportError(
+                            "PyTorch is required for retrieval_strategy='grpo_policy'. "
+                            "Install with: pip install 'agentic-composite-memory[rl]'"
+                        ) from exc
 
                     if self.grpo_controller is None:
                         self.grpo_controller = GRPORetrievalController()

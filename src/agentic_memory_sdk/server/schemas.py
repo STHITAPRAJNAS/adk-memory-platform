@@ -290,6 +290,21 @@ class PlatformHealthResponse(BaseModel):
     registered_domain_packs: list[str]
 
 
+class ReadinessComponentStatus(BaseModel):
+    status: str
+    ready: bool
+    adapter: str
+    latency_ms: float
+    detail: str
+
+
+class PlatformReadinessResponse(BaseModel):
+    status: str
+    ready: bool
+    circuit_breaker_state: str
+    checks: dict[str, ReadinessComponentStatus]
+
+
 class PlatformTopologyResponse(BaseModel):
     adapters: dict[str, Any]
     workers: dict[str, Any]

@@ -3602,6 +3602,51 @@ async def test_live_docker_50_writer_session_cas_and_opensearch_2_18_modular_e2e
         assert "FC-Noise-" not in recalled_text
         assert any(s.action in ("RE_QUERY", "EXPAND") for s in trace)
 
+        # Verify live 4-container `GET /readyz` probe (Postgres + OpenSearch + Neo4j + Redis)
+        # AND lazy Redis-backed `ApiRateLimiter` + Prometheus `p50`/`p95`/`max` metrics!
+        from agentic_memory_sdk import (
+            AuthPolicyConfig,
+            AuthPrincipal,
+            MemoryRole,
+            create_memory_platform_app,
+        )
+
+        rl_principal_sub = f"rl_probe_{tid}"
+        live_app = create_memory_platform_app(
+            os_service,
+            auth_policy=AuthPolicyConfig(
+                enabled=True,
+                api_keys={
+                    "k_live_rl": AuthPrincipal(
+                        subject=rl_principal_sub,
+                        tenant_id=tid,
+                        roles=[MemoryRole.AGENT],
+                    )
+                },
+                api_rate_limit_rpm=2,
+                rate_limit_fail_closed=True,
+            ),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=live_app),
+            base_url="http://testserver",
+        ) as live_http:
+            r_ready = await live_http.get("/readyz")
+            assert r_ready.status_code == 200, r_ready.text
+            ready_json = r_ready.json()
+            assert ready_json["ready"] is True
+            assert ready_json["checks"]["registry"]["detail"] == "postgres_select_1_ok"
+            assert ready_json["checks"]["episodic_store"]["detail"] == "opensearch_ping_ok"
+            assert ready_json["checks"]["graph"]["detail"] == "neo4j_bolt_ok"
+            assert ready_json["checks"]["playbook_adapter"]["detail"] == "redis_ping_ok"
+            assert ready_json["checks"]["session_store"]["detail"] == "redis_ping_ok"
+
+            # First 2 authenticated requests succeed via live Redis atomic counter; 3rd returns 429!
+            hdr = {"X-API-Key": "k_live_rl"}
+            assert (await live_http.get("/v1/apps", headers=hdr)).status_code == 200
+            assert (await live_http.get("/v1/apps", headers=hdr)).status_code == 200
+            assert (await live_http.get("/v1/apps", headers=hdr)).status_code == 429
+
         # Verify GDPR purge across OpenSearch 2.18 episodic, cue, and semantic seed indices + Neo4j
         purged_ids = await os_service.purge_user_lineage(f"{tid}:cas_bench_app", "marco")
         assert len(purged_ids) >= 3

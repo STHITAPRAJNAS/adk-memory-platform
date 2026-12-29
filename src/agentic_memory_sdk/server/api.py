@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
+import inspect
 import json
+import os
 from typing import Any
 
 try:
@@ -70,6 +72,7 @@ from .schemas import (
     OutboxStatusResponse,
     OverflowQueueResponse,
     PlatformHealthResponse,
+    PlatformReadinessResponse,
     PlatformTopologyResponse,
     PlaybookListResponse,
     PurgeLineageRequest,
@@ -106,6 +109,9 @@ def create_memory_platform_app(
     auto_dream_write_threshold: int | None = None,
     mount_mcp: bool = True,
     auth_policy: AuthPolicyConfig | None = None,
+    mcp_enable_dns_rebinding_protection: bool | None = None,
+    mcp_allowed_hosts: list[str] | None = None,
+    mcp_allowed_origins: list[str] | None = None,
 ) -> FastAPI:
     """
     Creates the Unified Multi-Tenant Memory-as-a-Service FastAPI + MCP application.
@@ -133,19 +139,59 @@ def create_memory_platform_app(
         else None
     )
     mcp_http_app: Any = None
-    if mount_mcp and mcp_server is not None and hasattr(mcp_server, "streamable_http_app"):
+    mcp_transport_security: Any = None
+    if mount_mcp and mcp_server is not None:
         try:
             from mcp.server.transport_security import TransportSecuritySettings
 
-            sec = TransportSecuritySettings(enable_dns_rebinding_protection=False)
-            mcp_http_app = mcp_server.streamable_http_app(
-                streamable_http_path="/",
-                stateless_http=True,
-                json_response=True,
-                transport_security=sec,
+            env_hosts = [
+                h.strip()
+                for h in (os.getenv("MCP_ALLOWED_HOSTS") or "").split(",")
+                if h.strip()
+            ]
+            env_origins = [
+                o.strip()
+                for o in (os.getenv("MCP_ALLOWED_ORIGINS") or "").split(",")
+                if o.strip()
+            ]
+            eff_hosts = list(mcp_allowed_hosts) if mcp_allowed_hosts is not None else env_hosts
+            eff_origins = (
+                list(mcp_allowed_origins) if mcp_allowed_origins is not None else env_origins
             )
-        except TypeError:
-            mcp_http_app = mcp_server.streamable_http_app()
+            if mcp_enable_dns_rebinding_protection is not None:
+                eff_dns_prot = bool(mcp_enable_dns_rebinding_protection)
+            elif os.getenv("MCP_ENABLE_DNS_REBINDING_PROTECTION") is not None:
+                eff_dns_prot = os.getenv("MCP_ENABLE_DNS_REBINDING_PROTECTION", "").strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+            else:
+                eff_dns_prot = bool(eff_hosts or eff_origins)
+
+            if eff_dns_prot and not eff_hosts:
+                eff_hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+
+            mcp_transport_security = TransportSecuritySettings(
+                enable_dns_rebinding_protection=eff_dns_prot,
+                allowed_hosts=eff_hosts,
+                allowed_origins=eff_origins,
+            )
+        except ImportError:
+            mcp_transport_security = None
+
+        if hasattr(mcp_server, "streamable_http_app"):
+            sh_params = inspect.signature(mcp_server.streamable_http_app).parameters
+            sh_kwargs: dict[str, Any] = {}
+            if "streamable_http_path" in sh_params:
+                sh_kwargs["streamable_http_path"] = "/"
+            if "stateless_http" in sh_params:
+                sh_kwargs["stateless_http"] = True
+            if "json_response" in sh_params:
+                sh_kwargs["json_response"] = True
+            if "transport_security" in sh_params and mcp_transport_security is not None:
+                sh_kwargs["transport_security"] = mcp_transport_security
+            mcp_http_app = mcp_server.streamable_http_app(**sh_kwargs)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -189,7 +235,7 @@ def create_memory_platform_app(
     try:
         _api_version = _pkg_version("agentic-composite-memory")
     except PackageNotFoundError:
-        _api_version = "0.8.1"
+        _api_version = "0.9.0"
 
     app = FastAPI(
         title="ADK Enterprise Composite Memory Platform API",
@@ -232,7 +278,7 @@ def create_memory_platform_app(
             "name": "X-API-Key",
             "description": "Scoped service or steward API key configured via `MEMORY_ADMIN_API_KEY`, `MEMORY_AGENT_API_KEY`, or `MEMORY_API_KEYS_JSON`.",
         }
-        public_set = set(auth_policy.public_paths) if auth_policy is not None else {"/health", "/healthz", "/ui"}
+        public_set = set(auth_policy.public_paths) if auth_policy is not None else {"/health", "/healthz", "/readyz", "/ui"}
         for route_path, path_item in schema.get("paths", {}).items():
             if route_path in public_set or not isinstance(path_item, dict):
                 continue
@@ -254,7 +300,7 @@ def create_memory_platform_app(
         "/healthz",
         response_model=PlatformHealthResponse,
         tags=["Platform & Health"],
-        summary="Kubernetes liveness/readiness probe",
+        summary="Kubernetes liveness probe",
     )
     async def health() -> dict[str, Any]:
         return {
@@ -266,6 +312,18 @@ def create_memory_platform_app(
                 {p.pack_id for p in ont_registrar._domain_packs.values()}
             ),
         }
+
+    @app.get(
+        "/readyz",
+        response_model=PlatformReadinessResponse,
+        tags=["Platform & Health"],
+        summary="Deep Kubernetes readiness probe verifying live backend connectivity",
+    )
+    async def readyz() -> Any:
+        report = await service.check_readiness(include_error_details=False)
+        if not report.get("ready", False):
+            return JSONResponse(status_code=503, content=report)
+        return report
 
     @app.get(
         "/v1/platform/topology",
@@ -1283,11 +1341,41 @@ def create_memory_platform_app(
         return JSONResponse(status_code=403, content={"detail": str(exc)})
 
     if auth_policy is not None and auth_policy.enabled:
-        _redis_rl_client = getattr(service.playbook_adapter, "_redis", None)
+        _redis_rl_client: Any = None
+        _redis_rl_getter: Any = None
+        for _candidate_adp in (
+            service.playbook_adapter,
+            service.session_store,
+            service.episodic_store,
+            service.semantic_store,
+            service.registry,
+        ):
+            _direct = (
+                getattr(_candidate_adp, "_redis", None)
+                or getattr(_candidate_adp, "_own_client", None)
+                or getattr(_candidate_adp, "_redis_client", None)
+            )
+            if _direct is None:
+                _src = getattr(_candidate_adp, "_redis_source", None)
+                if _src is not None and hasattr(_src, "ping") and not hasattr(_src, "_get_redis"):
+                    _direct = _src
+            if _direct is not None:
+                _redis_rl_client = _direct
+                break
+            _has_url = bool(
+                getattr(_candidate_adp, "redis_url", None)
+                or getattr(_candidate_adp, "_redis_url", None)
+            )
+            if _has_url and hasattr(_candidate_adp, "_get_redis"):
+                _redis_rl_getter = getattr(_candidate_adp, "_get_redis")
+                break
         api_rate_limiter = (
             ApiRateLimiter(
                 default_rpm=auth_policy.api_rate_limit_rpm,
                 redis_client=_redis_rl_client,
+                redis_client_getter=_redis_rl_getter,
+                observability=service.observability,
+                fail_closed_on_redis_error=auth_policy.rate_limit_fail_closed,
             )
             if auth_policy.api_rate_limit_rpm is not None
             else None
@@ -1310,7 +1398,7 @@ def create_memory_platform_app(
 
             # Optional per-principal API rate limiting (429 Too Many Requests; Redis-backed if configured)
             if api_rate_limiter is not None:
-                rl_key = f"{principal.tenant_id}:{principal.subject}"
+                rl_key = f"{len(principal.tenant_id)}:{principal.tenant_id}:{principal.subject}"
                 if not await api_rate_limiter.async_check_and_record(rl_key):
                     service.observability.inc("rate_limit_denied")
                     return JSONResponse(
@@ -1664,7 +1752,11 @@ def create_memory_platform_app(
             return {"tool_name": req.tool_name, "result": res}
 
         if hasattr(mcp_server, "sse_app"):
-            app.mount("/mcp/sse", mcp_server.sse_app())
+            sse_params = inspect.signature(mcp_server.sse_app).parameters
+            sse_kwargs: dict[str, Any] = {}
+            if "transport_security" in sse_params and mcp_transport_security is not None:
+                sse_kwargs["transport_security"] = mcp_transport_security
+            app.mount("/mcp/sse", mcp_server.sse_app(**sse_kwargs))
         if mcp_http_app is not None:
             async def _auto_lifespan_mcp_http(scope: Any, receive: Any, send: Any) -> None:
                 sm = getattr(mcp_server, "session_manager", None)

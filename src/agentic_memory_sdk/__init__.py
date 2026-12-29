@@ -1,3 +1,5 @@
+from typing import Any
+
 from .adapters import (
     InMemoryEpisodicAdapter,
     InMemoryGraphAdapter,
@@ -84,24 +86,6 @@ from .harmonic import (
     IterativePolicyRetriever,
     TopicalConversationSegmenter,
 )
-try:
-    from .grpo_policy import (
-        GRPOPolicyNetwork,
-        GRPORetrievalController,
-        GRPORewardConfig,
-        GRPOTrainer,
-        GRPOTrainingExample,
-        GRPOTrajectory,
-        GRPOTrajectoryStepRecord,
-    )
-except ImportError:  # Optional `[rl]` extra (`torch`)
-    GRPOPolicyNetwork = None  # type: ignore[assignment,misc]
-    GRPORetrievalController = None  # type: ignore[assignment,misc]
-    GRPORewardConfig = None  # type: ignore[assignment,misc]
-    GRPOTrainer = None  # type: ignore[assignment,misc]
-    GRPOTrainingExample = None  # type: ignore[assignment,misc]
-    GRPOTrajectory = None  # type: ignore[assignment,misc]
-    GRPOTrajectoryStepRecord = None  # type: ignore[assignment,misc]
 from .llm_extractors import (
     BedrockEmbeddingAdapter,
     BedrockOntologyExtractorAdapter,
@@ -189,6 +173,45 @@ from .security import (
 )
 from .server import MemoryMcpServerTools, create_mcp_server, create_memory_platform_app
 from .service import CompositeMemoryService, Event, types
+
+
+def _make_missing_optional_stub(symbol_name: str, extra_name: str, pkg_label: str) -> Any:
+    msg = (
+        f"'{symbol_name}' requires {pkg_label}. "
+        f"Install with: pip install 'agentic-composite-memory[{extra_name}]'"
+    )
+
+    class _MissingMeta(type):
+        def __getattr__(cls, _attr: str) -> Any:
+            raise ImportError(msg)
+
+    class _MissingOptionalDependency(metaclass=_MissingMeta):
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            raise ImportError(msg)
+
+    _MissingOptionalDependency.__name__ = symbol_name
+    _MissingOptionalDependency.__qualname__ = symbol_name
+    return _MissingOptionalDependency
+
+
+try:
+    from .grpo_policy import (
+        GRPOPolicyNetwork,
+        GRPORetrievalController,
+        GRPORewardConfig,
+        GRPOTrainer,
+        GRPOTrainingExample,
+        GRPOTrajectory,
+        GRPOTrajectoryStepRecord,
+    )
+except ImportError:  # Optional `[rl]` extra (`torch`)
+    GRPOPolicyNetwork = _make_missing_optional_stub("GRPOPolicyNetwork", "rl", "PyTorch (torch>=2.2.0)")  # type: ignore[assignment,misc]
+    GRPORetrievalController = _make_missing_optional_stub("GRPORetrievalController", "rl", "PyTorch (torch>=2.2.0)")  # type: ignore[assignment,misc]
+    GRPORewardConfig = _make_missing_optional_stub("GRPORewardConfig", "rl", "PyTorch (torch>=2.2.0)")  # type: ignore[assignment,misc]
+    GRPOTrainer = _make_missing_optional_stub("GRPOTrainer", "rl", "PyTorch (torch>=2.2.0)")  # type: ignore[assignment,misc]
+    GRPOTrainingExample = _make_missing_optional_stub("GRPOTrainingExample", "rl", "PyTorch (torch>=2.2.0)")  # type: ignore[assignment,misc]
+    GRPOTrajectory = _make_missing_optional_stub("GRPOTrajectory", "rl", "PyTorch (torch>=2.2.0)")  # type: ignore[assignment,misc]
+    GRPOTrajectoryStepRecord = _make_missing_optional_stub("GRPOTrajectoryStepRecord", "rl", "PyTorch (torch>=2.2.0)")  # type: ignore[assignment,misc]
 
 __all__ = [
     "Event",

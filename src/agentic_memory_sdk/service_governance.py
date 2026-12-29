@@ -545,6 +545,7 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
             ),
         )
         graph_facts: list[GraphFactReadResult] = []
+        graph_degraded = False
         if seeds and self.circuit_breaker.allow_request():
             try:
                 graph_facts = await asyncio.wait_for(
@@ -557,8 +558,21 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
                     ),
                     timeout=self.graph_timeout_sec,
                 )
-            except Exception:
+                self.circuit_breaker.record_success()
+            except (PermissionError, ValueError, TypeError):
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "check_answerable graph expansion failed or timed out; degrading to seed/episodic coverage: %s",
+                    exc,
+                )
+                self.circuit_breaker.record_failure()
+                self.observability.inc("graph_degraded_fallback")
+                graph_degraded = True
                 graph_facts = []
+        elif seeds:
+            graph_degraded = True
+            self.observability.inc("graph_degraded_fallback")
 
         # Build vocabulary from TBox classes, predicates, DomainPack synonyms, and recalled ABox/Episodic evidence
         upper_defaults = {
@@ -811,6 +825,11 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
                 f"no ontology terms or stored memories match {unmatched_concepts or [query]}."
             )
 
+        if graph_degraded:
+            clarification_hint += (
+                " (Note: knowledge-graph traversal degraded; coverage scored from seed and episodic evidence.)"
+            )
+
         return {
             "query": query,
             "answerable": answerable,
@@ -826,6 +845,7 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
                 "episodic_records": len(episodes),
                 "playbooks": len(matched_playbooks),
             },
+            "graph_degraded": graph_degraded,
             "clarification_hint": clarification_hint,
         }
 
@@ -875,6 +895,145 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
             "circuit_breaker_state": self.circuit_breaker.state,
             "default_extraction_mode": self.default_extraction_mode.value,
             "registered_domain_packs": packs,
+        }
+
+    async def check_readiness(
+        self,
+        timeout_sec: float = 2.5,
+        *,
+        include_error_details: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Deep Kubernetes/ECS readiness probe verifying live connectivity concurrently
+        across every configured storage adapter (`registry`, `episodic`, `semantic`,
+        `graph`, `playbook`, `session`) with bounded per-backend timeouts.
+        """
+        import inspect as _inspect
+        import time as _time
+
+        slots: list[tuple[str, Any]] = [
+            ("registry", self.registry),
+            ("episodic_store", self.episodic_store),
+            ("semantic_store", self.semantic_store),
+            ("graph", self.graph),
+            ("playbook_adapter", self.playbook_adapter),
+            ("session_store", self.session_store),
+        ]
+
+        def _is_redis_configured(obj: Any, _depth: int = 0) -> bool:
+            if obj is None or _depth > 3:
+                return False
+            if getattr(obj, "redis_url", None) or getattr(obj, "_redis_url", None):
+                return True
+            if (
+                getattr(obj, "_redis", None) is not None
+                or getattr(obj, "_own_client", None) is not None
+                or getattr(obj, "_redis_client", None) is not None
+            ):
+                return True
+            src = getattr(obj, "_redis_source", None)
+            if src is not None:
+                if hasattr(src, "ping") and not hasattr(src, "_get_redis"):
+                    return True
+                return _is_redis_configured(src, _depth + 1)
+            return False
+
+        async def _probe_single(adapter: Any) -> str:
+            if hasattr(adapter, "_get_pool"):
+                pool = await getattr(adapter, "_get_pool")()
+                async with pool.acquire() as conn:
+                    val = await conn.fetchval("SELECT 1")
+                if val is None or int(val) != 1:
+                    raise RuntimeError(f"Unexpected SELECT 1 result: {val}")
+                return "postgres_select_1_ok"
+            if hasattr(adapter, "_run_cypher"):
+                rows = await getattr(adapter, "_run_cypher")(
+                    self.default_tenant_id, "RETURN 1 AS ok", {}
+                )
+                if not rows or int(rows[0].get("ok", 0)) != 1:
+                    raise RuntimeError(f"Unexpected Cypher RETURN 1 result: {rows}")
+                return (
+                    "neptune_opencypher_ok"
+                    if hasattr(adapter, "endpoints")
+                    else "neo4j_bolt_ok"
+                )
+            if hasattr(adapter, "_get_client") and hasattr(adapter, "seed_index"):
+                maybe_client = getattr(adapter, "_get_client")()
+                os_client = (
+                    await maybe_client
+                    if _inspect.isawaitable(maybe_client)
+                    else maybe_client
+                )
+                alive = await os_client.ping()
+                if not alive:
+                    raise RuntimeError("OpenSearch ping returned False")
+                return "opensearch_ping_ok"
+            if hasattr(adapter, "_get_redis"):
+                if not _is_redis_configured(adapter):
+                    return "in_memory_fallback_ok"
+                r_client = await getattr(adapter, "_get_redis")()
+                if r_client is None:
+                    raise RuntimeError("Redis client unavailable despite redis configuration set")
+                pong = await r_client.ping()
+                if not pong:
+                    raise RuntimeError("Redis PING returned falsy response")
+                return "redis_ping_ok"
+            return "in_memory_ok"
+
+        unique_adapters: dict[int, Any] = {}
+        for _slot_name, adapter in slots:
+            unique_adapters.setdefault(id(adapter), adapter)
+
+        async def _timed_probe(obj_id: int, adapter: Any) -> tuple[int, dict[str, Any]]:
+            t0 = _time.perf_counter()
+            try:
+                detail = await asyncio.wait_for(_probe_single(adapter), timeout=timeout_sec)
+                elapsed_ms = round((_time.perf_counter() - t0) * 1000.0, 2)
+                return obj_id, {
+                    "status": "ok",
+                    "ready": True,
+                    "adapter": type(adapter).__name__,
+                    "latency_ms": elapsed_ms,
+                    "detail": detail,
+                }
+            except Exception as exc:
+                elapsed_ms = round((_time.perf_counter() - t0) * 1000.0, 2)
+                logger.warning(
+                    "Readiness probe failed for %s: %s",
+                    type(adapter).__name__,
+                    exc,
+                )
+                if include_error_details:
+                    err_detail = f"{type(exc).__name__}: {exc}"
+                elif isinstance(exc, asyncio.TimeoutError):
+                    err_detail = "timeout"
+                else:
+                    err_detail = "backend_unavailable"
+                return obj_id, {
+                    "status": "error",
+                    "ready": False,
+                    "adapter": type(adapter).__name__,
+                    "latency_ms": elapsed_ms,
+                    "detail": err_detail,
+                }
+
+        probe_results = await asyncio.gather(
+            *(_timed_probe(oid, adp) for oid, adp in unique_adapters.items())
+        )
+        probed_by_id = dict(probe_results)
+        checks: dict[str, dict[str, Any]] = {}
+        all_ready = True
+        for slot_name, adapter in slots:
+            entry = dict(probed_by_id[id(adapter)])
+            if not entry["ready"]:
+                all_ready = False
+            checks[slot_name] = entry
+
+        return {
+            "status": "ready" if all_ready else "degraded",
+            "ready": all_ready,
+            "circuit_breaker_state": self.circuit_breaker.state,
+            "checks": checks,
         }
 
     async def list_registered_apps(

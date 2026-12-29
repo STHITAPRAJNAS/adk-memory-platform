@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import math
 from typing import Any
 
@@ -33,30 +34,34 @@ class RedisPlaybookAndWorkingAdapter(PlaybookStoreAdapter):
         self.auth_provider = auth_provider
         self.tls_config = tls_config
         self._redis: Any = None
+        self._init_lock = asyncio.Lock()
         self._local_playbooks: dict[tuple[str, str], PlaybookRecord] = {}
 
     async def _get_redis(self):
         if not self.redis_url:
-            return None
-        if self._redis is None:
-            import redis.asyncio as aioredis  # type: ignore
+            return self._redis
+        if self._redis is not None:
+            return self._redis
+        async with self._init_lock:
+            if self._redis is None:
+                import redis.asyncio as aioredis  # type: ignore
 
-            conn_kwargs: dict[str, Any] = {"decode_responses": True}
-            if self.auth_provider is not None:
-                user, pwd = await self.auth_provider.get_credentials()
-                if user and user != "default":
-                    conn_kwargs["username"] = user
-                conn_kwargs["password"] = pwd
-            if self.tls_config is not None and self.tls_config.enabled:
-                conn_kwargs["ssl"] = True
-                if self.tls_config.ca_file:
-                    conn_kwargs["ssl_ca_certs"] = self.tls_config.ca_file
-                if self.tls_config.client_cert_file:
-                    conn_kwargs["ssl_certfile"] = self.tls_config.client_cert_file
-                if self.tls_config.client_key_file:
-                    conn_kwargs["ssl_keyfile"] = self.tls_config.client_key_file
+                conn_kwargs: dict[str, Any] = {"decode_responses": True}
+                if self.auth_provider is not None:
+                    user, pwd = await self.auth_provider.get_credentials()
+                    if user and user != "default":
+                        conn_kwargs["username"] = user
+                    conn_kwargs["password"] = pwd
+                if self.tls_config is not None and self.tls_config.enabled:
+                    conn_kwargs["ssl"] = True
+                    if self.tls_config.ca_file:
+                        conn_kwargs["ssl_ca_certs"] = self.tls_config.ca_file
+                    if self.tls_config.client_cert_file:
+                        conn_kwargs["ssl_certfile"] = self.tls_config.client_cert_file
+                    if self.tls_config.client_key_file:
+                        conn_kwargs["ssl_keyfile"] = self.tls_config.client_key_file
 
-            self._redis = aioredis.from_url(self.redis_url, **conn_kwargs)
+                self._redis = aioredis.from_url(self.redis_url, **conn_kwargs)
         return self._redis
 
     @staticmethod

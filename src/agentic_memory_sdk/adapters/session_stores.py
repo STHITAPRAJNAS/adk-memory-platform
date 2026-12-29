@@ -422,7 +422,11 @@ class PostgresSessionStoreAdapter(SessionStoreAdapter):
                         )
                 except Exception as exc:
                     # Concurrent INSERT race when two writers both saw cur_row is None at expected_revision == 0
-                    if expected_revision is not None and "unique" in str(exc).lower():
+                    is_unique_violation = (
+                        getattr(exc, "sqlstate", None) == "23505"
+                        or type(exc).__name__ == "UniqueViolationError"
+                    )
+                    if expected_revision is not None and is_unique_violation:
                         raise StaleSessionRevisionError(
                             record.session_id, expected_revision, 1
                         ) from exc
@@ -726,20 +730,49 @@ class RedisSessionStoreAdapter(SessionStoreAdapter):
         self._auth_provider = auth_provider
         self._tls_config = tls_config
         self._own_client: Any = None
+        self._init_lock = asyncio.Lock()
+
+    @property
+    def redis_url(self) -> str | None:
+        if self._redis_url:
+            return self._redis_url
+        if self._redis_source is not None:
+            return getattr(self._redis_source, "redis_url", None) or getattr(
+                self._redis_source, "_redis_url", None
+            )
+        return None
 
     async def _get_redis(self) -> Any:
         if self._redis_source is not None and hasattr(self._redis_source, "_get_redis"):
             return await self._redis_source._get_redis()
         if self._redis_source is not None and hasattr(self._redis_source, "get"):
             return self._redis_source
-        if self._own_client is None:
-            if not self._redis_url:
-                raise ValueError(
-                    "RedisSessionStoreAdapter requires either `redis_source` or `redis_url`."
-                )
-            import redis.asyncio as aioredis
+        if self._own_client is not None:
+            return self._own_client
+        async with self._init_lock:
+            if self._own_client is None:
+                if not self._redis_url:
+                    raise ValueError(
+                        "RedisSessionStoreAdapter requires either `redis_source` or `redis_url`."
+                    )
+                import redis.asyncio as aioredis
 
-            self._own_client = aioredis.from_url(self._redis_url, decode_responses=True)
+                conn_kwargs: dict[str, Any] = {"decode_responses": True}
+                if self._auth_provider is not None:
+                    user, pwd = await self._auth_provider.get_credentials()
+                    if user and user != "default":
+                        conn_kwargs["username"] = user
+                    conn_kwargs["password"] = pwd
+                if self._tls_config is not None and getattr(self._tls_config, "enabled", False):
+                    conn_kwargs["ssl"] = True
+                    if getattr(self._tls_config, "ca_file", None):
+                        conn_kwargs["ssl_ca_certs"] = self._tls_config.ca_file
+                    if getattr(self._tls_config, "client_cert_file", None):
+                        conn_kwargs["ssl_certfile"] = self._tls_config.client_cert_file
+                    if getattr(self._tls_config, "client_key_file", None):
+                        conn_kwargs["ssl_keyfile"] = self._tls_config.client_key_file
+
+                self._own_client = aioredis.from_url(self._redis_url, **conn_kwargs)
         return self._own_client
 
     def _sess_key(self, tenant_id: str, app_name: str, user_id: str, session_id: str) -> str:

@@ -909,7 +909,7 @@ def create_mcp_server(
 
         _mcp_ver = _pkg_version("agentic-composite-memory")
     except PackageNotFoundError:
-        _mcp_ver = "0.8.1"
+        _mcp_ver = "0.9.0"
 
     try:
         mcp = _MCPServerClass(

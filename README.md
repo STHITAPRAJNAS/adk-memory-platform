@@ -26,7 +26,7 @@ A lightweight-first, **Dual-Fidelity Conversational & Composite Memory SDK** for
 - **[Open-Source Competitor Benchmark: `agentic-composite-memory` vs. Microsoft Memora vs. Zep Graphiti vs. Mem0 vs. LangMem](./docs/benchmarks_competitors.md)**
 - **[LoCoMo Public Benchmark: Flat RAG vs. Dual-Fidelity RRF vs. Iterative & PyTorch GRPO Policy](./docs/benchmarks_locomo.md)**
 - **[LongMemEval-S Unmodified Public Benchmark (~122K-Token Multi-Session Haystacks)](./docs/benchmarks_longmemeval.md)**
-- **[PostgreSQL RLS + `pgvector` HNSW Partitioned DDL & Versioned Migrations](./docs/sql/migrations/)** ([baseline](./docs/sql/001_postgres_rls_and_partitions.sql))
+- **[PostgreSQL RLS + `pgvector` HNSW Partitioned DDL & Versioned Migrations](./docs/sql/README.md)** ([`src/agentic_memory_sdk/sql/migrations/`](./src/agentic_memory_sdk/sql/migrations/))
 
 ---
 
@@ -375,7 +375,7 @@ finally:
 
 | Platform Capability | In-Process SDK (`CompositeMemoryService` / `Registrar`) | FastAPI REST (`api.py`) & `RemoteCompositeMemoryService` | MCP Server Tool / Resource (`mcp_server.py`) |
 | :--- | :--- | :--- | :--- |
-| **Health, Topology & Governance Inspection** | `service.get_platform_topology`, `registry.resolve_context` | `GET /health`, `GET /healthz`, `GET /v1/platform/topology`, `GET /v1/apps`, `GET /v1/apps/{tenant}/{app}`, `GET /openapi.json`, `GET /docs` | Tool: `inspect_platform_governance`<br>Resource: `memory://governance/health` |
+| **Health, Readiness, Topology & Governance Inspection** | `service.check_readiness`, `service.get_platform_topology`, `registry.resolve_context` | `GET /health`, `GET /healthz`, `GET /readyz`, `GET /v1/platform/topology`, `GET /v1/apps`, `GET /v1/apps/{tenant}/{app}`, `GET /openapi.json`, `GET /docs` | Tool: `inspect_platform_governance`<br>Resource: `memory://governance/health` |
 | **List / Register Domain Pack (JSON, `.ttl`, SQL DDL, Ossie YAML)** | `registrar.register_domain_pack`, `DomainPackLoader.from_sql_ddl` / `from_ossie_yaml` | `GET /v1/domains/packs`, `POST /v1/domains/packs`, `POST /v1/domains/packs/turtle`, `POST /v1/domains/packs/sql-ddl`, `POST /v1/domains/packs/ossie` | Tool: `register_domain_pack`<br>Resource: `memory://domains/packs` |
 | **Cold-Start Autonomous Domain Induction** | `service.induce_domain_pack(...)` | `POST /v1/domains/packs/induce` | Tool: `induce_domain_pack` |
 | **Certify Domain Pack (`certified=True`)** | `registrar.certify_domain_pack(pack_id)` | `POST /v1/domains/packs/certify` | Tool: `certify_domain_pack` |
@@ -415,7 +415,7 @@ uv run python examples/02_adk_and_langgraph_v07.py
 # 1. Start PostgreSQL 16 (pgvector + RLS), Neo4j 5, Redis 7, and OpenSearch 2.18
 docker compose up -d --wait
 
-# 2. Run static type checks (mypy) & the standalone unit, adversarial, GRPO, local Neptune SigV4 wire, SQL migration, 50-writer CAS & statistical regression suite (40 tests across 5 domain suites)
+# 2. Run static type checks (mypy) & the standalone unit, adversarial, GRPO, local Neptune SigV4 wire, SQL migration, 50-writer CAS & statistical regression suite (41 tests across 5 domain suites)
 uv run --extra dev mypy src/agentic_memory_sdk src/agentic_composite_memory
 uv run --extra dev pytest tests/ --ignore=tests/test_a2a_docker_e2e.py -v
 

@@ -9,7 +9,9 @@ services:
     ports:
       - "5433:5432"
     volumes:
-      - ./docs/sql/001_postgres_rls_and_partitions.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+      - ./src/agentic_memory_sdk/sql/migrations/001_baseline_rls_and_partitions.sql:/docker-entrypoint-initdb.d/001_baseline_rls_and_partitions.sql:ro
+      - ./src/agentic_memory_sdk/sql/migrations/002_sessions_and_background_tasks_rls.sql:/docker-entrypoint-initdb.d/002_sessions_and_background_tasks_rls.sql:ro
+      - ./src/agentic_memory_sdk/sql/migrations/003_security_hardening_and_rls_fixes.sql:/docker-entrypoint-initdb.d/003_security_hardening_and_rls_fixes.sql:ro
       - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U platform_admin -d adk_memory_platform"]

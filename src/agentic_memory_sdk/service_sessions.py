@@ -496,42 +496,73 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         pg_store = self._pg_lifecycle_store()
         if self._pg_lifecycle_tables_ready or pg_store is None:
             return
-        pool = await getattr(pg_store, "_get_pool")()
-        try:
+        ddl_lock = getattr(self, "_pg_lifecycle_ddl_lock", None)
+        if ddl_lock is None:
+            ddl_lock = asyncio.Lock()
+            setattr(self, "_pg_lifecycle_ddl_lock", ddl_lock)
+        async with ddl_lock:
+            if self._pg_lifecycle_tables_ready:
+                return
+            pool = await getattr(pg_store, "_get_pool")()
+            from .adapters.postgres_pgvector import is_pg_privilege_or_readonly_error
+
             async with pool.acquire() as conn:
-                await conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS memory_revisions (
-                        revision_id      TEXT PRIMARY KEY,
-                        tenant_id        TEXT NOT NULL,
-                        app_name         TEXT NOT NULL,
-                        user_id          TEXT NOT NULL,
-                        memory_id        TEXT NOT NULL,
-                        action           TEXT NOT NULL,
-                        previous_content TEXT,
-                        new_content      TEXT,
-                        reason           TEXT NOT NULL DEFAULT '',
-                        actor            TEXT NOT NULL DEFAULT 'memory_service',
-                        timestamp_iso    TEXT NOT NULL
-                    );
-                    CREATE TABLE IF NOT EXISTS working_memory_blocks (
-                        tenant_id   TEXT NOT NULL,
-                        app_name    TEXT NOT NULL,
-                        user_id     TEXT NOT NULL,
-                        label       TEXT NOT NULL,
-                        block_id    TEXT NOT NULL,
-                        value       TEXT NOT NULL DEFAULT '',
-                        max_chars   INTEGER NOT NULL DEFAULT 2000,
-                        updated_by  TEXT NOT NULL DEFAULT 'agent',
-                        updated_at  TEXT NOT NULL,
-                        PRIMARY KEY (tenant_id, app_name, user_id, label)
-                    );
-                    """
+                both_exist = await conn.fetchval(
+                    "SELECT (to_regclass('memory_revisions') IS NOT NULL "
+                    "AND to_regclass('working_memory_blocks') IS NOT NULL)"
                 )
-        except Exception:
-            # Non-superuser role (`platform_app_user`) relies on pre-provisioned tables from `init-db`
-            pass
-        self._pg_lifecycle_tables_ready = True
+                if not both_exist:
+                    try:
+                        await conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS memory_revisions (
+                                revision_id      TEXT PRIMARY KEY,
+                                tenant_id        TEXT NOT NULL,
+                                app_name         TEXT NOT NULL,
+                                user_id          TEXT NOT NULL,
+                                memory_id        TEXT NOT NULL,
+                                action           TEXT NOT NULL,
+                                previous_content TEXT,
+                                new_content      TEXT,
+                                reason           TEXT NOT NULL DEFAULT '',
+                                actor            TEXT NOT NULL DEFAULT 'memory_service',
+                                timestamp_iso    TEXT NOT NULL
+                            );
+                            ALTER TABLE memory_revisions ENABLE ROW LEVEL SECURITY;
+                            ALTER TABLE memory_revisions FORCE ROW LEVEL SECURITY;
+                            DROP POLICY IF EXISTS memory_revisions_tenant_policy ON memory_revisions;
+                            CREATE POLICY memory_revisions_tenant_policy ON memory_revisions
+                                USING (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*')
+                                WITH CHECK (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*');
+
+                            CREATE TABLE IF NOT EXISTS working_memory_blocks (
+                                tenant_id   TEXT NOT NULL,
+                                app_name    TEXT NOT NULL,
+                                user_id     TEXT NOT NULL,
+                                label       TEXT NOT NULL,
+                                block_id    TEXT NOT NULL,
+                                value       TEXT NOT NULL DEFAULT '',
+                                max_chars   INTEGER NOT NULL DEFAULT 2000,
+                                updated_by  TEXT NOT NULL DEFAULT 'agent',
+                                updated_at  TEXT NOT NULL,
+                                PRIMARY KEY (tenant_id, app_name, user_id, label)
+                            );
+                            ALTER TABLE working_memory_blocks ENABLE ROW LEVEL SECURITY;
+                            ALTER TABLE working_memory_blocks FORCE ROW LEVEL SECURITY;
+                            DROP POLICY IF EXISTS working_blocks_tenant_policy ON working_memory_blocks;
+                            CREATE POLICY working_blocks_tenant_policy ON working_memory_blocks
+                                USING (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*')
+                                WITH CHECK (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*');
+                            """
+                        )
+                    except Exception as exc:
+                        if is_pg_privilege_or_readonly_error(exc):
+                            raise RuntimeError(
+                                "PostgreSQL lifecycle tables ('memory_revisions', 'working_memory_blocks') "
+                                "are missing and current DB role lacks DDL privileges. Run 'adk-memory migrate-db' first."
+                            ) from exc
+                        raise
+            self._pg_lifecycle_tables_ready = True
 
     async def _persist_pg_revision_only(self, rev: MemoryRevisionRecord) -> None:
         pg_store = self._pg_lifecycle_store()
@@ -697,16 +728,39 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         max_chars: int = 2000,
         actor: str = "agent",
     ) -> WorkingMemoryBlock:
-        """Persists a Letta-style Core Working Memory Block in memory AND PostgreSQL when available."""
-        blk = self.upsert_working_memory_block(
-            app_name=app_name,
+        """Persists a Letta-style Core Working Memory Block atomically in PostgreSQL (when available) and in memory."""
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        clean_val = PIIScrubber.scrub(value)
+        blk_key = (tenant_id, clean_app, user_id, label)
+        existing = self.working_memory_blocks.get(blk_key)
+        prev_val = existing.value if existing else None
+        if existing and mode == "append":
+            combined = f"{existing.value}\n{clean_val}".strip() if existing.value else clean_val
+        else:
+            combined = clean_val
+        bounded = combined[:max_chars]
+        blk = WorkingMemoryBlock(
+            block_id=existing.block_id if existing else f"blk_{uuid.uuid4().hex[:10]}",
+            tenant_id=tenant_id,
+            app_name=clean_app,
             user_id=user_id,
             label=label,
-            value=value,
-            mode=mode,
+            value=bounded,
             max_chars=max_chars,
+            updated_by=actor,
+        )
+        rev = MemoryRevisionRecord(
+            tenant_id=tenant_id,
+            app_name=clean_app,
+            user_id=user_id,
+            memory_id=f"block:{label}",
+            action="UPDATE" if existing else "ADD",
+            previous_content=prev_val,
+            new_content=bounded,
+            reason=f"Working memory block '{label}' ({mode})",
             actor=actor,
         )
+
         pg_store = self._pg_lifecycle_store()
         if pg_store is not None:
             await self._ensure_pg_lifecycle_tables()
@@ -738,8 +792,30 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
                         blk.updated_by,
                         blk.updated_at,
                     )
-            if self.memory_revisions:
-                await self._persist_revision(self.memory_revisions[-1])
+                    await conn.execute(
+                        """
+                        INSERT INTO memory_revisions
+                            (revision_id, tenant_id, app_name, user_id, memory_id, action,
+                             previous_content, new_content, reason, actor, timestamp_iso)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                        ON CONFLICT (revision_id) DO NOTHING
+                        """,
+                        rev.revision_id,
+                        rev.tenant_id,
+                        rev.app_name,
+                        rev.user_id,
+                        rev.memory_id,
+                        rev.action,
+                        rev.previous_content,
+                        rev.new_content,
+                        rev.reason,
+                        rev.actor,
+                        rev.timestamp,
+                    )
+
+        self.working_memory_blocks[blk_key] = blk
+        self.memory_revisions.append(rev)
+        self.observability.inc("working_blocks_updated")
         await self.semantic_cache.bump_mutation_watermark(blk.tenant_id, user_id=user_id)
         return blk
 

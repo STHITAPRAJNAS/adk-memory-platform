@@ -93,6 +93,8 @@ class BackgroundTaskManager:
         self._writes_since_last_dream: int = 0
         self._last_dream_report: AutoDreamReport | None = None
         self._pg_tasks_table_ready: bool = False
+        self._pg_tasks_table_unavailable: bool = False
+        self._pg_tasks_ddl_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
     # Worker Lifecycle (`start`, `drain`, `stop`)
@@ -645,38 +647,62 @@ class BackgroundTaskManager:
     # Optional Durable PostgreSQL Task State Persistence (RLS-Scoped)
     # ------------------------------------------------------------------
     async def _ensure_pg_tasks_table(self) -> Any:
+        if self._pg_tasks_table_unavailable:
+            return None
         pg_store = self.service._pg_lifecycle_store()
         if pg_store is None:
             return None
         pool = await getattr(pg_store, "_get_pool")()
         if not self._pg_tasks_table_ready:
-            try:
-                async with pool.acquire() as conn:
-                    await conn.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS platform_background_tasks (
-                            task_id         TEXT PRIMARY KEY,
-                            task_type       TEXT NOT NULL,
-                            tenant_id       TEXT NOT NULL,
-                            app_name        TEXT NOT NULL,
-                            user_id         TEXT NOT NULL DEFAULT 'system',
-                            status          TEXT NOT NULL,
-                            attempts        INTEGER NOT NULL DEFAULT 0,
-                            max_attempts    INTEGER NOT NULL DEFAULT 3,
-                            created_at      TEXT NOT NULL,
-                            started_at      TEXT,
-                            finished_at     TEXT,
-                            duration_ms     DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-                            payload_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
-                            result          JSONB NOT NULL DEFAULT '{}'::jsonb,
-                            last_error      TEXT
-                        );
-                        """
-                    )
-                self._pg_tasks_table_ready = True
-            except Exception:
-                # Non-superuser `platform_app_user` uses pre-migrated schema from `001_postgres_rls_and_partitions.sql`
-                self._pg_tasks_table_ready = True
+            async with self._pg_tasks_ddl_lock:
+                if self._pg_tasks_table_unavailable:
+                    return None
+                if not self._pg_tasks_table_ready:
+                    from .adapters.postgres_pgvector import is_pg_privilege_or_readonly_error
+
+                    async with pool.acquire() as conn:
+                        exists = await conn.fetchval(
+                            "SELECT to_regclass('platform_background_tasks') IS NOT NULL"
+                        )
+                        if not exists:
+                            try:
+                                await conn.execute(
+                                    """
+                                    CREATE TABLE IF NOT EXISTS platform_background_tasks (
+                                        task_id         TEXT PRIMARY KEY,
+                                        task_type       TEXT NOT NULL,
+                                        tenant_id       TEXT NOT NULL,
+                                        app_name        TEXT NOT NULL,
+                                        user_id         TEXT NOT NULL DEFAULT 'system',
+                                        status          TEXT NOT NULL,
+                                        attempts        INTEGER NOT NULL DEFAULT 0,
+                                        max_attempts    INTEGER NOT NULL DEFAULT 3,
+                                        created_at      TEXT NOT NULL,
+                                        started_at      TEXT,
+                                        finished_at     TEXT,
+                                        duration_ms     DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                                        payload_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+                                        result          JSONB NOT NULL DEFAULT '{}'::jsonb,
+                                        last_error      TEXT
+                                    );
+                                    ALTER TABLE platform_background_tasks ENABLE ROW LEVEL SECURITY;
+                                    ALTER TABLE platform_background_tasks FORCE ROW LEVEL SECURITY;
+                                    DROP POLICY IF EXISTS bg_tasks_tenant_policy ON platform_background_tasks;
+                                    CREATE POLICY bg_tasks_tenant_policy ON platform_background_tasks
+                                        USING (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*')
+                                        WITH CHECK (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*');
+                                    """
+                                )
+                            except Exception as exc:
+                                if is_pg_privilege_or_readonly_error(exc):
+                                    self._pg_tasks_table_unavailable = True
+                                    logger.warning(
+                                        "Table 'platform_background_tasks' missing and DB role lacks DDL privilege; "
+                                        "run 'adk-memory migrate-db'. Disabling durable PG task audit persistence."
+                                    )
+                                    return None
+                                raise
+                    self._pg_tasks_table_ready = True
         return pool
 
     async def _persist_task_record_pg(self, rec: BackgroundTaskRecord) -> None:
@@ -722,7 +748,8 @@ class BackgroundTaskManager:
                         rec.last_error,
                     )
         except Exception as exc:
-            logger.debug("PostgreSQL background task persistence skipped: %s", exc)
+            self.service.observability.inc("bg_task_pg_persist_error")
+            logger.warning("PostgreSQL background task persistence failed for %s: %s", rec.task_id, exc)
 
     async def _fetch_task_record_pg(self, task_id: str) -> BackgroundTaskRecord | None:
         pool = await self._ensure_pg_tasks_table()

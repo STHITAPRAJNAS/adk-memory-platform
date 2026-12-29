@@ -12,7 +12,7 @@ Every Data-Plane, Control-Plane, Playbook, and Maintenance capability is accessi
 
 | Platform Capability | In-Process Python SDK (`CompositeMemoryService` / `Registrar`) | FastAPI REST (`api.py`) & `RemoteCompositeMemoryService` | MCP Server Tool / Resource (`mcp_server.py`) |
 | :--- | :--- | :--- | :--- |
-| **Health & Governance Inspection** | `service.circuit_breaker`, `registry.resolve_context` | `GET /health`, `GET /healthz`, `GET /v1/apps/{tenant}/{app}` | Tool: `inspect_platform_governance`<br>Resource: `memory://governance/health` |
+| **Health, Readiness & Governance Inspection** | `service.check_readiness`, `service.circuit_breaker`, `registry.resolve_context` | `GET /health`, `GET /healthz`, `GET /readyz`, `GET /v1/apps/{tenant}/{app}` | Tool: `inspect_platform_governance`<br>Resource: `memory://governance/health` |
 | **List / Read Domain Packs** | `registrar._domain_packs` | `GET /v1/domains/packs` | Resource: `memory://domains/packs` |
 | **Register Domain Pack (JSON/Dict)** | `registrar.register_domain_pack(pack)` | `POST /v1/domains/packs` (`/v1/domains/register`) | Tool: `register_domain_pack` |
 | **Steward Review & Refine Domain Pack** | `registrar.review_and_refine_domain_pack(pack)` | `POST /v1/domains/packs/review` | Tool: `register_domain_pack(..., review_with_steward=True)` |
@@ -87,6 +87,10 @@ adk-memory migrate-db --status --dsn postgresql://platform_admin:platform_secret
 | `MEMORY_JWT_ISSUER` / `MEMORY_JWT_AUDIENCE` | Optional strings | Expected `iss` and `aud` JWT claims |
 | `MEMORY_ADMIN_API_KEY` / `MEMORY_AGENT_API_KEY` | Optional API keys | Convenience `PLATFORM_ADMIN` (`tenant_id="*"`) and `AGENT` keys |
 | `MEMORY_API_KEYS_JSON` | JSON map `{key: AuthPrincipal}` | Multi-principal static API-key map with roles & scopes |
+| `MEMORY_API_RATE_LIMIT_RPM` | Optional integer (e.g. `600`) | Enables per-principal API rate limiting (uses Redis atomic counters when Redis is configured) |
+| `MEMORY_RATE_LIMIT_FAIL_CLOSED` | `false` (default) / `true` | When `true`, rejects requests with `429` if Redis rate-limit backend is unreachable instead of falling back to per-pod memory |
+| `MCP_ENABLE_DNS_REBINDING_PROTECTION` | `false` / `true` (auto-enabled if hosts/origins set) | Enables MCP Streamable HTTP `Host` / `Origin` DNS-rebinding protection |
+| `MCP_ALLOWED_HOSTS` / `MCP_ALLOWED_ORIGINS` | Comma-separated allowlists | Allowed `Host` patterns (e.g. `memory.internal:*,127.0.0.1:*`) and `Origin` values for `/mcp/http` |
 | `ENABLE_MAINTENANCE_WORKER` / `ENABLE_AUTO_DREAM` | `false` (default) / `true` | Starts built-in multi-replica-safe (`pg_try_advisory_lock` / Redis `SET NX PX`) Auto-Dreaming & Sleep-Time scheduler |
 | `AUTO_DREAM_INTERVAL_SEC` / `MAINTENANCE_INTERVAL_SEC` | `300` | Interval in seconds between scheduled Auto-Dreaming consolidation runs |
 | `AUTO_DREAM_WRITE_THRESHOLD` | `12` | Wakes Auto-Dreaming reactively as soon as `N` writes accumulate |
@@ -100,14 +104,20 @@ adk-memory migrate-db --status --dsn postgresql://platform_admin:platform_secret
 ### 3.1 Health & Governance Inspection
 
 #### `GET /health` & `GET /healthz`
-Returns platform liveness, circuit-breaker state, and all registered Layer-1 Domain Pack IDs.
+Returns lightweight process liveness, circuit-breaker state, maintenance worker status, and all registered Layer-1 Domain Pack IDs.
 ```json
 {
   "status": "ok",
   "circuit_breaker_state": "CLOSED",
+  "maintenance_worker_running": false,
+  "maintenance_last_stats": null,
   "registered_domain_packs": ["retail_omnichannel@1.0.0", "sre_infra@v1.2"]
 }
 ```
+
+#### `GET /readyz`
+Deep Kubernetes/ECS readiness probe verifying live connectivity concurrently across every configured storage adapter (`PostgreSQL SELECT 1`, `Neo4j RETURN 1`, `Redis PING`, `OpenSearch ping`, `Neptune openCypher`) with per-component latency (`ms`) and sanitized public error details (`backend_unavailable` / `timeout`). Returns HTTP `200` when all active adapters pass and HTTP `503 Service Unavailable` when any backing store is unreachable.
+- **`RemoteCompositeMemoryService` method**: `await client.check_readiness()` (returns structured JSON for both `200` and `503`).
 
 #### `GET /v1/domains/packs`
 Lists all registered `DomainPackSpec` schemas in the platform catalog.
@@ -413,13 +423,14 @@ Our MCP server (`create_mcp_server` in [`mcp_server.py`](../src/agentic_memory_s
 
 ---
 
-### 4.2 All 4 MCP Resources (`resources/list`, `resources/templates/list`, `resources/read`)
+### 4.2 All 5 MCP Resources (`resources/list`, `resources/templates/list`, `resources/read`)
 
 | Resource URI | Name | MIME Type | Description |
 | :--- | :--- | :--- | :--- |
 | `memory://governance/health` | `platform_governance_health` | `application/json` | Live health status, circuit-breaker state, registered Domain Packs, and audit log count |
 | `memory://domains/packs` | `domain_packs_catalog` | `application/json` | Complete catalog of all registered Layer-1 Federated Domain Packs (classes & relations) |
 | `memory://audit/ontology` | `ontology_audit_log` | `application/json` | Immutable provenance trail of all top-down Steward reviews and bottom-up overflow promotions |
+| `memory://tasks/status` | `background_tasks_and_dream_status` | `application/json` | Live worker pool health, pending queue depth, outbox relay status, and last 7-stage Auto-Dreaming report |
 | `memory://apps/{tenant_id}/{app_name}/tbox` | `app_compiled_tbox` | `application/json` | **Dynamic Resource Template**: inspects any tenant/app's compiled `CompiledTBox` and active read/write namespaces |
 
 ---

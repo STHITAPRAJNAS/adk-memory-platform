@@ -64,10 +64,17 @@ class NeptuneOpenCypherAdapter(GraphStoreAdapter):
                 if self.aws_auth_provider is not None
                 else boto3.Session(region_name=self.region)
             )
+            from botocore.config import Config as _BotoConfig
+
             self._clients[ep] = session.client(
                 "neptunedata",
                 region_name=self.region,
                 endpoint_url=endpoint_url,
+                config=_BotoConfig(
+                    connect_timeout=3,
+                    read_timeout=5,
+                    retries={"max_attempts": 1},
+                ),
             )
         return self._clients[ep]
 

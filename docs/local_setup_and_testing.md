@@ -6,7 +6,7 @@ This guide walks through setting up the complete local multi-backend infrastruct
 
 ## 1. Local Docker Infrastructure Setup
 
-The repository includes a ready-to-run [`docker-compose.yml`](../docker-compose.yml) that provisions all 4 production storage engines with healthchecks and automatic PostgreSQL Row-Level Security (RLS) + `pgvector` HNSW initialization ([`docs/sql/001_postgres_rls_and_partitions.sql`](./sql/001_postgres_rls_and_partitions.sql)):
+The repository includes a ready-to-run [`docker-compose.yml`](../docker-compose.yml) that provisions all 4 production storage engines with healthchecks and automatic PostgreSQL Row-Level Security (RLS) + `pgvector` HNSW initialization from the single canonical migrations directory ([`src/agentic_memory_sdk/sql/migrations/`](../src/agentic_memory_sdk/sql/migrations/)):
 
 | Container | Image | Host Port | Credentials / URI | Role in Platform |
 | :--- | :--- | :--- | :--- | :--- |
@@ -28,7 +28,7 @@ docker compose ps
 
 ## 2. Running the Test Suites (Unit + Live Docker Multi-Agent A2A)
 
-### A. Standalone Unit, Wire-Protocol, SQL Migration & Statistical Suite (40 Tests Across 5 Domain Suites, No Docker Required)
+### A. Standalone Unit, Wire-Protocol, SQL Migration & Statistical Suite (41 Tests Across 5 Domain Suites, No Docker Required)
 Tests are organized into 5 focused domain test files (`test_ontology_graph_and_governance.py`, `test_server_mcp_and_security.py`, `test_harmonic_retrieval_and_grpo.py`, `test_sessions_adapters_and_dreaming.py`, and `test_benchmark_stats.py`) covering all ontology formats (JSON, Pydantic, OWL/SHACL `.ttl`, SQL DDL, Apache Ossie YAML), bi-temporal conflict invalidation, point-in-time historical queries (`as_of_iso`), Two-Bucket overflow quarantine, bottom-up schema evolution, PII/Bearer scrubbing, circuit-breaker degradation, GDPR purge, FastAPI + MCP `2026-07-28` co-hosting, Cloud Auth providers, local Amazon Neptune `/opencypher` AWS SigV4 wire verification, SHA-256 checksum-verified SQL migrations (`platform_schema_migrations`), LLM/Embedding adapters (`qwen3:8b` `<think>` JSON parsing), BYOA/RBAC security hardening, Dual-Fidelity Cue-Anchored Representation & Iterative/GRPO Policy Retrieval (`max_hydration_tokens="auto"`, chronological multi-hop bridge `RE_QUERY`, 50-pod parallel session CAS, `FactAwareSemanticCache`), atomic write rollback + single-fetch batch reconciliation, minimal zero-extra base imports (`pydantic` + `httpx` only), and Wilson/McNemar statistical helpers:
 
 ```bash

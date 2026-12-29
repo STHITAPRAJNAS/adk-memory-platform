@@ -12,7 +12,7 @@ This guide distills architectural patterns, operational guardrails, and tuning r
 | :--- | :--- | :--- |
 | **1. Direct In-Process SDK** (`CompositeMemoryService`) | Single-service Python/ADK apps, batch ingestion workers, and latency-critical monoliths | Zero extra HTTP hop between the agent process and your database adapters (`Postgres`, `Neo4j`, `Redis`). |
 | **2. Co-Hosted FastAPI + `RemoteCompositeMemoryService`** | Horizontally scaled Kubernetes agent pods (`10–500` replicas) | Agent pods stay stateless and hold **zero DB credentials or heavy DB connection pools**; a central Memory Platform deployment manages DB pools, IAM token rotation, and the transactional outbox worker. |
-| **3. Model Context Protocol (`MCP 2026-07-28` / `2025-11-25`)** | Polyglot agent fleets (Claude Desktop, Cursor, Windsurf, Google ADK `McpToolset`, LangChain, TypeScript/Go agents) | Zero SDK coupling; agents discover all **18 annotated tools**, **4 live `memory://` resources**, and **2 prompts** dynamically over Streamable HTTP (`/mcp/http/`) or `stdio`. |
+| **3. Model Context Protocol (`MCP 2026-07-28` / `2025-11-25`)** | Polyglot agent fleets (Claude Desktop, Cursor, Windsurf, Google ADK `McpToolset`, LangChain, TypeScript/Go agents) | Zero SDK coupling; agents discover all **27 annotated tools** (or 4 compact search-mode tools via `ADK_MCP_TOOL_PROFILE=compact`), **5 live `memory://` resources**, and **2 prompts** dynamically over Streamable HTTP (`/mcp/http/`) or `stdio`. |
 
 > **Best Practice — Hybrid Deployment**: Run `MEMORY_JWT_SECRET=... adk-memory serve-api --host 0.0.0.0 --backend docker` (or plug in your org's IdP/Gateway via `AuthPolicyConfig(custom_request_authenticator=...)`) as a central Kubernetes Service. Python/ADK agents can attach `RemoteCompositeMemoryService` to `Runner(memory_service=...)`, while external MCP agents connect to `http://memory-platform:8095/mcp/http/` on the **exact same pod**.
 
@@ -32,7 +32,7 @@ Because every storage port (`RegistryStoreAdapter`, `EpisodicAndSeedStoreAdapter
 
 ### Database Indexing & Connection Pool Checklist
 1. **PostgreSQL (`pgvector` + GIN + Fail-Closed RLS)**:
-   - Apply [`docs/sql/001_postgres_rls_and_partitions.sql`](./sql/001_postgres_rls_and_partitions.sql) (via `adk-memory init-db` or `adk-memory migrate-db` as `platform_admin`) so `episodic_memories`, `harmonic_cue_anchors`, `graph_seed_index`, `memory_revisions`, and `working_memory_blocks` have HNSW/GIN indexes and fail-closed RLS policies, and connect runtime pods as non-superuser `platform_app_user` (`NOBYPASSRLS`).
+   - Apply the canonical versioned migrations in [`src/agentic_memory_sdk/sql/migrations/`](../src/agentic_memory_sdk/sql/migrations/) (via `adk-memory init-db` or `adk-memory migrate-db` as `platform_admin`) so `episodic_memories`, `harmonic_cue_anchors`, `graph_seed_index`, `memory_revisions`, `working_memory_blocks`, `platform_agent_sessions`, and `platform_background_tasks` have HNSW/GIN indexes and fail-closed RLS policies, and connect runtime pods as non-superuser `platform_app_user` (`NOBYPASSRLS`).
    - Keep `ADK_EMBEDDING_DIM` consistent across your embedding model and DDL (e.g., `1536` for `text-embedding-3-small` / Titan v2, or `768` for `text-embedding-004`).
 2. **Neo4j / Amazon Neptune**:
    - `Neo4jGraphAdapter.initialize()` automatically creates the composite index `CREATE INDEX entity_tenant_vid IF NOT EXISTS FOR (e:Entity) ON (e.tenant_id, e.vertex_id)`. Ensure this index is online before running bulk backfills so batched `UNWIND $edges` merges execute in `<15ms`.
@@ -158,4 +158,4 @@ Either enable the **built-in multi-replica-safe Sleep-Time Maintenance Worker** 
 - [ ] **Database Indexes Online**: PostgreSQL `pgvector` HNSW + BM25 GIN indexes and Neo4j `:Entity(tenant_id, vertex_id)` composite index created.
 - [ ] **Outbox Worker Enabled**: `enable_outbox_worker=True` on `create_memory_platform_app` (or `await service.start_outbox_worker()`) so transient graph spikes drain asynchronously.
 - [ ] **Maintenance Job Scheduled**: `run_memory_maintenance()` scheduled every 5–15 minutes to drain `SLEEP_TIME` episodes, compact raw sessions, prune low-confidence overflow, and synthesize `[Dossier: ...]` entity summaries.
-- [ ] **Health & Governance Monitored**: Kubernetes liveness/readiness probes pointed at `GET /healthz` (monitoring `circuit_breaker_state == "CLOSED"`) or MCP `memory://governance/health`.
+- [ ] **Health & Readiness Monitored**: Kubernetes liveness probes pointed at `GET /healthz`, readiness probes pointed at `GET /readyz` (verifying live Postgres/Neo4j/Redis/OpenSearch/Neptune connectivity), and MCP governance monitored via `memory://governance/health`.

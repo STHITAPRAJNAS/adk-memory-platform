@@ -17,10 +17,14 @@ from enum import Enum
 import hashlib
 import hmac
 import json
+import logging
+import re
 import time
 from typing import Any, Awaitable, Callable, Mapping
 
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
 
 MIN_JWT_SECRET_BYTES = 32
 
@@ -171,7 +175,8 @@ class AuthPolicyConfig:
     jwt_audience: str | None = None
     enforce_tenant_isolation: bool = True
     api_rate_limit_rpm: int | None = None
-    public_paths: tuple[str, ...] = ("/health", "/healthz", "/docs", "/openapi.json", "/redoc", "/ui")
+    rate_limit_fail_closed: bool = False
+    public_paths: tuple[str, ...] = ("/health", "/healthz", "/readyz", "/docs", "/openapi.json", "/redoc", "/ui")
     custom_token_verifier: Callable[[str], Awaitable[AuthPrincipal | None]] | None = None
     custom_request_authenticator: Callable[[Mapping[str, str]], Awaitable[AuthPrincipal | None]] | None = None
 
@@ -293,12 +298,35 @@ class AuthPolicyConfig:
         else:
             enabled = bool(jwt_secret or api_keys)
 
+        raw_fail_closed = os.getenv("MEMORY_RATE_LIMIT_FAIL_CLOSED")
+        rate_limit_fail_closed = (
+            raw_fail_closed.strip().lower() in ("1", "true", "yes")
+            if raw_fail_closed is not None
+            else False
+        )
+        raw_rpm = os.getenv("MEMORY_API_RATE_LIMIT_RPM")
+        api_rate_limit_rpm: int | None = None
+        if raw_rpm is not None and raw_rpm.strip():
+            try:
+                parsed_rpm = int(raw_rpm.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"MEMORY_API_RATE_LIMIT_RPM must be a positive integer, got {raw_rpm!r}"
+                ) from exc
+            if parsed_rpm <= 0:
+                raise ValueError(
+                    f"MEMORY_API_RATE_LIMIT_RPM must be > 0, got {parsed_rpm}"
+                )
+            api_rate_limit_rpm = parsed_rpm
+
         return cls(
             enabled=enabled,
             api_keys=api_keys,
             jwt_secret=jwt_secret,
             jwt_issuer=jwt_issuer,
             jwt_audience=jwt_audience,
+            api_rate_limit_rpm=api_rate_limit_rpm,
+            rate_limit_fail_closed=rate_limit_fail_closed,
         )
 
     @staticmethod
@@ -473,11 +501,19 @@ class ApiRateLimiter:
         window_sec: float = 60.0,
         max_keys: int = 10_000,
         redis_client: Any = None,
+        redis_client_getter: Callable[[], Awaitable[Any]] | None = None,
+        observability: "MemoryObservability | None" = None,
+        fail_closed_on_redis_error: bool = False,
     ):
         self.default_rpm = default_rpm
         self.window_sec = window_sec
         self.max_keys = max_keys
         self.redis_client = redis_client
+        self.redis_client_getter = redis_client_getter
+        self.observability = observability
+        self.fail_closed_on_redis_error = fail_closed_on_redis_error
+        self.redis_fallback_count: int = 0
+        self._last_redis_warn_ts: float = 0.0
         self._hits: dict[str, deque[float]] = {}
 
     def _prune_stale_keys(self, now: float) -> None:
@@ -510,21 +546,61 @@ class ApiRateLimiter:
         q.append(now)
         return True
 
+    _LUA_FIXED_WINDOW_INCR = (
+        "local c = redis.call('INCR', KEYS[1]); "
+        "if c == 1 or redis.call('TTL', KEYS[1]) == -1 then "
+        "redis.call('EXPIRE', KEYS[1], ARGV[1]); "
+        "end; "
+        "return c"
+    )
+
     async def async_check_and_record(self, key: str, max_rpm: int | None = None) -> bool:
-        """Uses Redis fixed-window atomic counter when `redis_client` is available, else bounded in-memory."""
+        """Uses atomic Redis Lua fixed-window counter when Redis is configured, with telemetry & configurable fail-closed behavior."""
         limit = max_rpm if max_rpm is not None else self.default_rpm
-        if self.redis_client is not None:
+        client = self.redis_client
+        if client is None and self.redis_client_getter is not None:
+            try:
+                client = await self.redis_client_getter()
+            except Exception as exc:
+                self._record_redis_error(exc)
+                if self.fail_closed_on_redis_error:
+                    return False
+                return self.check_and_record(key, max_rpm=limit)
+
+        if client is not None:
             try:
                 bucket = int(time.time() // max(1.0, self.window_sec))
                 rkey = f"adk_mem:rl:{key}:{bucket}"
-                count = await self.redis_client.incr(rkey)
-                if count == 1:
-                    await self.redis_client.expire(rkey, int(self.window_sec) + 2)
+                ttl_sec = int(self.window_sec) + 2
+                if hasattr(client, "eval"):
+                    count = await client.eval(
+                        self._LUA_FIXED_WINDOW_INCR, 1, rkey, ttl_sec
+                    )
+                else:
+                    count = await client.incr(rkey)
+                    if count == 1:
+                        await client.expire(rkey, ttl_sec)
                 return int(count) <= limit
-            except Exception:
-                # Fail open to local bounded limiter if Redis is transiently unreachable
-                pass
+            except Exception as exc:
+                self._record_redis_error(exc)
+                if self.fail_closed_on_redis_error:
+                    return False
         return self.check_and_record(key, max_rpm=limit)
+
+    def _record_redis_error(self, exc: BaseException) -> None:
+        self.redis_fallback_count += 1
+        if self.observability is not None:
+            self.observability.inc("rate_limiter_redis_fallback")
+        now_mono = time.monotonic()
+        if (now_mono - self._last_redis_warn_ts) >= 30.0:
+            self._last_redis_warn_ts = now_mono
+            mode = "FAIL-CLOSED (rejecting 429)" if self.fail_closed_on_redis_error else "FAIL-OPEN (per-pod memory fallback)"
+            logger.warning(
+                "ApiRateLimiter Redis error (%s, total_fallbacks=%d): %s",
+                mode,
+                self.redis_fallback_count,
+                exc,
+            )
 
 
 class MemoryObservability:
@@ -576,16 +652,41 @@ class MemoryObservability:
             "latencies": latency_summary,
         }
 
+    @staticmethod
+    def _sanitize_metric_token(raw: str) -> str:
+        cleaned = re.sub(r"[^a-zA-Z0-9_]", "_", raw.strip()) or "unnamed"
+        if cleaned[0].isdigit():
+            cleaned = f"_{cleaned}"
+        return cleaned
+
     def to_prometheus_text(self) -> str:
         lines: list[str] = []
-        for k, v in sorted(self.counters.items()):
-            safe_k = f"adk_memory_{k.replace('-', '_').replace('.', '_')}_total"
+        merged_counters: dict[str, int] = defaultdict(int)
+        for k, v in self.counters.items():
+            safe_k = f"adk_memory_{self._sanitize_metric_token(k)}_total"
+            merged_counters[safe_k] += int(v)
+        for safe_k in sorted(merged_counters):
             lines.append(f"# TYPE {safe_k} counter")
-            lines.append(f"{safe_k} {v}")
-        for op, vals in sorted(self.latencies_ms.items()):
+            lines.append(f"{safe_k} {merged_counters[safe_k]}")
+
+        merged_latencies: dict[str, list[float]] = defaultdict(list)
+        for op, vals in self.latencies_ms.items():
             if not vals:
                 continue
-            safe_op = f"adk_memory_{op.replace('-', '_').replace('.', '_')}_avg_ms"
-            lines.append(f"# TYPE {safe_op} gauge")
-            lines.append(f"{safe_op} {round(sum(vals) / len(vals), 2)}")
+            base = f"adk_memory_{self._sanitize_metric_token(op)}"
+            merged_latencies[base].extend(vals)
+
+        for base in sorted(merged_latencies):
+            s = sorted(merged_latencies[base])
+            n = len(s)
+            metrics = (
+                (f"{base}_count", "gauge", float(n)),
+                (f"{base}_avg_ms", "gauge", round(sum(s) / n, 2)),
+                (f"{base}_p50_ms", "gauge", s[int(0.50 * (n - 1))]),
+                (f"{base}_p95_ms", "gauge", s[int(0.95 * (n - 1))]),
+                (f"{base}_max_ms", "gauge", s[-1]),
+            )
+            for m_name, m_type, m_val in metrics:
+                lines.append(f"# TYPE {m_name} {m_type}")
+                lines.append(f"{m_name} {m_val}")
         return "\n".join(lines) + "\n"

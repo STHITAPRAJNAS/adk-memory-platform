@@ -146,6 +146,21 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         """Inspects active storage adapters per layer, workers, and registered domain packs (`GET /v1/platform/topology`)."""
         return await self._request("GET", "/v1/platform/topology")
 
+    async def check_readiness(self) -> dict[str, Any]:
+        """Probes live backend readiness via `GET /readyz` (returns structured JSON for both HTTP 200 and 503)."""
+        if self._external_client is not None:
+            resp = await self._external_client.request(
+                "GET", f"{self.base_url}/readyz", headers=self._headers()
+            )
+        else:
+            async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+                resp = await client.request(
+                    "GET", f"{self.base_url}/readyz", headers=self._headers()
+                )
+        if resp.status_code not in (200, 503):
+            resp.raise_for_status()
+        return resp.json()
+
     async def list_registered_apps(self, tenant_id: str | None = None) -> dict[str, Any]:
         """Lists onboarded agent applications visible to the caller (`GET /v1/apps`)."""
         qs = f"?tenant_id={tenant_id}" if tenant_id else ""

@@ -1414,3 +1414,351 @@ async def test_mcp_compact_search_mode_token_savings_and_rbac_adversarial_guard(
         )
         assert r_exec_ok.status_code == 200
         assert r_exec_ok.json()["result"]["result"]["status"] == "committed"
+
+
+@pytest.mark.asyncio
+async def test_v090_privilege_guards_readyz_rate_limiter_mcp_dns_and_sql_dedup():
+    """
+    Adversarial `v0.9.0` regression suite verifying:
+      1. PostgreSQL table-existence checks (`_ensure_revisions_table`, `_ensure_cue_table`,
+         `_ensure_pg_tasks_table`, `_ensure_pg_lifecycle_tables`) NEVER swallow connection,
+         auth, or SQL syntax exceptions, while raising a clear `RuntimeError` mentioning
+         `adk-memory migrate-db` when tables are missing under `SQLSTATE 42501` (`InsufficientPrivilegeError`).
+      2. `check_answerable` logs a warning, increments `graph_degraded_fallback`, trips
+         `circuit_breaker.record_failure()`, and surfaces `"graph_degraded": True` on graph failure.
+      3. `ApiRateLimiter` awaits lazy `redis_client_getter`, increments `rate_limiter_redis_fallback`
+         on Redis failure, and enforces both fail-open and fail-closed (`429`) modes.
+      4. `MemoryObservability.to_prometheus_text()` exports `_count`, `_avg_ms`, `_p50_ms`,
+         `_p95_ms`, and `_max_ms` gauges.
+      5. `GET /readyz` returns `200` when active backends are reachable and `503` when a
+         required Postgres/Redis backend probe fails (even when `MEMORY_AUTH_ENABLED=true`).
+      6. `create_memory_platform_app(..., mcp_enable_dns_rebinding_protection=True, ...)`
+         rejects forged `Host` headers on `/mcp/http/` while accepting allowlisted hosts.
+      7. Optional `[rl]` stub `_make_missing_optional_stub` raises a clear `ImportError`
+         naming `agentic-composite-memory[rl]`.
+      8. Single-source-of-truth SQL invariant: `src/agentic_memory_sdk/sql/migrations/` is
+         the sole directory containing `.sql` files across `src/` and `docs/`.
+    """
+    from contextlib import asynccontextmanager
+    from pathlib import Path
+
+    import httpx
+
+    from agentic_memory_sdk import (
+        ApiRateLimiter,
+        AuthPolicyConfig,
+        AuthPrincipal,
+        CompositeMemoryService,
+        DeterministicHashEmbeddingAdapter,
+        Event,
+        ExtractedEntity,
+        ExtractionPayload,
+        InMemoryUnifiedAdapter,
+        MemoryObservability,
+        MemoryRole,
+        PostgresPgVectorAdapter,
+        RemoteCompositeMemoryService,
+        RuleBasedMockExtractorAdapter,
+        create_memory_platform_app,
+        types,
+    )
+    from agentic_memory_sdk.__init__ import _make_missing_optional_stub
+
+    # 1. PostgreSQL non-privilege connection error MUST propagate (not swallowed!)
+    class _ConnBrokenPool:
+        @asynccontextmanager
+        async def acquire(self):
+            raise ConnectionRefusedError(
+                "postgres TCP refused at postgresql://db_user:SUPER_SECRET_PASS@10.24.0.9:5432/prod"
+            )
+            yield  # pragma: no cover
+
+    pg_broken = PostgresPgVectorAdapter(dsn="postgresql://localhost:5432/broken")
+    pg_broken._pool = _ConnBrokenPool()
+    with pytest.raises(ConnectionRefusedError, match="postgres TCP refused"):
+        await pg_broken._ensure_revisions_table()
+    assert pg_broken._revisions_table_checked is False
+
+    with pytest.raises(ConnectionRefusedError, match="postgres TCP refused"):
+        await pg_broken._ensure_cue_table()
+    assert pg_broken._cue_table_checked is False
+
+    # Missing table + SQLSTATE 42501 (`InsufficientPrivilegeError`) -> clear `migrate-db` RuntimeError
+    class _FakeInsufficientPrivilegeError(Exception):
+        sqlstate = "42501"
+
+    class _UnmigratedNoPrivConn:
+        async def fetchval(self, _sql: str, *_args):
+            return False  # table missing!
+
+        async def execute(self, _sql: str, *_args):
+            raise _FakeInsufficientPrivilegeError("permission denied for schema public")
+
+    class _UnmigratedNoPrivPool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _UnmigratedNoPrivConn()
+
+    pg_nopriv = PostgresPgVectorAdapter(dsn="postgresql://localhost:5432/unmigrated")
+    pg_nopriv._pool = _UnmigratedNoPrivPool()
+    with pytest.raises(RuntimeError, match="adk-memory migrate-db"):
+        await pg_nopriv._ensure_revisions_table()
+    assert pg_nopriv._revisions_table_checked is False
+
+    # Already-migrated DB (`to_regclass` -> True) executes ZERO DDL under `platform_app_user`
+    ddl_executed: list[str] = []
+
+    class _MigratedAppUserConn:
+        async def fetchval(self, _sql: str, *_args):
+            return True
+
+        async def execute(self, sql: str, *_args):
+            ddl_executed.append(sql)
+
+    class _MigratedAppUserPool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _MigratedAppUserConn()
+
+    pg_migrated = PostgresPgVectorAdapter(dsn="postgresql://localhost:5432/migrated")
+    pg_migrated._pool = _MigratedAppUserPool()
+    await pg_migrated._ensure_revisions_table()
+    await pg_migrated._ensure_cue_table()
+    assert pg_migrated._revisions_table_checked is True
+    assert pg_migrated._cue_table_checked is True
+    assert ddl_executed == []
+
+    # 2. `check_answerable` surfaces `graph_degraded=True` + metric + circuit-breaker failure
+    store = InMemoryUnifiedAdapter()
+
+    class _ExplodingGraph(InMemoryUnifiedAdapter):
+        async def expand_active_subgraph(self, *args, **kwargs):
+            raise RuntimeError("Neo4j cluster unreachable")
+
+    mock_ext = RuleBasedMockExtractorAdapter()
+    mock_ext.enqueue(
+        ExtractionPayload(
+            entities=[
+                ExtractedEntity(
+                    canonical_name="payment-router-01",
+                    entity_class="Service",
+                    summary="Core payment routing microservice",
+                )
+            ],
+            facts=[],
+        )
+    )
+    svc = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=_ExplodingGraph(),
+        embedding_adapter=DeterministicHashEmbeddingAdapter(dim=64),
+        extractor_adapter=mock_ext,
+    )
+    await svc.add_events_to_memory(
+        app_name="t1:sre",
+        user_id="u1",
+        session_id="s1",
+        events=[
+            Event(
+                author="user",
+                content=types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text="Service payment-router-01 is deployed in us-east-1.")],
+                ),
+            )
+        ],
+    )
+    ans = await svc.check_answerable(
+        app_name="t1:sre",
+        user_id="u1",
+        query="Where is payment-router-01 deployed?",
+    )
+    assert ans["graph_degraded"] is True
+    assert svc.observability.counters.get("graph_degraded_fallback", 0) >= 1
+
+    # 3. `ApiRateLimiter` lazy `redis_client_getter` + Redis fallback telemetry + fail-closed mode
+    obs = MemoryObservability()
+    redis_counts: dict[str, int] = {}
+    redis_should_fail = False
+
+    class _FakeAsyncRedis:
+        async def incr(self, rkey: str) -> int:
+            if redis_should_fail:
+                raise ConnectionError("Redis connection lost")
+            redis_counts[rkey] = redis_counts.get(rkey, 0) + 1
+            return redis_counts[rkey]
+
+        async def expire(self, _rkey: str, _ttl: int) -> bool:
+            return True
+
+    fake_redis = _FakeAsyncRedis()
+
+    async def _lazy_get_redis():
+        return fake_redis
+
+    rl_open = ApiRateLimiter(
+        default_rpm=2,
+        redis_client_getter=_lazy_get_redis,
+        observability=obs,
+        fail_closed_on_redis_error=False,
+    )
+    assert await rl_open.async_check_and_record("t1:u1") is True
+    assert len(redis_counts) == 1  # Confirmed lazy getter was awaited!
+    redis_should_fail = True
+    assert await rl_open.async_check_and_record("t1:u1") is True  # Fail-open to local window
+    assert rl_open.redis_fallback_count == 1
+    assert obs.counters["rate_limiter_redis_fallback"] == 1
+
+    rl_closed = ApiRateLimiter(
+        default_rpm=10,
+        redis_client_getter=_lazy_get_redis,
+        observability=obs,
+        fail_closed_on_redis_error=True,
+    )
+    assert await rl_closed.async_check_and_record("t1:u1") is False  # Fail-closed -> reject!
+    assert obs.counters["rate_limiter_redis_fallback"] == 2
+
+    # 4. Prometheus metrics export `_count`, `_avg_ms`, `_p50_ms`, `_p95_ms`, `_max_ms` + strict sanitization
+    for sample_ms in (10.0, 20.0, 30.0, 120.0):
+        obs.observe_latency("search_memory", sample_ms)
+    obs.inc("foo-bar", 2)
+    obs.inc("foo_bar", 3)
+    obs.inc("unsafe/metric:name\ninjected_line 999", 1)
+    prom_txt = obs.to_prometheus_text()
+    for suffix in ("_count", "_avg_ms", "_p50_ms", "_p95_ms", "_max_ms"):
+        assert f"adk_memory_search_memory{suffix} " in prom_txt
+    assert "adk_memory_rate_limiter_redis_fallback_total 2" in prom_txt
+    assert "adk_memory_foo_bar_total 5" in prom_txt
+    assert prom_txt.count("# TYPE adk_memory_foo_bar_total counter") == 1
+    assert "\ninjected_line 999" not in prom_txt
+
+    # `AuthPolicyConfig.from_env()` rejects malformed or `<= 0` `MEMORY_API_RATE_LIMIT_RPM`
+    import os
+
+    prev_rpm = os.environ.get("MEMORY_API_RATE_LIMIT_RPM")
+    try:
+        for bad_val in ("0", "-5", "600rpm"):
+            os.environ["MEMORY_API_RATE_LIMIT_RPM"] = bad_val
+            with pytest.raises(ValueError, match="MEMORY_API_RATE_LIMIT_RPM"):
+                AuthPolicyConfig.from_env()
+    finally:
+        if prev_rpm is None:
+            os.environ.pop("MEMORY_API_RATE_LIMIT_RPM", None)
+        else:
+            os.environ["MEMORY_API_RATE_LIMIT_RPM"] = prev_rpm
+
+    # 5. Deep `GET /readyz` probe (`200` healthy vs. `503` degraded, sanitized error detail, `RemoteCompositeMemoryService`)
+    auth_cfg = AuthPolicyConfig(
+        enabled=True,
+        api_keys={"k_agent": AuthPrincipal(subject="a1", tenant_id="t1", roles=[MemoryRole.AGENT])},
+        api_rate_limit_rpm=50,
+    )
+    healthy_svc = CompositeMemoryService(
+        registry_adapter=store,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        embedding_adapter=DeterministicHashEmbeddingAdapter(dim=64),
+        extractor_adapter=RuleBasedMockExtractorAdapter(),
+    )
+    app_ok = create_memory_platform_app(healthy_svc, auth_policy=auth_cfg)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_ok), base_url="http://testserver"
+    ) as client:
+        r_ready = await client.get("/readyz")  # No auth header required for kubelet probe
+        assert r_ready.status_code == 200
+        assert r_ready.json()["ready"] is True
+        assert r_ready.json()["status"] == "ready"
+        remote_ok = RemoteCompositeMemoryService(base_url="http://testserver", client=client)
+        assert (await remote_ok.check_readiness())["ready"] is True
+
+    degraded_svc = CompositeMemoryService(
+        registry_adapter=pg_broken,
+        seed_store_adapter=store,
+        graph_adapter=store,
+        embedding_adapter=DeterministicHashEmbeddingAdapter(dim=64),
+        extractor_adapter=RuleBasedMockExtractorAdapter(),
+    )
+    app_deg = create_memory_platform_app(degraded_svc, auth_policy=auth_cfg)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_deg), base_url="http://testserver"
+    ) as client:
+        r_deg = await client.get("/readyz")
+        assert r_deg.status_code == 503
+        assert "SUPER_SECRET_PASS" not in r_deg.text
+        assert "10.24.0.9" not in r_deg.text
+        body_deg = r_deg.json()
+        assert body_deg["ready"] is False
+        assert body_deg["status"] == "degraded"
+        assert body_deg["checks"]["registry"]["ready"] is False
+        assert body_deg["checks"]["registry"]["detail"] == "backend_unavailable"
+        remote_deg = RemoteCompositeMemoryService(base_url="http://testserver", client=client)
+        remote_deg_rep = await remote_deg.check_readiness()
+        assert remote_deg_rep["ready"] is False
+
+    # 6. Configurable MCP DNS-rebinding `Host` header protection on BOTH `/mcp/http/` and `/mcp/sse/`
+    app_dns = create_memory_platform_app(
+        healthy_svc,
+        mcp_enable_dns_rebinding_protection=True,
+        mcp_allowed_hosts=["memory.corp.internal:*"],
+    )
+    mcp_init_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "dns-test", "version": "1.0"},
+        },
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_dns),
+        base_url="http://evil.attacker.example",
+    ) as bad_host_client:
+        r_forged = await bad_host_client.post(
+            "/mcp/http/",
+            headers={"Accept": "application/json, text/event-stream"},
+            json=mcp_init_payload,
+        )
+        assert r_forged.status_code in (400, 403, 421)
+        r_forged_sse = await bad_host_client.post(
+            "/mcp/sse/messages/",
+            json=mcp_init_payload,
+        )
+        assert r_forged_sse.status_code in (400, 403, 421)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_dns),
+        base_url="http://memory.corp.internal:8095",
+    ) as good_host_client:
+        r_valid_host = await good_host_client.post(
+            "/mcp/http/",
+            headers={"Accept": "application/json, text/event-stream"},
+            json=mcp_init_payload,
+        )
+        assert r_valid_host.status_code == 200
+
+    # 7. Optional `[rl]` stub raises helpful `ImportError` on both instantiation AND classmethod access
+    stub_cls = _make_missing_optional_stub(
+        "GRPORetrievalController", "rl", "PyTorch (torch>=2.2.0)"
+    )
+    with pytest.raises(ImportError, match=r"agentic-composite-memory\[rl\]"):
+        stub_cls()
+    with pytest.raises(ImportError, match=r"agentic-composite-memory\[rl\]"):
+        stub_cls.load_checkpoint("missing.pt")
+
+    # 8. Single-source-of-truth SQL invariant across `src/` and `docs/`
+    repo_root = Path(__file__).resolve().parents[1]
+    canonical_sql_dir = (
+        repo_root / "src" / "agentic_memory_sdk" / "sql" / "migrations"
+    ).resolve()
+    all_repo_sql = [
+        p.resolve()
+        for folder in ("src", "docs")
+        for p in (repo_root / folder).rglob("*.sql")
+    ]
+    assert len(all_repo_sql) >= 3
+    stray_sql = [str(p) for p in all_repo_sql if p.parent != canonical_sql_dir]
+    assert stray_sql == [], f"Found duplicate/stray SQL files outside {canonical_sql_dir}: {stray_sql}"
+

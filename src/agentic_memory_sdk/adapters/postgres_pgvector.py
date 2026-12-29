@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import re
 from contextlib import asynccontextmanager
 from typing import Any, Sequence
 
@@ -15,6 +18,21 @@ from ..models import (
     PlatformTenantContext,
 )
 from ..ports import EpisodicAndSeedStoreAdapter, RegistryStoreAdapter
+
+logger = logging.getLogger(__name__)
+
+
+def is_pg_privilege_or_readonly_error(exc: BaseException) -> bool:
+    """
+    Returns True strictly when PostgreSQL rejects DDL due to insufficient role
+    privileges (`SQLSTATE 42501`) or read-only transaction state (`SQLSTATE 25006`),
+    never matching network, authentication, pool, or syntax failures.
+    """
+    sqlstate = getattr(exc, "sqlstate", None)
+    if sqlstate in ("42501", "25006"):
+        return True
+    cls_name = type(exc).__name__
+    return cls_name in ("InsufficientPrivilegeError", "ReadOnlySQLTransactionError")
 
 
 class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter):
@@ -40,27 +58,32 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         self.auth_provider = auth_provider
         self.tls_config = tls_config
         self._pool = None
+        self._pool_lock = asyncio.Lock()
+        self._ddl_lock = asyncio.Lock()
         self._provisioned_tenants: set[str] = set()
         self._cue_table_checked: bool = False
         self._revisions_table_checked: bool = False
 
     async def _get_pool(self):
-        if self._pool is None:
-            import asyncpg
+        if self._pool is not None:
+            return self._pool
+        async with self._pool_lock:
+            if self._pool is None:
+                import asyncpg
 
-            pool_kwargs: dict = {
-                "min_size": self.min_pool_size,
-                "max_size": self.max_pool_size,
-            }
-            if self.auth_provider is not None:
-                pool_kwargs["user"] = await self.auth_provider.get_username()
-                # asyncpg natively invokes an async callable `password` on every new connection,
-                # enabling zero-downtime AWS IAM / GCP IAM / Azure Entra token rotation!
-                pool_kwargs["password"] = self.auth_provider.get_password
-            if self.tls_config is not None:
-                pool_kwargs["ssl"] = self.tls_config.build_ssl_context()
+                pool_kwargs: dict = {
+                    "min_size": self.min_pool_size,
+                    "max_size": self.max_pool_size,
+                }
+                if self.auth_provider is not None:
+                    pool_kwargs["user"] = await self.auth_provider.get_username()
+                    # asyncpg natively invokes an async callable `password` on every new connection,
+                    # enabling zero-downtime AWS IAM / GCP IAM / Azure Entra token rotation!
+                    pool_kwargs["password"] = self.auth_provider.get_password
+                if self.tls_config is not None:
+                    pool_kwargs["ssl"] = self.tls_config.build_ssl_context()
 
-            self._pool = await asyncpg.create_pool(self.dsn, **pool_kwargs)
+                self._pool = await asyncpg.create_pool(self.dsn, **pool_kwargs)
         return self._pool
 
     async def close(self) -> None:
@@ -216,12 +239,7 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                 entries = []
 
             if not entries:
-                repo_mig = (
-                    Path(__file__).resolve().parents[3]
-                    / "docs"
-                    / "sql"
-                    / "migrations"
-                )
+                repo_mig = Path(__file__).resolve().parents[1] / "sql" / "migrations"
                 if repo_mig.is_dir():
                     for fp in sorted(repo_mig.glob("*.sql")):
                         m = re.match(r"^(\d+)[_-]", fp.name)
@@ -233,10 +251,27 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         if not entries:
             raise FileNotFoundError(
                 "Could not locate numbered PostgreSQL migrations in "
-                "'agentic_memory_sdk.sql.migrations' or 'docs/sql/migrations/'."
+                "'agentic_memory_sdk.sql.migrations'."
             )
         entries.sort(key=lambda t: (int(t[0]), t[1]))
+        seen_versions: dict[str, str] = {}
+        for ver, fname, _sql in entries:
+            if ver in seen_versions:
+                raise ValueError(
+                    f"Duplicate PostgreSQL migration version '{ver}': "
+                    f"'{seen_versions[ver]}' and '{fname}'."
+                )
+            seen_versions[ver] = fname
         return entries
+
+    @staticmethod
+    def _render_migration_sql(raw_sql: str, embedding_dim: int) -> str:
+        dim = int(embedding_dim)
+        if dim <= 0:
+            raise ValueError(f"embedding_dim must be > 0, got {embedding_dim}")
+        if dim == 1536:
+            return raw_sql
+        return re.sub(r"\bvector\(1536\)", f"vector({dim})", raw_sql, flags=re.IGNORECASE)
 
     async def run_migrations(
         self,
@@ -247,7 +282,8 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
     ) -> list[dict[str, Any]]:
         """
         Applies numbered SQL migrations with SHA-256 checksum verification tracked in
-        `platform_schema_migrations`. Fails loudly (`RuntimeError`) if any previously
+        `platform_schema_migrations`, serialized across concurrent pods via
+        `pg_advisory_lock`. Fails loudly (`RuntimeError`) if any previously
         applied migration's checksum has been modified.
         """
         import hashlib
@@ -255,70 +291,90 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         migrations = self.discover_migrations(migrations_dir=migrations_dir)
         pool = await self._get_pool()
         report: list[dict[str, Any]] = []
+        advisory_lock_id = 8492017731
 
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS platform_schema_migrations (
-                    version         TEXT PRIMARY KEY,
-                    filename        TEXT NOT NULL,
-                    checksum_sha256 TEXT NOT NULL,
-                    embedding_dim   INTEGER NOT NULL DEFAULT 1536,
-                    applied_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
-                """
-            )
-            applied_rows = await conn.fetch(
-                "SELECT version, filename, checksum_sha256 FROM platform_schema_migrations ORDER BY version"
-            )
-            applied_by_ver = {str(r["version"]): dict(r) for r in applied_rows}
+            await conn.execute("SELECT pg_advisory_lock($1)", advisory_lock_id)
+            try:
+                await conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS platform_schema_migrations (
+                        version         TEXT PRIMARY KEY,
+                        filename        TEXT NOT NULL,
+                        checksum_sha256 TEXT NOT NULL,
+                        embedding_dim   INTEGER NOT NULL DEFAULT 1536,
+                        applied_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+                applied_rows = await conn.fetch(
+                    "SELECT version, filename, checksum_sha256 FROM platform_schema_migrations ORDER BY version"
+                )
+                applied_by_ver = {str(r["version"]): dict(r) for r in applied_rows}
 
-            for version, filename, raw_sql in migrations:
-                rendered_sql = raw_sql.replace("vector(1536)", f"vector({embedding_dim})")
-                checksum = hashlib.sha256(rendered_sql.encode("utf-8")).hexdigest()
-                existing = applied_by_ver.get(version)
-                if existing is not None:
-                    if str(existing["checksum_sha256"]) != checksum:
-                        raise RuntimeError(
-                            f"PostgreSQL migration checksum mismatch for version '{version}' ({filename}): "
-                            f"database recorded {existing['checksum_sha256']}, disk has {checksum}."
+                for version, filename, raw_sql in migrations:
+                    rendered_sql = self._render_migration_sql(raw_sql, embedding_dim)
+                    checksum = hashlib.sha256(rendered_sql.encode("utf-8")).hexdigest()
+                    existing = applied_by_ver.get(version)
+                    if existing is not None:
+                        if str(existing["checksum_sha256"]) != checksum:
+                            raise RuntimeError(
+                                f"PostgreSQL migration checksum mismatch for version '{version}' ({filename}): "
+                                f"database recorded {existing['checksum_sha256']}, disk has {checksum}."
+                            )
+                        report.append(
+                            {
+                                "version": version,
+                                "filename": filename,
+                                "checksum_sha256": checksum,
+                                "status": "already_applied",
+                            }
+                        )
+                        continue
+
+                    async with conn.transaction():
+                        await conn.execute(rendered_sql)
+                        await conn.execute(
+                            """
+                            INSERT INTO platform_schema_migrations
+                                (version, filename, checksum_sha256, embedding_dim, applied_at)
+                            VALUES ($1, $2, $3, $4, NOW())
+                            """,
+                            version,
+                            filename,
+                            checksum,
+                            int(embedding_dim),
                         )
                     report.append(
                         {
                             "version": version,
                             "filename": filename,
                             "checksum_sha256": checksum,
-                            "status": "already_applied",
+                            "status": "applied",
                         }
                     )
-                    continue
 
-                async with conn.transaction():
-                    await conn.execute(rendered_sql)
-                    await conn.execute(
-                        """
-                        INSERT INTO platform_schema_migrations
-                            (version, filename, checksum_sha256, embedding_dim, applied_at)
-                        VALUES ($1, $2, $3, $4, NOW())
-                        """,
-                        version,
-                        filename,
-                        checksum,
-                        embedding_dim,
-                    )
-                report.append(
-                    {
-                        "version": version,
-                        "filename": filename,
-                        "checksum_sha256": checksum,
-                        "status": "applied",
-                    }
-                )
-
-            if default_tenant != "t1":
                 await conn.execute(
-                    "SELECT provision_tenant_memory_partitions($1)", default_tenant
+                    """
+                    DO $$
+                    BEGIN
+                        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'platform_app_user') THEN
+                            REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON platform_schema_migrations FROM platform_app_user;
+                        END IF;
+                    END
+                    $$;
+                    """
                 )
+
+                if default_tenant != "t1":
+                    await conn.execute(
+                        "SELECT provision_tenant_memory_partitions($1)", default_tenant
+                    )
+            finally:
+                try:
+                    await conn.execute("SELECT pg_advisory_unlock($1)", advisory_lock_id)
+                except Exception:
+                    pass
         return report
 
     async def get_migration_status(
@@ -336,7 +392,7 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         pool = await self._get_pool()
         async with pool.acquire() as conn:
             exists = await conn.fetchval(
-                "SELECT to_regclass('public.platform_schema_migrations') IS NOT NULL"
+                "SELECT to_regclass('platform_schema_migrations') IS NOT NULL"
             )
             applied_by_ver: dict[str, dict[str, Any]] = {}
             if exists:
@@ -347,7 +403,7 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
 
         status_list: list[dict[str, Any]] = []
         for version, filename, raw_sql in migrations:
-            rendered_sql = raw_sql.replace("vector(1536)", f"vector({embedding_dim})")
+            rendered_sql = self._render_migration_sql(raw_sql, embedding_dim)
             checksum = hashlib.sha256(rendered_sql.encode("utf-8")).hexdigest()
             rec = applied_by_ver.get(version)
             if rec is None:
@@ -423,30 +479,47 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
     async def _ensure_revisions_table(self) -> None:
         if self._revisions_table_checked:
             return
-        pool = await self._get_pool()
-        try:
+        async with self._ddl_lock:
+            if self._revisions_table_checked:
+                return
+            pool = await self._get_pool()
             async with pool.acquire() as conn:
-                await conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS memory_revisions (
-                        revision_id      TEXT PRIMARY KEY,
-                        tenant_id        TEXT NOT NULL,
-                        app_name         TEXT NOT NULL,
-                        user_id          TEXT NOT NULL,
-                        memory_id        TEXT NOT NULL,
-                        action           TEXT NOT NULL,
-                        previous_content TEXT,
-                        new_content      TEXT,
-                        reason           TEXT NOT NULL DEFAULT '',
-                        actor            TEXT NOT NULL DEFAULT 'memory_service',
-                        timestamp_iso    TEXT NOT NULL
-                    );
-                    """
+                exists = await conn.fetchval(
+                    "SELECT to_regclass('memory_revisions') IS NOT NULL"
                 )
-        except Exception:
-            # Non-superuser `platform_app_user` uses pre-migrated schema from `init-db`/`migrate-db`
-            pass
-        self._revisions_table_checked = True
+                if not exists:
+                    try:
+                        await conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS memory_revisions (
+                                revision_id      TEXT PRIMARY KEY,
+                                tenant_id        TEXT NOT NULL,
+                                app_name         TEXT NOT NULL,
+                                user_id          TEXT NOT NULL,
+                                memory_id        TEXT NOT NULL,
+                                action           TEXT NOT NULL,
+                                previous_content TEXT,
+                                new_content      TEXT,
+                                reason           TEXT NOT NULL DEFAULT '',
+                                actor            TEXT NOT NULL DEFAULT 'memory_service',
+                                timestamp_iso    TEXT NOT NULL
+                            );
+                            ALTER TABLE memory_revisions ENABLE ROW LEVEL SECURITY;
+                            ALTER TABLE memory_revisions FORCE ROW LEVEL SECURITY;
+                            DROP POLICY IF EXISTS memory_revisions_tenant_policy ON memory_revisions;
+                            CREATE POLICY memory_revisions_tenant_policy ON memory_revisions
+                                USING (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*')
+                                WITH CHECK (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*');
+                            """
+                        )
+                    except Exception as exc:
+                        if is_pg_privilege_or_readonly_error(exc):
+                            raise RuntimeError(
+                                "PostgreSQL table 'memory_revisions' does not exist and the current "
+                                "database role lacks DDL privileges. Run 'adk-memory migrate-db' first."
+                            ) from exc
+                        raise
+            self._revisions_table_checked = True
 
     async def commit_episodes_and_outbox(
         self,
@@ -797,29 +870,54 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
     async def _ensure_cue_table(self) -> None:
         if self._cue_table_checked:
             return
-        pool = await self._get_pool()
-        try:
+        async with self._ddl_lock:
+            if self._cue_table_checked:
+                return
+            pool = await self._get_pool()
             async with pool.acquire() as conn:
-                await conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS harmonic_cue_anchors (
-                        tenant_id          TEXT NOT NULL,
-                        app_name           TEXT NOT NULL,
-                        user_id            TEXT NOT NULL,
-                        cue_id             TEXT NOT NULL,
-                        namespace          TEXT NOT NULL,
-                        cue_text           TEXT NOT NULL,
-                        embedding          vector,
-                        linked_episode_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
-                        updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                        PRIMARY KEY (tenant_id, app_name, user_id, cue_id)
-                    );
-                    """
+                exists = await conn.fetchval(
+                    "SELECT to_regclass('harmonic_cue_anchors') IS NOT NULL"
                 )
-        except Exception:
-            # Non-superuser `platform_app_user` uses pre-migrated schema from `init-db`/`migrate-db`
-            pass
-        self._cue_table_checked = True
+                if not exists:
+                    try:
+                        await conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS harmonic_cue_anchors (
+                                tenant_id          TEXT NOT NULL,
+                                app_name           TEXT NOT NULL,
+                                user_id            TEXT NOT NULL,
+                                cue_id             TEXT NOT NULL,
+                                namespace          TEXT NOT NULL,
+                                cue_text           TEXT NOT NULL,
+                                embedding          vector,
+                                linked_episode_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+                                updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                                PRIMARY KEY (tenant_id, app_name, user_id, cue_id)
+                            );
+                            ALTER TABLE harmonic_cue_anchors ENABLE ROW LEVEL SECURITY;
+                            ALTER TABLE harmonic_cue_anchors FORCE ROW LEVEL SECURITY;
+                            DROP POLICY IF EXISTS harmonic_cues_isolation_policy ON harmonic_cue_anchors;
+                            CREATE POLICY harmonic_cues_isolation_policy ON harmonic_cue_anchors
+                                USING (
+                                    tenant_id = current_setting('app.tenant_id', true)
+                                    AND app_name = current_setting('app.app_name', true)
+                                    AND user_id = current_setting('app.user_id', true)
+                                )
+                                WITH CHECK (
+                                    tenant_id = current_setting('app.tenant_id', true)
+                                    AND app_name = current_setting('app.app_name', true)
+                                    AND user_id = current_setting('app.user_id', true)
+                                );
+                            """
+                        )
+                    except Exception as exc:
+                        if is_pg_privilege_or_readonly_error(exc):
+                            raise RuntimeError(
+                                "PostgreSQL table 'harmonic_cue_anchors' does not exist and the current "
+                                "database role lacks DDL privileges. Run 'adk-memory migrate-db' first."
+                            ) from exc
+                        raise
+            self._cue_table_checked = True
 
     async def search_episodes(
         self,

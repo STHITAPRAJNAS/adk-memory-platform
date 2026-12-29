@@ -2215,15 +2215,16 @@ async def test_tracked_sql_migrations_ordering_idempotency_and_checksum_tamper_g
         RuleBasedMockExtractorAdapter,
     )
 
-    # 1. Verify bundled wheel migrations (`001`, `002`) exist and are ordered
+    # 1. Verify bundled wheel migrations (`001`, `002`, `003`) exist and are ordered
     bundled = PostgresPgVectorAdapter.discover_migrations()
-    assert [v for v, _fn, _sql in bundled] == ["001", "002"]
+    assert [v for v, _fn, _sql in bundled] == ["001", "002", "003"]
     assert "FORCE ROW LEVEL SECURITY" in bundled[1][2]
+    assert "SET search_path = public, pg_temp" in bundled[2][2]
 
-    # 2. Fake asyncpg pool testing ordered execution, idempotency, status, and tamper failure
+    # 2. Fake asyncpg pool testing ordered execution, case-insensitive VECTOR(1536), idempotency, status, and tamper failure
     mig_dir = tmp_path / "migs"
     mig_dir.mkdir()
-    (mig_dir / "001_init.sql").write_text("CREATE TABLE t_a (v vector(1536));", encoding="utf-8")
+    (mig_dir / "001_init.sql").write_text("CREATE TABLE t_a (v VECTOR(1536));", encoding="utf-8")
     (mig_dir / "002_add_sessions.sql").write_text("CREATE TABLE t_b (id TEXT PRIMARY KEY);", encoding="utf-8")
 
     ledger: dict[str, dict[str, object]] = {}
@@ -2244,7 +2245,15 @@ async def test_tracked_sql_migrations_ordering_idempotency_and_checksum_tamper_g
                     "embedding_dim": int(dim),
                     "applied_at": "2026-12-27T00:00:00+00:00",
                 }
-            elif "CREATE TABLE IF NOT EXISTS platform_schema_migrations" not in sql:
+            elif not any(
+                marker in sql
+                for marker in (
+                    "CREATE TABLE IF NOT EXISTS platform_schema_migrations",
+                    "pg_advisory_lock",
+                    "pg_advisory_unlock",
+                    "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON platform_schema_migrations",
+                )
+            ):
                 executed_sql.append(sql.strip())
 
         async def fetch(self, sql: str, *_args):

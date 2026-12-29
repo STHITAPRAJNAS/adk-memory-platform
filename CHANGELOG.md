@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-27
+
+### Added
+- **Deep Kubernetes Readiness Probe (`GET /readyz`, `CompositeMemoryService.check_readiness`, `RemoteCompositeMemoryService.check_readiness`)**:
+  - Actively probes live connectivity concurrently across every configured storage adapter (`PostgreSQL SELECT 1`, `Neo4j RETURN 1`, `Amazon Neptune openCypher`, `OpenSearch ping`, `Redis PING`) with bounded per-adapter timeouts, sanitized public error states (`backend_unavailable` / `timeout`), and latency (`ms`) reporting, returning HTTP `200` when ready and HTTP `503 Service Unavailable` when any backing store is degraded.
+- **Configurable MCP Streamable HTTP & SSE DNS-Rebinding & Host/Origin Protection (`server/api.py`)**:
+  - Added `mcp_enable_dns_rebinding_protection`, `mcp_allowed_hosts`, and `mcp_allowed_origins` on `create_memory_platform_app` (driven by `MCP_ENABLE_DNS_REBINDING_PROTECTION`, `MCP_ALLOWED_HOSTS`, and `MCP_ALLOWED_ORIGINS`) wired consistently across both `/mcp/http` and `/mcp/sse`.
+- **Expanded Prometheus Latency Percentiles (`_count`, `_avg_ms`, `_p50_ms`, `_p95_ms`, `_max_ms`) & Atomic Lua Rate-Limiter Telemetry (`security.py`)**:
+  - Upgraded `MemoryObservability.to_prometheus_text()` with strict metric-name sanitization and `count`/`avg`/`p50`/`p95`/`max` gauges per operation, and upgraded `ApiRateLimiter` to atomic Redis Lua `EVAL` (`INCR` + `EXPIRE`), collision-free principal keys, `rate_limiter_redis_fallback` telemetry, `MEMORY_RATE_LIMIT_FAIL_CLOSED`, and validated `MEMORY_API_RATE_LIMIT_RPM`.
+- **PostgreSQL Security Hardening Migration `003` (`sql/migrations/003_security_hardening_and_rls_fixes.sql`)**:
+  - Hardens `provision_tenant_memory_partitions(TEXT)` (`SECURITY DEFINER SET search_path = public, pg_temp` + case-sensitive tenant partition suffixes), enforces `user_id` isolation in `episodic_isolation_policy` `WITH CHECK`, serializes `run_migrations` via `pg_advisory_lock`, fixes case-insensitive `VECTOR(1536)` dimension substitution, and revokes `platform_app_user` write privileges on `platform_schema_migrations`.
+- **Canonical Benchmark Results Index (`benchmarks/results/README.md`)**:
+  - Added an explicit directory index distinguishing canonical published frozen-hash benchmark runs from historical exploratory ablation directories.
+
+### Changed
+- **Single-Source-of-Truth SQL Migrations (`src/agentic_memory_sdk/sql/migrations/`)**:
+  - Consolidated all duplicate `.sql` schema copies into `src/agentic_memory_sdk/sql/migrations/` (mounted directly by `docker-compose.yml` and enforced by a repository invariant test) and added [`docs/sql/README.md`](https://github.com/sthitaprajnas/adk-memory-platform/blob/main/docs/sql/README.md).
+- **Clear Optional `[rl]` Dependency `ImportError` Proxies (`__init__.py`, `service.py`)**:
+  - Replaced `GRPO* = None` fallbacks when `torch` is absent with metaclass-backed `ImportError` stubs (covering instantiation, classmethods, and `retrieval_strategy="grpo_policy"`) instructing callers to install `agentic-composite-memory[rl]`.
+
+### Fixed
+- **Eliminated Non-Privilege Exception Masking in PostgreSQL Table Checks (`postgres_pgvector.py`, `background_tasks.py`, `service_sessions.py`)**:
+  - Replaced broad `except Exception: pass` around DDL checks with zero-DDL `SELECT to_regclass(...) IS NOT NULL` checks (0 failed DDL queries on migrated `platform_app_user` pods) and strict `SQLSTATE 42501/25006` (`is_pg_privilege_or_readonly_error`) detection that raises a clear `RuntimeError` pointing to `adk-memory migrate-db` when unmigrated while letting real connection, auth, and SQL errors propagate immediately.
+- **Lazy Redis Resolution in `ApiRateLimiter` & Observable Graph Degradation in `check_answerable` (`server/api.py`, `service_governance.py`)**:
+  - Fixed `create_memory_platform_app` reading lazy `_redis = None` at startup by wiring `redis_client_getter` (`await _get_redis()`) into `ApiRateLimiter`, and updated `check_answerable` to log warnings, record `circuit_breaker.record_failure()`, increment `graph_degraded_fallback`, and return `"graph_degraded": True` when graph traversal fails.
+
 ## [0.8.1] - 2026-12-27
 
 ### Added

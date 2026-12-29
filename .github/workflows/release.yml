@@ -9,6 +9,9 @@ permissions:
   contents: write
   id-token: write  # for PyPI trusted publishing
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
 jobs:
   verify:
     name: Verify Lint & Unit Tests Gate
@@ -109,6 +112,11 @@ jobs:
           pattern = rf"## \[{re.escape(version)}\].*?(?=\n## \[|\Z)"
           m = re.search(pattern, text, re.DOTALL)
           body = m.group(0).strip() if m else f"Release {version}"
+          body = re.sub(
+              r"\]\(\./([^)]+)\)",
+              r"](https://github.com/sthitaprajnas/adk-memory-platform/blob/main/\1)",
+              body,
+          )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write("body<<CHANGELOG_EOF\n")
               f.write(body + "\n")

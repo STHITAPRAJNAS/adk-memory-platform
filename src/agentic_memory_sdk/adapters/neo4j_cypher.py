@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -34,36 +35,42 @@ class Neo4jGraphAdapter(NeptuneOpenCypherAdapter):
         self.bearer_token = bearer_token
         self.tls_config = tls_config
         self._driver: Any = None
+        self._driver_lock = asyncio.Lock()
         self._indexes_ensured: bool = False
 
     async def close(self) -> None:
-        if self._driver is not None:
-            await self._driver.close()
-            self._driver = None
-            self._indexes_ensured = False
+        async with self._driver_lock:
+            if self._driver is not None:
+                await self._driver.close()
+                self._driver = None
+                self._indexes_ensured = False
 
     async def _run_cypher(
         self, tenant_id: str, query: str, params: dict[str, Any]
     ) -> list[dict[str, Any]]:
         if self._driver is None:
-            import neo4j
-            from neo4j import AsyncGraphDatabase
+            async with self._driver_lock:
+                if self._driver is None:
+                    import neo4j
+                    from neo4j import AsyncGraphDatabase
 
-            resolved_auth: Any = self.auth
-            if self.auth_provider is not None:
-                user, pwd = await self.auth_provider.get_credentials()
-                resolved_auth = (user, pwd)
-            elif self.bearer_token is not None:
-                resolved_auth = neo4j.bearer_auth(self.bearer_token)
+                    resolved_auth: Any = self.auth
+                    if self.auth_provider is not None:
+                        user, pwd = await self.auth_provider.get_credentials()
+                        resolved_auth = (user, pwd)
+                    elif self.bearer_token is not None:
+                        resolved_auth = neo4j.bearer_auth(self.bearer_token)
 
-            driver_kwargs: dict[str, Any] = {"auth": resolved_auth}
-            if (
-                self.tls_config is not None
-                and self.tls_config.enabled
-                and not self.uri.startswith(("neo4j+s://", "bolt+s://", "neo4j+ssc://", "bolt+ssc://"))
-            ):
-                driver_kwargs["encrypted"] = True
-            self._driver = AsyncGraphDatabase.driver(self.uri, **driver_kwargs)
+                    driver_kwargs: dict[str, Any] = {"auth": resolved_auth}
+                    if (
+                        self.tls_config is not None
+                        and self.tls_config.enabled
+                        and not self.uri.startswith(
+                            ("neo4j+s://", "bolt+s://", "neo4j+ssc://", "bolt+ssc://")
+                        )
+                    ):
+                        driver_kwargs["encrypted"] = True
+                    self._driver = AsyncGraphDatabase.driver(self.uri, **driver_kwargs)
 
         if not self._indexes_ensured:
             self._indexes_ensured = True
