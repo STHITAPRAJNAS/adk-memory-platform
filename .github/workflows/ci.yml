@@ -95,10 +95,10 @@ jobs:
         run: docker compose up -d --wait
 
       - name: Install dependencies
-        run: pip install -e ".[dev,postgres,neo4j,redis,opensearch,server,adk,langgraph,ontology]"
+        run: pip install -e ".[dev,postgres,neo4j,redis,opensearch,server,adk,langgraph,ontology,aws]"
 
       - name: Run Live Docker & Multi-Agent A2A E2E Suite
-        run: pytest tests/test_a2a_docker_e2e.py -v
+        run: pytest tests/test_a2a_docker_e2e.py tests/test_enterprise_platform_v100.py -v
 
       - name: Tear down Docker Compose Stack
         if: always()

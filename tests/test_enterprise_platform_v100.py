@@ -264,7 +264,8 @@ class TestEnterprisePlatformV100(unittest.IsolatedAsyncioTestCase):
             # Verify Redis `EnterpriseTlsConfig(min_tls_version=ssl.TLSVersion.TLSv1_3)` passes
             # `ssl.TLSVersion.TLSv1_3` (no silent enum-vs-string downgrade to TLSv1_2!)
             import ssl as _ssl
-            import redis.asyncio as _aioredis
+            import sys as _sys
+            import types as _pytypes
             from agentic_composite_memory import (
                 EnterpriseTlsConfig,
                 RedisPlaybookAndWorkingAdapter,
@@ -277,8 +278,16 @@ class TestEnterprisePlatformV100(unittest.IsolatedAsyncioTestCase):
                 captured_kwargs.append(kw)
                 return object()
 
+            fake_redis_async = _pytypes.ModuleType("redis.asyncio")
+            fake_redis_async.from_url = _fake_from_url  # type: ignore[attr-defined]
+            fake_redis_pkg = _pytypes.ModuleType("redis")
+            fake_redis_pkg.asyncio = fake_redis_async  # type: ignore[attr-defined]
+
             tls13 = EnterpriseTlsConfig(enabled=True, min_tls_version=_ssl.TLSVersion.TLSv1_3)
-            with patch.object(_aioredis, "from_url", side_effect=_fake_from_url):
+            with patch.dict(
+                _sys.modules,
+                {"redis": fake_redis_pkg, "redis.asyncio": fake_redis_async},
+            ):
                 pb_tls = RedisPlaybookAndWorkingAdapter(
                     redis_url="rediss://127.0.0.1:6379/0", tls_config=tls13
                 )
