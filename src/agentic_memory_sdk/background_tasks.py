@@ -565,6 +565,15 @@ class BackgroundTaskManager:
                 skipped_due_to_lock=True,
             )
 
+        _LUA_RENEW_LOCK = (
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then "
+            "return redis.call('PEXPIRE', KEYS[1], ARGV[2]) else return 0 end"
+        )
+        _LUA_RELEASE_LOCK = (
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then "
+            "return redis.call('DEL', KEYS[1]) else return 0 end"
+        )
+
         async with self._dream_lock:
             pg_conn = None
             pg_pool = None
@@ -572,18 +581,45 @@ class BackgroundTaskManager:
             redis_client = None
             redis_lock_key = ""
             redis_lock_token = uuid.uuid4().hex
+            redis_renew_task: asyncio.Task[None] | None = None
+            lease_ms = max(300_000, int(self.dream_config.interval_sec * 1000))
             try:
-                pg_store = self.service._pg_lifecycle_store()
-                if pg_store is not None:
-                    pg_pool = await getattr(pg_store, "_get_pool")()
-                    pg_conn = await pg_pool.acquire()
-                    acquired_pg = bool(
-                        await pg_conn.fetchval(
-                            "SELECT pg_try_advisory_lock($1)",
-                            self.dream_config.advisory_lock_id,
-                        )
+                rc = None
+                prefix = "adk_memory"
+                for _cand in (
+                    self.service.playbook_adapter,
+                    self.service.session_store,
+                    self.service.episodic_store,
+                    self.service.semantic_store,
+                    self.service.registry,
+                ):
+                    _direct = (
+                        getattr(_cand, "_redis", None)
+                        or getattr(_cand, "_own_client", None)
+                        or getattr(_cand, "_redis_client", None)
                     )
-                    if not acquired_pg:
+                    if _direct is None:
+                        _src = getattr(_cand, "_redis_source", None)
+                        if _src is not None and hasattr(_src, "set") and not hasattr(_src, "_get_redis"):
+                            _direct = _src
+                    if _direct is not None:
+                        rc = _direct
+                        prefix = getattr(_cand, "key_prefix", "adk_memory")
+                        break
+                    if (
+                        getattr(_cand, "redis_url", None)
+                        or getattr(_cand, "_redis_url", None)
+                    ) and hasattr(_cand, "_get_redis"):
+                        rc = await getattr(_cand, "_get_redis")()
+                        if rc is not None:
+                            prefix = getattr(_cand, "key_prefix", "adk_memory")
+                            break
+                if rc is not None:
+                    redis_lock_key = f"{prefix}:auto_dream_lock:{self.dream_config.advisory_lock_id}"
+                    ok = await rc.set(
+                        redis_lock_key, redis_lock_token, nx=True, px=lease_ms
+                    )
+                    if not ok:
                         self.service.observability.inc("maintenance_lock_skipped")
                         return AutoDreamReport(
                             triggered_by=triggered_by,
@@ -591,17 +627,32 @@ class BackgroundTaskManager:
                             app_filter=app_name,
                             skipped_due_to_lock=True,
                         )
-                elif hasattr(self.service.playbook_adapter, "_get_redis"):
-                    rc = await getattr(self.service.playbook_adapter, "_get_redis")()
-                    if rc is not None:
-                        prefix = getattr(
-                            self.service.playbook_adapter, "key_prefix", "adk_memory"
+                    redis_client = rc
+
+                    async def _renew_redis_lease() -> None:
+                        interval_s = max(5.0, (lease_ms / 1000.0) / 3.0)
+                        while True:
+                            await asyncio.sleep(interval_s)
+                            if hasattr(rc, "eval"):
+                                renewed = await rc.eval(
+                                    _LUA_RENEW_LOCK, 1, redis_lock_key, redis_lock_token, str(lease_ms)
+                                )
+                                if not renewed:
+                                    return
+
+                    redis_renew_task = asyncio.create_task(_renew_redis_lease())
+                else:
+                    pg_store = self.service._pg_lifecycle_store()
+                    if pg_store is not None:
+                        pg_pool = await getattr(pg_store, "_get_pool")()
+                        pg_conn = await pg_pool.acquire()
+                        acquired_pg = bool(
+                            await pg_conn.fetchval(
+                                "SELECT pg_try_advisory_lock($1)",
+                                self.dream_config.advisory_lock_id,
+                            )
                         )
-                        redis_lock_key = f"{prefix}:auto_dream_lock:{self.dream_config.advisory_lock_id}"
-                        ok = await rc.set(
-                            redis_lock_key, redis_lock_token, nx=True, px=60000
-                        )
-                        if not ok:
+                        if not acquired_pg:
                             self.service.observability.inc("maintenance_lock_skipped")
                             return AutoDreamReport(
                                 triggered_by=triggered_by,
@@ -609,7 +660,6 @@ class BackgroundTaskManager:
                                 app_filter=app_name,
                                 skipped_due_to_lock=True,
                             )
-                        redis_client = rc
 
                 report = await self.service.run_auto_dream_cycle(
                     triggered_by=triggered_by,
@@ -625,6 +675,12 @@ class BackgroundTaskManager:
                 self.service.observability.inc("maintenance_cycles_completed")
                 return report
             finally:
+                if redis_renew_task is not None:
+                    redis_renew_task.cancel()
+                    try:
+                        await redis_renew_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
                 if pg_conn is not None:
                     try:
                         if acquired_pg:
@@ -637,15 +693,47 @@ class BackgroundTaskManager:
                             await pg_pool.release(pg_conn)
                 if redis_client is not None and redis_lock_key:
                     try:
-                        cur = await redis_client.get(redis_lock_key)
-                        if cur == redis_lock_token:
-                            await redis_client.delete(redis_lock_key)
+                        if hasattr(redis_client, "eval"):
+                            await redis_client.eval(
+                                _LUA_RELEASE_LOCK, 1, redis_lock_key, redis_lock_token
+                            )
+                        else:
+                            cur = await redis_client.get(redis_lock_key)
+                            if cur == redis_lock_token:
+                                await redis_client.delete(redis_lock_key)
                     except (OSError, RuntimeError) as exc:
                         logger.debug("Redis distributed lock cleanup error: %s", exc)
 
     # ------------------------------------------------------------------
     # Optional Durable PostgreSQL Task State Persistence (RLS-Scoped)
     # ------------------------------------------------------------------
+    async def purge_user_tasks(self, tenant_id: str, user_id: str) -> int:
+        """GDPR Right-to-be-Forgotten cleanup of user-associated background task records."""
+        to_remove = [
+            tid
+            for tid, rec in self._tasks.items()
+            if rec.tenant_id == tenant_id and rec.user_id == user_id
+        ]
+        for tid in to_remove:
+            self._tasks.pop(tid, None)
+            self._replay_factories.pop(tid, None)
+        pool = await self._ensure_pg_tasks_table()
+        if pool is not None:
+            try:
+                async with pool.acquire() as conn:
+                    async with conn.transaction():
+                        await conn.execute(
+                            "SELECT set_config('app.tenant_id', $1, true)", tenant_id
+                        )
+                        await conn.execute(
+                            "DELETE FROM platform_background_tasks WHERE tenant_id = $1 AND user_id = $2",
+                            tenant_id,
+                            user_id,
+                        )
+            except Exception as exc:
+                logger.warning("Failed to purge PostgreSQL background tasks for %s/%s: %s", tenant_id, user_id, exc)
+        return len(to_remove)
+
     async def _ensure_pg_tasks_table(self) -> Any:
         if self._pg_tasks_table_unavailable:
             return None

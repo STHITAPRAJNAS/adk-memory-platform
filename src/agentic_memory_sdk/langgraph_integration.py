@@ -7,6 +7,7 @@ import json
 from typing import Any, Callable, Iterable, Mapping, Sequence
 import uuid
 
+from .adapters.session_stores import StaleSessionRevisionError
 from .adk_integration import RemoteCompositeMemoryService
 from .models import ActiveSessionTurn, ExtractionMode, ManagedSessionRecord, ReasoningTraceStep
 from .service import CompositeMemoryService, Event, types
@@ -1502,106 +1503,130 @@ class CompositeLangGraphCheckpointer(_LGInMemorySaver):
         thread_id: str,
         existing_rec: ManagedSessionRecord | None,
         messages: Sequence[Any] = (),
+        *,
+        strict_cas: bool = False,
+        max_cas_retries: int = 8,
     ) -> ManagedSessionRecord:
-        if existing_rec is None:
-            rec = await self.memory_service.create_managed_session(
-                app_name=app_name,
-                user_id=user_id,
-                session_id=thread_id,
-                ttl_seconds=self.ttl_seconds,
-            )
-        else:
-            rec = existing_rec
+        import random as _random
 
-        if messages:
-            extracted_turns: list[ActiveSessionTurn] = []
-            for m in messages:
-                role, txt = _extract_message_role_and_text(m)
-                if not txt.strip():
-                    continue
-                if role in ("tool", "function", "system"):
-                    continue
-                author = "user" if role in ("user", "human") else "agent"
-                extracted_turns.append(
-                    ActiveSessionTurn(
-                        author=author,
-                        role="user" if author == "user" else "assistant",
-                        text=txt,
-                    )
+        current_rec = existing_rec
+        for attempt in range(max(1, max_cas_retries)):
+            if current_rec is None:
+                t_part = app_name.split(":", 1)[0] if ":" in app_name else "default"
+                a_part = app_name.split(":", 1)[1] if ":" in app_name else app_name
+                rec = ManagedSessionRecord(
+                    session_id=thread_id,
+                    tenant_id=t_part,
+                    app_name=a_part,
+                    user_id=user_id,
+                    revision=0,
                 )
-            if len(extracted_turns) > len(rec.events):
-                rec.events = extracted_turns
+                expected_rev: int | None = 0
+            else:
+                rec = current_rec.model_copy(deep=True)
+                expected_rev = rec.revision
 
-        uncompacted = rec.events[rec.compacted_event_count :]
-        if self.max_verbatim_messages > 0 and len(uncompacted) > self.max_verbatim_messages:
-            keep = max(2, self.max_verbatim_messages // 2)
-            cut = len(rec.events) - keep
-            if cut > rec.compacted_event_count:
-                newly_compacted = rec.events[rec.compacted_event_count : cut]
-                rec.rolling_summary = CompositeMemoryService._build_rolling_window_summary(
-                    rec.rolling_summary, newly_compacted
-                )
-                rec.compacted_event_count = cut
-
-        unconsolidated = len(rec.events) - rec.consolidated_event_count
-        if (
-            self.consolidate_every_n_messages > 0
-            and unconsolidated >= self.consolidate_every_n_messages
-        ):
-            delta = rec.events[rec.consolidated_event_count :]
-            adk_events = [
-                Event(
-                    author=dt.author,
-                    content=types.Content(
-                        role="user", parts=[types.Part.from_text(text=dt.text)]
-                    ),
-                )
-                for dt in delta
-                if dt.text.strip()
-            ]
-            if adk_events:
-                if self.consolidate_in_background and hasattr(
-                    self.memory_service, "enqueue_events_to_memory"
-                ):
-                    await getattr(self.memory_service, "enqueue_events_to_memory")(
-                        app_name=app_name,
-                        user_id=user_id,
-                        events=adk_events,
-                        session_id=thread_id,
+            if messages:
+                extracted_turns: list[ActiveSessionTurn] = []
+                for m in messages:
+                    role, txt = _extract_message_role_and_text(m)
+                    if not txt.strip():
+                        continue
+                    if role in ("tool", "function", "system"):
+                        continue
+                    author = "user" if role in ("user", "human") else "agent"
+                    extracted_turns.append(
+                        ActiveSessionTurn(
+                            author=author,
+                            role="user" if author == "user" else "assistant",
+                            text=txt,
+                        )
                     )
-                else:
-                    await self.memory_service.add_events_to_memory(
-                        app_name=app_name,
-                        user_id=user_id,
-                        events=adk_events,
-                        session_id=thread_id,
+                if len(extracted_turns) > len(rec.events):
+                    rec.events = extracted_turns
+
+            uncompacted = rec.events[rec.compacted_event_count :]
+            if self.max_verbatim_messages > 0 and len(uncompacted) > self.max_verbatim_messages:
+                keep = max(2, self.max_verbatim_messages // 2)
+                cut = len(rec.events) - keep
+                if cut > rec.compacted_event_count:
+                    newly_compacted = rec.events[rec.compacted_event_count : cut]
+                    rec.rolling_summary = CompositeMemoryService._build_rolling_window_summary(
+                        rec.rolling_summary, newly_compacted
                     )
-            rec.consolidated_event_count = len(rec.events)
+                    rec.compacted_event_count = cut
 
-        rec.checkpoint_blob_b64 = self._serialize_thread_state(thread_id)
-        rec.last_update_time = datetime.now(timezone.utc).timestamp()
+            delta_to_promote: list[ActiveSessionTurn] = []
+            unconsolidated = len(rec.events) - rec.consolidated_event_count
+            if (
+                self.consolidate_every_n_messages > 0
+                and unconsolidated >= self.consolidate_every_n_messages
+            ):
+                delta_to_promote = list(rec.events[rec.consolidated_event_count :])
+                rec.consolidated_event_count = len(rec.events)
 
-        if isinstance(self.memory_service, CompositeMemoryService):
-            t_id, clean_app = self.memory_service._split_tenant_app(app_name, user_id=user_id)
-            rec.tenant_id = t_id
-            rec.app_name = clean_app
-            saved = await self.memory_service.session_store.upsert_session(
-                t_id, rec, ttl_seconds=self.ttl_seconds
-            )
-        else:
-            # Remote REST persistence via state_update carrier
-            saved = await self.memory_service.create_managed_session(
-                app_name=app_name,
-                user_id=user_id,
-                session_id=thread_id,
-                state={
-                    **rec.state,
-                    "_lg_checkpoint_blob_b64": rec.checkpoint_blob_b64,
-                },
-                ttl_seconds=self.ttl_seconds,
-            )
-        self._loaded_threads.add((app_name, user_id, thread_id))
-        return saved
+            blob_b64 = self._serialize_thread_state(thread_id)
+            rec.checkpoint_blob_b64 = blob_b64
+            rec.last_update_time = datetime.now(timezone.utc).timestamp()
+
+            try:
+                saved = await self.memory_service.upsert_managed_session_checkpoint(
+                    app_name=app_name,
+                    user_id=user_id,
+                    session_id=thread_id,
+                    checkpoint_blob_b64=blob_b64,
+                    expected_revision=expected_rev,
+                    events=rec.events,
+                    rolling_summary=rec.rolling_summary,
+                    compacted_event_count=rec.compacted_event_count,
+                    consolidated_event_count=rec.consolidated_event_count,
+                    state=rec.state,
+                    ttl_seconds=self.ttl_seconds,
+                )
+                if delta_to_promote:
+                    adk_events = [
+                        Event(
+                            author=dt.author,
+                            content=types.Content(
+                                role="user", parts=[types.Part.from_text(text=dt.text)]
+                            ),
+                        )
+                        for dt in delta_to_promote
+                        if dt.text.strip()
+                    ]
+                    if adk_events:
+                        if self.consolidate_in_background and hasattr(
+                            self.memory_service, "enqueue_events_to_memory"
+                        ):
+                            await getattr(self.memory_service, "enqueue_events_to_memory")(
+                                app_name=app_name,
+                                user_id=user_id,
+                                events=adk_events,
+                                session_id=thread_id,
+                            )
+                        else:
+                            await self.memory_service.add_events_to_memory(
+                                app_name=app_name,
+                                user_id=user_id,
+                                events=adk_events,
+                                session_id=thread_id,
+                            )
+                self._loaded_threads.add((app_name, user_id, thread_id))
+                return saved
+            except StaleSessionRevisionError:
+                if strict_cas or attempt + 1 >= max_cas_retries:
+                    raise
+                await asyncio.sleep(_random.uniform(0.002, 0.02 * (attempt + 1)))
+                current_rec = await self.memory_service.get_managed_session(
+                    app_name=app_name, user_id=user_id, session_id=thread_id
+                )
+                if current_rec is not None and current_rec.checkpoint_blob_b64:
+                    self._deserialize_thread_state(thread_id, current_rec.checkpoint_blob_b64)
+        raise StaleSessionRevisionError(
+            thread_id,
+            int(current_rec.revision if current_rec is not None else 0),
+            None,
+        )
 
     async def aget_tuple(self, config: Any) -> Any:
         async with self._get_thread_lock(config):

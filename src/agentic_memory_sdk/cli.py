@@ -39,28 +39,34 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     p_api.add_argument(
-        "--episodic-backend",
-        choices=["postgres", "opensearch", "redis", "memory"],
+        "--registry-backend",
         default=None,
-        help="Override ADK_EPISODIC_BACKEND independently of semantic & graph stores",
+        help="Override ADK_REGISTRY_BACKEND (e.g. postgres, redis, memory, or custom registered plugin)",
+    )
+    p_api.add_argument(
+        "--episodic-backend",
+        default=None,
+        help="Override ADK_EPISODIC_BACKEND (e.g. postgres, opensearch, redis, memory, or custom registered plugin)",
     )
     p_api.add_argument(
         "--semantic-backend",
-        choices=["postgres", "opensearch", "redis", "memory"],
         default=None,
-        help="Override ADK_SEMANTIC_BACKEND independently of episodic & graph stores",
+        help="Override ADK_SEMANTIC_BACKEND (e.g. postgres, opensearch, redis, memory, or custom registered plugin)",
     )
     p_api.add_argument(
         "--graph-backend",
-        choices=["neo4j", "neptune", "postgres", "redis", "memory"],
         default=None,
-        help="Override ADK_GRAPH_BACKEND independently of episodic & semantic stores",
+        help="Override ADK_GRAPH_BACKEND (e.g. neo4j, neptune, postgres, redis, memory, or custom registered plugin)",
     )
     p_api.add_argument(
         "--playbook-backend",
-        choices=["redis", "postgres", "memory"],
         default=None,
-        help="Override ADK_PLAYBOOK_BACKEND",
+        help="Override ADK_PLAYBOOK_BACKEND (e.g. redis, postgres, memory, or custom registered plugin)",
+    )
+    p_api.add_argument(
+        "--session-backend",
+        default=None,
+        help="Override ADK_SESSION_BACKEND (e.g. redis, postgres, memory, or custom registered plugin)",
     )
     p_api.add_argument(
         "--enable-maintenance-worker",
@@ -112,6 +118,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Override MEMORY_BACKEND preset",
     )
+    p_mcp.add_argument("--registry-backend", default=None, help="Override ADK_REGISTRY_BACKEND")
+    p_mcp.add_argument("--episodic-backend", default=None, help="Override ADK_EPISODIC_BACKEND")
+    p_mcp.add_argument("--semantic-backend", default=None, help="Override ADK_SEMANTIC_BACKEND")
+    p_mcp.add_argument("--graph-backend", default=None, help="Override ADK_GRAPH_BACKEND")
+    p_mcp.add_argument("--playbook-backend", default=None, help="Override ADK_PLAYBOOK_BACKEND")
+    p_mcp.add_argument("--session-backend", default=None, help="Override ADK_SESSION_BACKEND")
 
     # 3. init-db / migrate-db: Initialize or idempotently upgrade PostgreSQL + pgvector RLS schema
     p_init = sub.add_parser(
@@ -121,14 +133,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_init.add_argument(
         "--dsn",
-        default="postgresql://platform_admin:platform_secret@127.0.0.1:5433/adk_memory_platform",
-        help="PostgreSQL connection DSN",
+        default=None,
+        help=(
+            "PostgreSQL connection DSN (defaults to POSTGRES_MIGRATION_ADMIN_DSN or POSTGRES_DSN "
+            "from environment so credentials never need to appear on the CLI process command line)"
+        ),
     )
     p_init.add_argument(
         "--embedding-dim",
         type=int,
-        default=1536,
-        help="Vector embedding dimensionality (e.g. 768, 1536, 3072)",
+        default=None,
+        help="Vector embedding dimensionality (defaults to ADK_EMBEDDING_DIM or 1536)",
     )
     p_init.add_argument(
         "--tenant",
@@ -173,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.backend:
             os.environ["MEMORY_BACKEND"] = args.backend
+        if args.registry_backend:
+            os.environ["ADK_REGISTRY_BACKEND"] = args.registry_backend
         if args.episodic_backend:
             os.environ["ADK_EPISODIC_BACKEND"] = args.episodic_backend
         if args.semantic_backend:
@@ -181,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
             os.environ["ADK_GRAPH_BACKEND"] = args.graph_backend
         if args.playbook_backend:
             os.environ["ADK_PLAYBOOK_BACKEND"] = args.playbook_backend
+        if args.session_backend:
+            os.environ["ADK_SESSION_BACKEND"] = args.session_backend
         if args.enable_maintenance_worker or args.enable_auto_dream:
             os.environ["ENABLE_MAINTENANCE_WORKER"] = "true"
             os.environ["ENABLE_AUTO_DREAM"] = "true"
@@ -216,11 +235,25 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "serve-mcp":
         import os
-        from .server.main import build_platform_service_from_env
-        from .server.mcp_server import create_mcp_server
 
         if args.backend:
             os.environ["MEMORY_BACKEND"] = args.backend
+        if args.registry_backend:
+            os.environ["ADK_REGISTRY_BACKEND"] = args.registry_backend
+        if args.episodic_backend:
+            os.environ["ADK_EPISODIC_BACKEND"] = args.episodic_backend
+        if args.semantic_backend:
+            os.environ["ADK_SEMANTIC_BACKEND"] = args.semantic_backend
+        if args.graph_backend:
+            os.environ["ADK_GRAPH_BACKEND"] = args.graph_backend
+        if args.playbook_backend:
+            os.environ["ADK_PLAYBOOK_BACKEND"] = args.playbook_backend
+        if args.session_backend:
+            os.environ["ADK_SESSION_BACKEND"] = args.session_backend
+
+        from .server.main import build_platform_service_from_env
+        from .server.mcp_server import create_mcp_server
+
         service, registrar = build_platform_service_from_env()
         mcp = create_mcp_server(service=service, registrar=registrar)
         mcp.run(transport=args.transport)
@@ -228,22 +261,35 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command in ("init-db", "migrate-db"):
         import json as _json
+        import os
         from .adapters.postgres_pgvector import PostgresPgVectorAdapter
 
+        eff_dsn = (
+            args.dsn
+            or os.environ.get("POSTGRES_MIGRATION_ADMIN_DSN")
+            or os.environ.get("POSTGRES_DSN")
+            or "postgresql://platform_admin:platform_secret@127.0.0.1:5433/adk_memory_platform"
+        )
+        eff_dim = (
+            int(args.embedding_dim)
+            if args.embedding_dim is not None
+            else int(os.environ.get("ADK_EMBEDDING_DIM", "1536"))
+        )
+
         async def _run_init() -> None:
-            adapter = PostgresPgVectorAdapter(dsn=args.dsn, min_pool_size=1, max_pool_size=2)
+            adapter = PostgresPgVectorAdapter(dsn=eff_dsn, min_pool_size=1, max_pool_size=2)
             try:
                 if args.status:
-                    st = await adapter.get_migration_status(embedding_dim=args.embedding_dim)
+                    st = await adapter.get_migration_status(embedding_dim=eff_dim)
                     print(_json.dumps(st, indent=2))
                     return
                 rep = await adapter.run_migrations(
-                    embedding_dim=args.embedding_dim, default_tenant=args.tenant
+                    embedding_dim=eff_dim, default_tenant=args.tenant
                 )
                 applied_n = sum(1 for r in rep if r["status"] == "applied")
                 print(
                     f"Initialized PostgreSQL + pgvector RLS schema "
-                    f"(dim={args.embedding_dim}, tenant={args.tenant}, "
+                    f"(dim={eff_dim}, tenant={args.tenant}, "
                     f"migrations_applied={applied_n}/{len(rep)})."
                 )
             finally:

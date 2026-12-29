@@ -1,0 +1,147 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: adk-memory-platform
+  namespace: adk-memory-platform
+  labels:
+    app.kubernetes.io/name: agentic-composite-memory
+    app.kubernetes.io/component: api-mcp-server
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentic-composite-memory
+      app.kubernetes.io/component: api-mcp-server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentic-composite-memory
+        app.kubernetes.io/component: api-mcp-server
+      annotations:
+        # `/metrics` is RBAC-protected when MEMORY_AUTH_ENABLED=true; scrape via an
+        # authenticated Prometheus Operator `ServiceMonitor` (`bearerTokenSecret` / `X-API-Key`)
+        # rather than unauthenticated pod annotations.
+        prometheus.io/scrape: "false"
+        prometheus.io/port: "8095"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentic-composite-memory
+              app.kubernetes.io/component: api-mcp-server
+      containers:
+        - name: memory-platform
+          image: ghcr.io/sthitaprajnas/agentic-composite-memory:1.0.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "serve-api"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8095"
+          ports:
+            - name: http
+              containerPort: 8095
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: adk-memory-config
+          env:
+            - name: POSTGRES_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: adk-memory-secrets
+                  key: POSTGRES_DSN
+            - name: NEO4J_URI
+              valueFrom:
+                secretKeyRef:
+                  name: adk-memory-secrets
+                  key: NEO4J_URI
+            - name: NEO4J_USER
+              valueFrom:
+                secretKeyRef:
+                  name: adk-memory-secrets
+                  key: NEO4J_USER
+            - name: NEO4J_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: adk-memory-secrets
+                  key: NEO4J_PASSWORD
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: adk-memory-secrets
+                  key: REDIS_URL
+            - name: MEMORY_API_KEYS_JSON
+              valueFrom:
+                secretKeyRef:
+                  name: adk-memory-secrets
+                  key: MEMORY_API_KEYS_JSON
+            - name: MEMORY_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: adk-memory-secrets
+                  key: MEMORY_JWT_SECRET
+                  optional: true
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 4
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "1536Mi"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi

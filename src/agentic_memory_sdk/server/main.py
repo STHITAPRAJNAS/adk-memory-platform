@@ -3,19 +3,17 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
+from ..adapter_registry import ADAPTER_REGISTRY
 from ..adapters import (
     InMemoryUnifiedAdapter,
     Neo4jGraphAdapter,
     NeptuneOpenCypherAdapter,
     OpenSearchSeedAdapter,
-    PostgresGraphAdapter,
     PostgresPgVectorAdapter,
     PostgresPlaybookAdapter,
-    RedisEpisodicAndSeedAdapter,
-    RedisGraphAdapter,
     RedisPlaybookAndWorkingAdapter,
-    RedisRegistryAdapter,
 )
 from ..auth import AwsIamDatabaseAuthProvider
 from ..governance import PlatformOntologyRegistrar
@@ -41,10 +39,13 @@ from ..models import (
 from ..ontology_loader import DomainPackLoader
 from ..ports import (
     EmbeddingAdapter,
+    EpisodicStoreAdapter,
     GraphStoreAdapter,
     OntologyExtractorAdapter,
     PlaybookStoreAdapter,
     RegistryStoreAdapter,
+    SemanticStoreAdapter,
+    SessionStoreAdapter,
 )
 from ..security import AuthPolicyConfig
 from ..service import CompositeMemoryService
@@ -304,11 +305,12 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
         "gemini" if use_live_gemini else "rules",
     ).lower()
 
+    emb_dim = int(os.environ.get("ADK_EMBEDDING_DIM", "1536"))
     embedder: EmbeddingAdapter
     if emb_provider == "gemini":
         embedder = GeminiEmbeddingAdapter(
             model=os.environ.get("ADK_EMBEDDING_MODEL", "text-embedding-004"),
-            output_dimensionality=1536,
+            output_dimensionality=emb_dim,
         )
     elif emb_provider == "bedrock":
         embedder = BedrockEmbeddingAdapter(
@@ -316,29 +318,33 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
                 "ADK_EMBEDDING_MODEL", "amazon.titan-embed-text-v2:0"
             ),
             region=os.environ.get("AWS_REGION", "us-east-1"),
-            target_dim=1536,
+            target_dim=emb_dim,
         )
     elif emb_provider == "openai":
         embedder = OpenAICompatibleEmbeddingAdapter(
             model=os.environ.get("ADK_EMBEDDING_MODEL", "text-embedding-3-small"),
             base_url=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-            dimensions=1536,
+            dimensions=emb_dim,
         )
     elif emb_provider == "ollama":
         embedder = OllamaEmbeddingAdapter(
             model=os.environ.get("ADK_EMBEDDING_MODEL", "nomic-embed-text"),
             base_url=os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
-            target_dim=1536,
+            target_dim=emb_dim,
         )
     elif emb_provider == "local_st":
         embedder = LocalSentenceTransformerEmbeddingAdapter(
             model_name=os.environ.get(
                 "ADK_EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5"
             ),
-            target_dim=1536,
+            target_dim=emb_dim,
         )
+    elif emb_provider == "deterministic":
+        embedder = DeterministicHashEmbeddingAdapter(dim=emb_dim)
+    elif ADAPTER_REGISTRY.has_adapter("embedding", emb_provider):
+        embedder = ADAPTER_REGISTRY.create_embedding_adapter(emb_provider, os.environ)
     else:
-        embedder = DeterministicHashEmbeddingAdapter(dim=1536)
+        embedder = DeterministicHashEmbeddingAdapter(dim=emb_dim)
 
     ollama_json_fn = None
     extractor: OntologyExtractorAdapter
@@ -376,6 +382,10 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
             base_url=ollama_base,
             think=ollama_think,
         )
+    elif llm_provider == "rules":
+        extractor = build_default_rule_extractor()
+    elif ADAPTER_REGISTRY.has_adapter("extractor", llm_provider):
+        extractor = ADAPTER_REGISTRY.create_extractor_adapter(llm_provider, os.environ)
     else:
         extractor = build_default_rule_extractor()
 
@@ -398,7 +408,26 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
             "ADK_SEED_BACKEND",
             "ADK_GRAPH_BACKEND",
             "ADK_PLAYBOOK_BACKEND",
+            "ADK_SESSION_BACKEND",
         )
+    )
+    dlp_provider = os.environ.get("MEMORY_DLP_PROVIDER", "").strip()
+    dlp_fn = (
+        ADAPTER_REGISTRY.create_dlp_scrubber(dlp_provider, os.environ)
+        if dlp_provider
+        else None
+    )
+    pg_iam_name = os.environ.get("POSTGRES_IAM_AUTH_PROVIDER", "").strip()
+    pg_iam = (
+        ADAPTER_REGISTRY.create_db_iam_auth_provider(pg_iam_name, os.environ)
+        if pg_iam_name
+        else None
+    )
+    redis_iam_name = os.environ.get("REDIS_IAM_AUTH_PROVIDER", "").strip()
+    redis_iam = (
+        ADAPTER_REGISTRY.create_db_iam_auth_provider(redis_iam_name, os.environ)
+        if redis_iam_name
+        else None
     )
 
     if has_per_port_override:
@@ -413,97 +442,93 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
         ).lower()
         graph_type = os.environ.get("ADK_GRAPH_BACKEND", "neo4j").lower()
         pb_type = os.environ.get("ADK_PLAYBOOK_BACKEND", "postgres").lower()
+        sess_type = os.environ.get("ADK_SESSION_BACKEND", "").strip().lower()
 
-        registry_adapter: RegistryStoreAdapter
-        if reg_type == "postgres":
-            registry_adapter = PostgresPgVectorAdapter(
-                dsn=os.environ.get("POSTGRES_REGISTRY_DSN", pg_dsn)
-            )
-        elif reg_type == "redis":
-            registry_adapter = RedisRegistryAdapter(
-                redis_url=os.environ.get("REDIS_REGISTRY_URL", redis_url)
-            )
-        elif reg_type == "memory":
-            registry_adapter = mem_fallback
-        else:
-            raise ValueError(
-                f"Unsupported ADK_REGISTRY_BACKEND='{reg_type}'. Choose from: postgres, redis, memory."
-            )
-
-        def _build_episodic_or_semantic(b_type: str, env_label: str, dsn_key: str, redis_key: str):
-            if b_type == "postgres":
-                return PostgresPgVectorAdapter(
-                    dsn=os.environ.get(dsn_key, os.environ.get("POSTGRES_SEED_DSN", pg_dsn))
+        def _resolve_port(kind: str, b_name: str, env_var_label: str, creator_fn: Any) -> Any:
+            if not ADAPTER_REGISTRY.has_adapter(kind, b_name):
+                avail = ", ".join(ADAPTER_REGISTRY.list_registered(kind)[kind])
+                raise ValueError(
+                    f"Unsupported {env_var_label}='{b_name}'. Registered {kind} adapters: {avail}"
                 )
-            if b_type == "opensearch":
-                return _resolve_opensearch_adapter_from_env()
-            if b_type == "redis":
-                return RedisEpisodicAndSeedAdapter(
-                    redis_url=os.environ.get(redis_key, os.environ.get("REDIS_SEED_URL", redis_url))
-                )
-            if b_type == "memory":
-                return mem_fallback
-            raise ValueError(
-                f"Unsupported {env_label}='{b_type}'. Choose from: postgres, opensearch, redis, memory."
-            )
+            return creator_fn(b_name, os.environ)
 
-        episodic_adapter = _build_episodic_or_semantic(
-            episodic_type,
-            "ADK_EPISODIC_BACKEND" if "ADK_EPISODIC_BACKEND" in os.environ else "ADK_SEED_BACKEND",
-            "POSTGRES_EPISODIC_DSN",
-            "REDIS_EPISODIC_URL",
+        registry_adapter: RegistryStoreAdapter = (
+            mem_fallback
+            if reg_type == "memory"
+            else _resolve_port(
+                "registry",
+                reg_type,
+                "ADK_REGISTRY_BACKEND",
+                ADAPTER_REGISTRY.create_registry_adapter,
+            )
+        )
+        ep_env_label = (
+            "ADK_EPISODIC_BACKEND"
+            if "ADK_EPISODIC_BACKEND" in os.environ
+            else "ADK_SEED_BACKEND"
+        )
+        episodic_adapter: EpisodicStoreAdapter = (
+            mem_fallback
+            if episodic_type == "memory"
+            else _resolve_port(
+                "episodic",
+                episodic_type,
+                ep_env_label,
+                ADAPTER_REGISTRY.create_episodic_adapter,
+            )
+        )
+        sem_env_label = (
+            "ADK_SEMANTIC_BACKEND"
+            if "ADK_SEMANTIC_BACKEND" in os.environ
+            else "ADK_SEED_BACKEND"
         )
         if (
             semantic_type == episodic_type
+            and isinstance(episodic_adapter, SemanticStoreAdapter)
             and "POSTGRES_SEMANTIC_DSN" not in os.environ
             and "REDIS_SEMANTIC_URL" not in os.environ
         ):
-            semantic_adapter = episodic_adapter
+            semantic_adapter: SemanticStoreAdapter = episodic_adapter
+        elif semantic_type == "memory":
+            semantic_adapter = mem_fallback
         else:
-            semantic_adapter = _build_episodic_or_semantic(
+            semantic_adapter = _resolve_port(
+                "semantic",
                 semantic_type,
-                "ADK_SEMANTIC_BACKEND" if "ADK_SEMANTIC_BACKEND" in os.environ else "ADK_SEED_BACKEND",
-                "POSTGRES_SEMANTIC_DSN",
-                "REDIS_SEMANTIC_URL",
+                sem_env_label,
+                ADAPTER_REGISTRY.create_semantic_adapter,
             )
 
-        graph_adapter: GraphStoreAdapter
-        if graph_type == "neo4j":
-            graph_adapter = Neo4jGraphAdapter(
-                uri=neo4j_uri, auth=(neo4j_user, neo4j_password)
+        graph_adapter: GraphStoreAdapter = (
+            mem_fallback
+            if graph_type == "memory"
+            else _resolve_port(
+                "graph",
+                graph_type,
+                "ADK_GRAPH_BACKEND",
+                ADAPTER_REGISTRY.create_graph_adapter,
             )
-        elif graph_type == "neptune":
-            graph_adapter = _resolve_neptune_adapter_from_env()
-        elif graph_type == "postgres":
-            graph_adapter = PostgresGraphAdapter(
-                dsn=os.environ.get("POSTGRES_GRAPH_DSN", pg_dsn)
+        )
+        playbook_adapter: PlaybookStoreAdapter = (
+            mem_fallback
+            if pb_type == "memory"
+            else _resolve_port(
+                "playbook",
+                pb_type,
+                "ADK_PLAYBOOK_BACKEND",
+                ADAPTER_REGISTRY.create_playbook_adapter,
             )
-        elif graph_type == "redis":
-            graph_adapter = RedisGraphAdapter(
-                redis_url=os.environ.get("REDIS_GRAPH_URL", redis_url)
+        )
+        session_adapter: SessionStoreAdapter | None = (
+            _resolve_port(
+                "session",
+                sess_type,
+                "ADK_SESSION_BACKEND",
+                ADAPTER_REGISTRY.create_session_adapter,
             )
-        elif graph_type == "memory":
-            graph_adapter = mem_fallback
-        else:
-            raise ValueError(
-                f"Unsupported ADK_GRAPH_BACKEND='{graph_type}'. Choose from: neo4j, neptune, postgres, redis, memory."
-            )
-
-        playbook_adapter: PlaybookStoreAdapter
-        if pb_type == "postgres":
-            playbook_adapter = PostgresPlaybookAdapter(
-                dsn=os.environ.get("POSTGRES_PLAYBOOK_DSN", pg_dsn)
-            )
-        elif pb_type == "redis":
-            playbook_adapter = RedisPlaybookAndWorkingAdapter(
-                redis_url=os.environ.get("REDIS_PLAYBOOK_URL", redis_url)
-            )
-        elif pb_type == "memory":
-            playbook_adapter = mem_fallback
-        else:
-            raise ValueError(
-                f"Unsupported ADK_PLAYBOOK_BACKEND='{pb_type}'. Choose from: redis, postgres, memory."
-            )
+            if sess_type
+            else None
+        )
 
         service = CompositeMemoryService(
             registry_adapter=registry_adapter,
@@ -513,17 +538,23 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
             embedding_adapter=embedder,
             extractor_adapter=extractor,
             playbook_adapter=playbook_adapter,
+            session_adapter=session_adapter,
             sync_outbox_immediately=True,
+            dlp_scrubber_fn=dlp_fn,
         )
         registrar = PlatformOntologyRegistrar(registry_adapter)
     elif backend in ("postgres_neptune", "aws_neptune"):
         neptune_adapter = _resolve_neptune_adapter_from_env()
         explicit_redis = os.environ.get("REDIS_URL")
-        pg_adapter = PostgresPgVectorAdapter(dsn=pg_dsn, min_pool_size=2, max_pool_size=15)
+        pg_adapter = PostgresPgVectorAdapter(
+            dsn=pg_dsn, min_pool_size=2, max_pool_size=15, auth_provider=pg_iam
+        )
         playbook_adapter = (
-            RedisPlaybookAndWorkingAdapter(redis_url=explicit_redis)
+            RedisPlaybookAndWorkingAdapter(
+                redis_url=explicit_redis, auth_provider=redis_iam
+            )
             if explicit_redis
-            else PostgresPlaybookAdapter(dsn=pg_dsn)
+            else PostgresPlaybookAdapter(dsn=pg_dsn, auth_provider=pg_iam)
         )
         service = CompositeMemoryService(
             registry_adapter=pg_adapter,
@@ -543,11 +574,17 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
             dsn=os.environ.get("POSTGRES_REGISTRY_DSN", pg_dsn),
             min_pool_size=1,
             max_pool_size=8,
+            auth_provider=pg_iam,
         )
         playbook_adapter = (
-            RedisPlaybookAndWorkingAdapter(redis_url=explicit_redis)
+            RedisPlaybookAndWorkingAdapter(
+                redis_url=explicit_redis, auth_provider=redis_iam
+            )
             if explicit_redis
-            else PostgresPlaybookAdapter(dsn=os.environ.get("POSTGRES_PLAYBOOK_DSN", pg_dsn))
+            else PostgresPlaybookAdapter(
+                dsn=os.environ.get("POSTGRES_PLAYBOOK_DSN", pg_dsn),
+                auth_provider=pg_iam,
+            )
         )
         service = CompositeMemoryService(
             registry_adapter=pg_reg,
@@ -561,20 +598,30 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
         registrar = PlatformOntologyRegistrar(pg_reg)
     elif backend == "postgres_only":
         service = CompositeMemoryService.from_postgres_stack(
-            dsn=pg_dsn, embedding_adapter=embedder, extractor_adapter=extractor
+            dsn=pg_dsn,
+            embedding_adapter=embedder,
+            extractor_adapter=extractor,
+            auth_provider=pg_iam,
         )
         registrar = PlatformOntologyRegistrar(service.registry)
     elif backend == "redis_only":
         service = CompositeMemoryService.from_redis_stack(
-            redis_url=redis_url, embedding_adapter=embedder, extractor_adapter=extractor
+            redis_url=redis_url,
+            embedding_adapter=embedder,
+            extractor_adapter=extractor,
+            auth_provider=redis_iam,
         )
         registrar = PlatformOntologyRegistrar(service.registry)
     elif backend == "docker":
-        pg_adapter = PostgresPgVectorAdapter(dsn=pg_dsn, min_pool_size=2, max_pool_size=15)
+        pg_adapter = PostgresPgVectorAdapter(
+            dsn=pg_dsn, min_pool_size=2, max_pool_size=15, auth_provider=pg_iam
+        )
         neo4j_adapter = Neo4jGraphAdapter(
             uri=neo4j_uri, auth=(neo4j_user, neo4j_password)
         )
-        playbook_adapter = RedisPlaybookAndWorkingAdapter(redis_url=redis_url)
+        playbook_adapter = RedisPlaybookAndWorkingAdapter(
+            redis_url=redis_url, auth_provider=redis_iam
+        )
         service = CompositeMemoryService(
             registry_adapter=pg_adapter,
             seed_store_adapter=pg_adapter,
@@ -603,6 +650,8 @@ def build_platform_service_from_env() -> tuple[CompositeMemoryService, PlatformO
             "aws_neptune, opensearch_neptune, aws_opensearch_neptune, postgres_only, redis_only, memory."
         )
 
+    if dlp_fn is not None:
+        service.dlp_scrubber_fn = dlp_fn
     if ollama_json_fn is not None:
         service.policy_llm_fn = ollama_json_fn
         service.segmenter_llm_fn = ollama_json_fn

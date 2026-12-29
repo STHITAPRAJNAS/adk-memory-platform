@@ -716,6 +716,8 @@ class OutboxOperation(BaseModel):
     payload: dict[str, Any]
     status: str = "PENDING"
     attempts: int = 0
+    last_error: str | None = None
+    next_retry_at: str | None = None
 
 
 class OntologyAuditLogEntry(BaseModel):
@@ -768,6 +770,7 @@ class MemoryRevisionRecord(BaseModel):
         "PLAYBOOK_DELETE",
         "AUTO_DREAM_PLAYBOOK",
         "CONSOLIDATE_CONCEPT",
+        "GDPR_PURGE",
     ]
     previous_content: str | None = None
     new_content: str | None = None

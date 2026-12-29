@@ -305,6 +305,79 @@ Every operation where human judgment, steward review, incident correction, or pr
 | **Curate Procedural Playbook SOPs** | `GET /v1/playbooks?app_name=...`<br>`DELETE /v1/playbooks/{playbook_id}?app_name=...` | `reader` (`GET`)<br>`ontology_steward` (`DELETE`) | Lists active Tier-3 SOP playbooks and retires outdated procedures (logging a `PLAYBOOK_DELETE` revision). |
 | **Edit Core Working Memory Blocks** | `GET /v1/memory/blocks`<br>`POST /v1/memory/blocks` | `reader` (`GET`)<br>`agent` (`POST`) | Reads, replaces, or appends pinned `[WORKING_MEMORY_BLOCKS]` context for a user/app. |
 | **Audit All Revisions & Schema Changes** | `GET /v1/memory/revisions`<br>`GET /v1/audit/ontology` | `reader` | Full immutable audit trail across memory edits, graph invalidations, playbook retirements, and ontology steward promotions. |
-| **Monitor & Flush Graph Outbox** | `GET /v1/outbox/status`<br>`POST /v1/outbox/flush` | `platform_admin` (`tenant_id="*"`) | Inspects `PENDING` / `RETRY` / `DEAD_LETTER` transactional outbox counts and triggers immediate relay to Neo4j/Neptune. |
-| **Run Sleep-Time Compaction & TTL Sweep** | `POST /v1/maintenance/run` | `platform_admin` (`tenant_id="*"`) | Runs deferred ontology extraction, TTL expiration, session compaction (`[AUTO_SESSION_SUMMARY]`), and entity dossier synthesis. |
-| **GDPR Right-to-be-Forgotten Purge** | `POST /v1/lineage/purge` | `compliance_admin` | Cascade-deletes a user's episodes, cue anchors, bi-temporal graph lineage, working blocks, and revision history across all tiers. |
+| **Monitor, Flush & Replay Graph Outbox** | `GET /v1/outbox/status`<br>`POST /v1/outbox/flush`<br>`POST /v1/outbox/replay-dlq` | `platform_admin` (`tenant_id="*"`) | Read-only inspection of `PENDING` / `PROCESSING` / `RETRY` / `DEAD_LETTER` outbox counts, immediate relay flush, and dead-letter queue replay. |
+| **Atomic Multi-Pod Session Checkpoint (CAS)** | `PUT /v1/sessions/{session_id}/checkpoint` | `agent` | Optimistic Compare-And-Swap (`expected_revision`) LangGraph/agent checkpoint persistence (returns `409 Conflict` on concurrent stale writes). |
+| **Run Sleep-Time Compaction & TTL Sweep** | `POST /v1/maintenance/run` | `platform_admin` (`tenant_id="*"`) | Runs deferred ontology extraction, TTL expiration, session compaction (`[AUTO_SESSION_SUMMARY]`), and entity dossier synthesis across PostgreSQL, Redis, OpenSearch, or custom adapters. |
+| **GDPR Right-to-be-Forgotten Purge** | `POST /v1/lineage/purge` | `compliance_admin` | Cascade-deletes a user's episodes, >1,000-doc paginated OpenSearch records, cue anchors, semantic seeds, pending outbox entries, bi-temporal graph edges, reasoning traces, background tasks, working blocks, sessions, semantic cache, and PII-bearing revisions—recording one PII-free hashed `GDPR_PURGE` compliance tombstone. |
+
+---
+
+## 3. Extending the Platform: Pluggable DB, Auth, IAM & DLP Adapter Pattern
+
+Every external dependency in `agentic-composite-memory` sits behind a `@runtime_checkable` Hexagonal Port (`ports.py`) and is resolved dynamically through **`ADAPTER_REGISTRY`** (`PlatformAdapterRegistry` in `adapter_registry.py`). Platform teams can extend the platform to custom databases (e.g., Qdrant, MongoDB, Memgraph, Spanner, AlloyDB), custom enterprise IdPs (SAML, SPIFFE/SPIRE, Envoy mTLS, Google IAP), cloud IAM credential providers, or custom DLP engines (Microsoft Presidio, Google Cloud DLP) **with zero edits to core SDK files**.
+
+### 3.1 Programmatic Registration (`ADAPTER_REGISTRY`)
+
+```python
+from agentic_composite_memory import (
+    ADAPTER_REGISTRY,
+    AuthPrincipal,
+    JwksOidcTokenVerifier,
+    MemoryRole,
+    hash_api_key,
+)
+
+# 1. Register a custom Graph, Episodic, Semantic, Playbook, Registry, or Session DB adapter
+ADAPTER_REGISTRY.register_graph_adapter(
+    "memgraph",
+    lambda env: MyMemgraphAdapter(uri=env["MEMGRAPH_URI"]),
+)
+
+# 2. Register a custom Bearer Token Verifier (or use built-in OIDC/JWKS: MEMORY_OIDC_ISSUER / MEMORY_OIDC_JWKS_URL)
+async def verify_spiffe_svid(token: str) -> AuthPrincipal | None:
+    claims = validate_spiffe_jwt_svid(token)
+    return AuthPrincipal(subject=claims["sub"], tenant_id=claims["tenant"], roles=[MemoryRole.AGENT])
+
+ADAPTER_REGISTRY.register_auth_verifier("spiffe", lambda _env: verify_spiffe_svid)
+
+# 3. Register a custom Enterprise DLP Scrubber (e.g. Microsoft Presidio)
+ADAPTER_REGISTRY.register_dlp_scrubber(
+    "presidio",
+    lambda _env: lambda text: presidio_anonymizer.anonymize(text),
+)
+```
+
+Once registered, select your custom adapters via environment variables or CLI flags:
+```bash
+export ADK_GRAPH_BACKEND="memgraph"
+export MEMORY_AUTH_VERIFIER="spiffe"
+export MEMORY_DLP_PROVIDER="presidio"
+adk-memory serve-api --host 0.0.0.0 --port 8095 --graph-backend memgraph
+```
+
+### 3.2 Zero-Code Python Packaging Plugin Discovery (`entry-points`)
+
+Distribute internal org adapters as a separate wheel (`my-org-memory-adapters`) and declare an entry point in its `pyproject.toml`:
+
+```toml
+[project.entry-points."agentic_composite_memory.adapters"]
+my_org = "my_org_memory_adapters:register_adapters"
+```
+
+```python
+# my_org_memory_adapters/__init__.py
+from agentic_composite_memory import PlatformAdapterRegistry
+
+def register_adapters(registry: PlatformAdapterRegistry) -> None:
+    registry.register_episodic_adapter("qdrant", build_qdrant_episodic_adapter)
+    registry.register_request_authenticator("envoy_mtls", build_envoy_mtls_authenticator)
+    registry.register_dlp_scrubber("corp_dlp", build_corp_dlp_scrubber)
+```
+
+`ADAPTER_REGISTRY` automatically discovers and loads all `agentic_composite_memory.adapters` entry points at startup.
+
+### 3.3 Built-In OIDC/JWKS (`RS256` / `ES256`), `sha256:` Hashed API Keys & Kubernetes Deployment
+
+- **OIDC / JWKS (`Okta`, `Microsoft Entra ID`, `Auth0`, `Keycloak`)**: Set `MEMORY_OIDC_ISSUER` (auto-discovers `.well-known/openid-configuration` -> `jwks_uri` with TTL caching & single-flight `kid`-miss rotation) or `MEMORY_OIDC_JWKS_URL`, plus `MEMORY_OIDC_AUDIENCE`, `MEMORY_OIDC_TENANT_CLAIM`, `MEMORY_OIDC_ROLES_CLAIM`, and optional `MEMORY_REVOKED_JTIS`.
+- **Constant-Time `sha256:` Hashed API Keys**: Generate pre-hashed keys via `hash_api_key(raw_secret)` (`"sha256:<64-hex>"`) for `MEMORY_API_KEYS_JSON` so raw secrets are never stored in config maps or environment dumps.
+- **Production Container & Kubernetes Manifests**: Build the hardened non-root (`UID 10001`) image from [`Dockerfile`](../Dockerfile) and deploy with [`deploy/kubernetes/`](../deploy/kubernetes/README.md) (`Namespace`, `ConfigMap`, `Secret` template, advisory-locked `Migration Job`, 3-replica `Deployment` with `/healthz` + `/readyz` & `readOnlyRootFilesystem: true`, `Service`, `HPA`, `PDB`, and `NetworkPolicy`).

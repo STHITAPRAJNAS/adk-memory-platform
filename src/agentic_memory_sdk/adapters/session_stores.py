@@ -731,6 +731,8 @@ class RedisSessionStoreAdapter(SessionStoreAdapter):
         self._tls_config = tls_config
         self._own_client: Any = None
         self._init_lock = asyncio.Lock()
+        self._active_auth_creds: tuple[str, str] | None = None
+        self._bg_close_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def redis_url(self) -> str | None:
@@ -747,24 +749,47 @@ class RedisSessionStoreAdapter(SessionStoreAdapter):
             return await self._redis_source._get_redis()
         if self._redis_source is not None and hasattr(self._redis_source, "get"):
             return self._redis_source
-        if self._own_client is not None:
+        latest_creds: tuple[str, str] | None = None
+        if self._auth_provider is not None:
+            latest_creds = await self._auth_provider.get_credentials()
+        if self._own_client is not None and (
+            latest_creds is None or latest_creds == self._active_auth_creds
+        ):
             return self._own_client
         async with self._init_lock:
-            if self._own_client is None:
+            if self._auth_provider is not None:
+                latest_creds = await self._auth_provider.get_credentials()
+            if self._own_client is None or (
+                latest_creds is not None and latest_creds != self._active_auth_creds
+            ):
                 if not self._redis_url:
                     raise ValueError(
                         "RedisSessionStoreAdapter requires either `redis_source` or `redis_url`."
                     )
                 import redis.asyncio as aioredis
 
+                old_client = self._own_client
                 conn_kwargs: dict[str, Any] = {"decode_responses": True}
-                if self._auth_provider is not None:
-                    user, pwd = await self._auth_provider.get_credentials()
+                if latest_creds is not None:
+                    user, pwd = latest_creds
                     if user and user != "default":
                         conn_kwargs["username"] = user
                     conn_kwargs["password"] = pwd
                 if self._tls_config is not None and getattr(self._tls_config, "enabled", False):
+                    import ssl as _ssl
+
                     conn_kwargs["ssl"] = True
+                    verify_host = bool(getattr(self._tls_config, "verify_hostname", True))
+                    conn_kwargs["ssl_cert_reqs"] = "required" if verify_host else "none"
+                    conn_kwargs["ssl_check_hostname"] = verify_host
+                    min_ver = getattr(self._tls_config, "min_tls_version", _ssl.TLSVersion.TLSv1_2)
+                    if hasattr(_ssl, "TLSVersion"):
+                        if isinstance(min_ver, _ssl.TLSVersion):
+                            conn_kwargs["ssl_min_version"] = min_ver
+                        elif min_ver in ("TLSv1.3", "1.3", int(_ssl.TLSVersion.TLSv1_3)):
+                            conn_kwargs["ssl_min_version"] = _ssl.TLSVersion.TLSv1_3
+                        else:
+                            conn_kwargs["ssl_min_version"] = _ssl.TLSVersion.TLSv1_2
                     if getattr(self._tls_config, "ca_file", None):
                         conn_kwargs["ssl_ca_certs"] = self._tls_config.ca_file
                     if getattr(self._tls_config, "client_cert_file", None):
@@ -773,6 +798,19 @@ class RedisSessionStoreAdapter(SessionStoreAdapter):
                         conn_kwargs["ssl_keyfile"] = self._tls_config.client_key_file
 
                 self._own_client = aioredis.from_url(self._redis_url, **conn_kwargs)
+                self._active_auth_creds = latest_creds
+                if old_client is not None:
+                    async def _graceful_close_sess_redis(cli: Any) -> None:
+                        try:
+                            await asyncio.sleep(5.0)
+                            if hasattr(cli, "aclose"):
+                                await cli.aclose()
+                        except Exception:
+                            pass
+
+                    bg_task = asyncio.create_task(_graceful_close_sess_redis(old_client))
+                    self._bg_close_tasks.add(bg_task)
+                    bg_task.add_done_callback(self._bg_close_tasks.discard)
         return self._own_client
 
     def _sess_key(self, tenant_id: str, app_name: str, user_id: str, session_id: str) -> str:

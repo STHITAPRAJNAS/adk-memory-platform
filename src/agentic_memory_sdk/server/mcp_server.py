@@ -140,6 +140,7 @@ class MemoryMcpServerTools:
         session_id: str | None = None,
         recency_weight: float | None = None,
         recency_half_life_days: float | None = None,
+        preset: str | None = None,
     ) -> dict[str, Any]:
         """
         Runs 3-Tier Harmonic hybrid recall: Tier-3 Procedural Playbooks + Tier-1 Harmonic Weighted RRF
@@ -168,6 +169,7 @@ class MemoryMcpServerTools:
             session_id=session_id,
             recency_weight=recency_weight,
             recency_half_life_days=recency_half_life_days,
+            preset=preset,
         )
         blocks = []
         for m in resp.memories:
@@ -176,12 +178,31 @@ class MemoryMcpServerTools:
             if m_parts:
                 text = "\n".join(str(p.text) for p in m_parts if getattr(p, "text", None))
                 blocks.append({"author": m.author, "timestamp": m.timestamp, "text": text})
+        (
+            eff_hops,
+            eff_q_mode,
+            eff_strategy,
+            *_preset_rest,
+        ) = self.service._apply_retrieval_preset(
+            preset,
+            max_hops=max_hops,
+            query_mode=query_mode,
+            retrieval_strategy=retrieval_strategy,
+            max_policy_steps=max_policy_steps,
+            decompose_query=decompose_query,
+            enable_relevance_filter=enable_relevance_filter,
+            hydrate_parent_segments=hydrate_parent_segments,
+            max_hydration_tokens=max_hydration_tokens,
+            hydrate_session_window=False,
+        )
         return {
             "query": query,
             "as_of": as_of_timestamp,
-            "max_hops": max_hops,
-            "query_mode": query_mode,
-            "retrieval_strategy": retrieval_strategy,
+            "max_hops": eff_hops,
+            "query_mode": eff_q_mode.value if hasattr(eff_q_mode, "value") else str(eff_q_mode),
+            "retrieval_strategy": (
+                eff_strategy.value if hasattr(eff_strategy, "value") else str(eff_strategy)
+            ),
             "retrieval_trace": [s.model_dump() for s in trace],
             "memories": blocks,
         }
@@ -199,6 +220,7 @@ class MemoryMcpServerTools:
         Evaluates whether the app's governed TBox (classes, predicates, synonyms) and
         3-Tier Memory (ABox Graph, Episodic Seeds, Playbooks) cover the concepts in `query`.
         """
+        _enforce_mcp_tool_rbac("check_answerable")
         return await self.service.check_answerable(
             app_name=app_name,
             user_id=user_id,
@@ -238,6 +260,7 @@ class MemoryMcpServerTools:
                 events=[ev],
                 session_id=session_id,
                 extraction_mode=extraction_mode,
+                extraction_profile=extraction_profile,
                 segment_topically=segment_topically,
                 extract_atomic_facts=extract_atomic_facts,
             )
@@ -275,11 +298,13 @@ class MemoryMcpServerTools:
         author: str = "user",
         session_id: str = "mcp_session",
         extraction_mode: str | None = None,
+        extraction_profile: str | None = None,
         segment_topically: bool = False,
         extract_atomic_facts: bool = False,
         background: bool = False,
     ) -> dict[str, Any]:
         """Alias for `commit_episode` with `text` parameter."""
+        _enforce_mcp_tool_rbac("ingest_memory")
         return await self.commit_episode(
             app_name=app_name,
             user_id=user_id,
@@ -287,6 +312,7 @@ class MemoryMcpServerTools:
             author=author,
             session_id=session_id,
             extraction_mode=extraction_mode,
+            extraction_profile=extraction_profile,
             segment_topically=segment_topically,
             extract_atomic_facts=extract_atomic_facts,
             background=background,
@@ -334,6 +360,7 @@ class MemoryMcpServerTools:
         steps: list[dict[str, Any]],
     ) -> dict[str, Any]:
         """Writes an agent's tool-execution trace to the Tier 3 Procedural Reasoning subgraph."""
+        _enforce_mcp_tool_rbac("record_decision_trace")
         parsed_steps = [ReasoningTraceStep.model_validate(s) for s in steps]
         await self.service.record_decision_trace(
             app_name=app_name,
@@ -354,6 +381,7 @@ class MemoryMcpServerTools:
         share_in_domain: bool = True,
     ) -> dict[str, Any]:
         """Registers or reinforces a reusable Tier-3 Procedural Playbook via MCP."""
+        _enforce_mcp_tool_rbac("register_playbook")
         pb = await self.service.register_playbook(
             app_name=app_name,
             user_id=user_id,
@@ -383,6 +411,9 @@ class MemoryMcpServerTools:
         Registers a Layer-1 Federated Domain Pack in the platform catalog via MCP
         from explicit `classes`/`relations`, relational `sql_ddl`, or Apache `ossie_yaml`.
         """
+        _enforce_mcp_tool_rbac("register_domain_pack")
+        cp = get_current_principal()
+        eff_t = cp.tenant_id if cp is not None else "*"
         if sql_ddl:
             spec = DomainPackLoader.from_sql_ddl(pack_id, sql_ddl)
         elif ossie_yaml:
@@ -400,8 +431,8 @@ class MemoryMcpServerTools:
                 relations=rel_map,
             )
         if review_with_steward:
-            refined, audit = self.registrar.review_and_refine_domain_pack(
-                spec, auto_register=True
+            refined, audit = await self.registrar.async_review_and_refine_domain_pack(
+                spec, tenant_id=eff_t, auto_register=True
             )
             return {
                 "status": "reviewed_and_registered",
@@ -412,7 +443,7 @@ class MemoryMcpServerTools:
                 "certified": refined.certified,
                 "audit_modifications": audit.modifications_summary,
             }
-        self.registrar.register_domain_pack(spec)
+        await self.registrar.async_register_domain_pack(spec, tenant_id=eff_t)
         return {
             "status": "registered",
             "pack_id": spec.pack_id,
@@ -428,8 +459,11 @@ class MemoryMcpServerTools:
         certified_by: str = "domain_steward",
     ) -> dict[str, Any]:
         """Marks a registered or auto-induced Domain Pack as steward-certified (`certified=True`)."""
-        pack, audit = self.registrar.certify_domain_pack(
-            pack_id=pack_id, certified_by=certified_by
+        _enforce_mcp_tool_rbac("certify_domain_pack")
+        cp = get_current_principal()
+        eff_t = cp.tenant_id if cp is not None else "*"
+        pack, audit = await self.registrar.async_certify_domain_pack(
+            pack_id=pack_id, certified_by=certified_by, tenant_id=eff_t
         )
         return {
             "status": "certified",
@@ -447,6 +481,12 @@ class MemoryMcpServerTools:
         subscribed_domain_packs: list[str] | None = None,
     ) -> dict[str, Any]:
         """Registers an ADK agent app's Governance Tier and Domain Pack subscriptions via MCP."""
+        _enforce_mcp_tool_rbac("register_app_manifest")
+        cp = get_current_principal()
+        if cp is not None:
+            AuthPolicyConfig(enabled=True).authorize_tenant_and_scope(
+                cp, target_tenant_id=tenant_id, target_app_name=app_name
+            )
         manifest = AppMemoryManifest(
             tenant_id=tenant_id,
             app_name=app_name,
@@ -470,6 +510,7 @@ class MemoryMcpServerTools:
         min_support_count: int = 1,
     ) -> dict[str, Any]:
         """Promotes high-confidence quarantined overflow classes & predicates into the governed TBox."""
+        _enforce_mcp_tool_rbac("evolve_app_ontology")
         audit = await self.service.evolve_app_ontology_from_overflow(
             app_name=app_name,
             min_confidence_to_promote=min_confidence_to_promote,
@@ -492,6 +533,7 @@ class MemoryMcpServerTools:
         Cold-Start Autonomous Ontology Induction: synthesizes a Layer-1 `DomainPackSpec`
         from sample conversation transcripts or stored app episodes.
         """
+        _enforce_mcp_tool_rbac("induce_domain_pack")
         pack, audit, stats = await self.service.induce_domain_pack(
             domain_name=domain_name,
             transcripts=transcripts,
@@ -527,12 +569,15 @@ class MemoryMcpServerTools:
         app_name: str | None = None,
     ) -> dict[str, Any]:
         """Inspects registered Domain Packs, circuit-breaker health, audit log count, and optional app TBox."""
+        _enforce_mcp_tool_rbac("inspect_platform_governance")
+        cp = get_current_principal()
+        eff_t = cp.tenant_id if cp is not None else "*"
+        packs_map = await self.registrar.async_list_domain_packs(tenant_id=eff_t)
+        audits = await self.registrar.async_get_audit_log(tenant_id=eff_t)
         out: dict[str, Any] = {
             "circuit_breaker_state": self.service.circuit_breaker.state,
-            "registered_domain_packs": sorted(
-                {p.pack_id for p in self.registrar._domain_packs.values()}
-            ),
-            "audit_log_count": len(self.registrar.audit_log),
+            "registered_domain_packs": sorted(packs_map.keys()),
+            "audit_log_count": len(audits),
         }
         if app_name:
             t_id, a_name = self.service._split_tenant_app(app_name)
@@ -575,6 +620,7 @@ class MemoryMcpServerTools:
         max_chars: int = 2000,
     ) -> dict[str, Any]:
         """Letta/MemGPT-style self-editable Core Working Memory Block (`replace` or `append`)."""
+        _enforce_mcp_tool_rbac("edit_working_memory_block")
         blk = await self.service.async_upsert_working_memory_block(
             app_name=app_name,
             user_id=user_id,
@@ -594,6 +640,7 @@ class MemoryMcpServerTools:
         limit: int = 50,
     ) -> dict[str, Any]:
         """Lists stored episodic & cognitive memories for a user/app."""
+        _enforce_mcp_tool_rbac("list_user_memories")
         items = await self.service.list_user_memories(
             app_name=app_name,
             user_id=user_id,
@@ -609,6 +656,7 @@ class MemoryMcpServerTools:
         limit: int = 50,
     ) -> dict[str, Any]:
         """Returns immutable memory revision audit records (ADD/UPDATE/RESOLVE/EXPIRE/DELETE/MANUAL_EDIT)."""
+        _enforce_mcp_tool_rbac("get_memory_revisions")
         revs = await self.service.async_get_memory_revisions(
             app_name=app_name, user_id=user_id, limit=limit
         )
@@ -836,6 +884,7 @@ class MemoryMcpServerTools:
         Invokes any discovered MCP memory tool dynamically while enforcing full RBAC role checks
         and tenant/app/user scope isolation on `tool_name` and `arguments`.
         """
+        _enforce_mcp_tool_rbac("execute_memory_tool")
         clean_name = tool_name.strip()
         if (
             clean_name not in self.TOOL_NAMES
@@ -909,7 +958,7 @@ def create_mcp_server(
 
         _mcp_ver = _pkg_version("agentic-composite-memory")
     except PackageNotFoundError:
-        _mcp_ver = "0.9.0"
+        _mcp_ver = "1.0.0"
 
     try:
         mcp = _MCPServerClass(
@@ -1339,7 +1388,7 @@ def create_mcp_server(
         name="search_memory_tools",
         title="Discover MCP Memory Tools (Context-Saving Search Mode)",
         description=(
-            "Search the 28-tool platform catalog by keyword or category (`data_plane`, `steward`, `admin`) "
+            "Search the 27-tool platform catalog by keyword or category (`data_plane`, `steward`, `admin`) "
             "to discover parameter schemas on demand without loading all schemas upfront."
         ),
         annotations=_ann(
@@ -1391,10 +1440,11 @@ def create_mcp_server(
             description="Complete catalog of all registered Layer-1 Federated Domain Packs (classes and relations).",
             mime_type="application/json",
         )
-        def resource_domain_packs() -> str:
-            packs = {
-                p.pack_id: p.model_dump() for p in tools.registrar._domain_packs.values()
-            }
+        async def resource_domain_packs() -> str:
+            principal = get_current_principal()
+            eff_t = principal.tenant_id if principal is not None else "*"
+            packs_map = await tools.registrar.async_list_domain_packs(tenant_id=eff_t)
+            packs = {pid: p.model_dump() for pid, p in packs_map.items()}
             return json.dumps({"count": len(packs), "packs": packs}, indent=2)
 
         @mcp.resource(
@@ -1404,17 +1454,11 @@ def create_mcp_server(
             description="Immutable audit trail of all top-down steward reviews and bottom-up overflow promotions.",
             mime_type="application/json",
         )
-        def resource_ontology_audit_log() -> str:
+        async def resource_ontology_audit_log() -> str:
             principal = get_current_principal()
-            entries = [e.model_dump() for e in tools.registrar.audit_log]
-            if principal is not None and not (
-                principal.has_role(MemoryRole.PLATFORM_ADMIN) and principal.tenant_id == "*"
-            ):
-                entries = [
-                    e
-                    for e in entries
-                    if e.get("tenant_id") in (principal.tenant_id, "platform")
-                ]
+            eff_t = principal.tenant_id if principal is not None else "*"
+            audits = await tools.registrar.async_get_audit_log(tenant_id=eff_t)
+            entries = [e.model_dump() for e in audits]
             return json.dumps({"audit_count": len(entries), "entries": entries}, indent=2)
 
         @mcp.resource(

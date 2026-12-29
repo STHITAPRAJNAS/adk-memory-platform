@@ -58,6 +58,7 @@ if TYPE_CHECKING:
         sync_outbox_immediately: bool
         default_extraction_mode: ExtractionMode
         fact_distiller_llm_fn: Any
+        dlp_scrubber_fn: Any
         memory_revisions: list[MemoryRevisionRecord]
         working_memory_blocks: dict[tuple[str, str, str, str], WorkingMemoryBlock]
         _recorded_trace_history: list[dict[str, Any]]
@@ -74,6 +75,8 @@ if TYPE_CHECKING:
         @property
         def maintenance_worker_running(self) -> bool: ...
         def _pg_lifecycle_store(self) -> Any: ...
+        def _scrub_text(self, text: str) -> str: ...
+        def _scrub_value(self, value: Any) -> Any: ...
         def _split_tenant_app(self, app_name: str, user_id: str | None = None) -> tuple[str, str]: ...
         async def _extract_entities_and_edges(
             self,
@@ -128,6 +131,7 @@ if TYPE_CHECKING:
             grpo_controller: Any = None,
             query_decomposer_llm_fn: Any = None,
             relevance_filter_llm_fn: Any = None,
+            preset: str | None = None,
         ) -> SearchMemoryResponse: ...
         async def record_decision_trace(
             self,

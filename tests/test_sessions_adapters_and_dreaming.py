@@ -395,8 +395,20 @@ async def test_opensearch_and_neptune_core_wiring_stack_presets_lifecycle_and_en
             if "doc" in body:
                 rec.update(body["doc"])
             elif "script" in body:
-                rec["attempts"] = int(rec.get("attempts", 0)) + 1
-                rec["status"] = "DEAD_LETTER" if rec["attempts"] >= 5 else "RETRY"
+                src = body["script"].get("source", "")
+                params = body["script"].get("params", {})
+                worker = params.get("worker")
+                if rec.get("locked_by") is not None and worker is not None and rec.get("locked_by") != worker:
+                    return
+                if "ctx._source.status = 'PROCESSED'" in src:
+                    rec["status"] = "PROCESSED"
+                    rec["locked_until"] = None
+                    rec["locked_by"] = None
+                    rec["next_retry_at"] = None
+                    rec["processed_at"] = params.get("now")
+                else:
+                    rec["attempts"] = int(rec.get("attempts", 0)) + 1
+                    rec["status"] = "DEAD_LETTER" if rec["attempts"] >= 5 else "RETRY"
 
         async def delete(self, index: str, id: str, refresh: str = "wait_for"):
             self.docs.pop((index, id), None)
@@ -2215,11 +2227,12 @@ async def test_tracked_sql_migrations_ordering_idempotency_and_checksum_tamper_g
         RuleBasedMockExtractorAdapter,
     )
 
-    # 1. Verify bundled wheel migrations (`001`, `002`, `003`) exist and are ordered
+    # 1. Verify bundled wheel migrations (`001`..`004`) exist and are ordered
     bundled = PostgresPgVectorAdapter.discover_migrations()
-    assert [v for v, _fn, _sql in bundled] == ["001", "002", "003"]
+    assert [v for v, _fn, _sql in bundled] == ["001", "002", "003", "004"]
     assert "FORCE ROW LEVEL SECURITY" in bundled[1][2]
     assert "SET search_path = public, pg_temp" in bundled[2][2]
+    assert "platform_ontology_audit_log" in bundled[3][2]
 
     # 2. Fake asyncpg pool testing ordered execution, case-insensitive VECTOR(1536), idempotency, status, and tamper failure
     mig_dir = tmp_path / "migs"

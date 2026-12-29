@@ -76,6 +76,7 @@ class SearchMemoryRequest(BaseModel):
     session_id: str | None = None
     recency_weight: float | None = None
     recency_half_life_days: float | None = None
+    preset: Literal["fast", "balanced", "deep_multihop"] | None = None
 
 
 class HydratePromptRequest(BaseModel):
@@ -125,6 +126,19 @@ class UpsertUserSessionStateRequest(BaseModel):
     app_name: str
     user_id: str
     state_patch: dict[str, Any] = Field(default_factory=dict)
+
+
+class UpsertSessionCheckpointRequest(BaseModel):
+    app_name: str
+    user_id: str
+    checkpoint_blob_b64: str
+    expected_revision: int | None = None
+    events: list[ActiveSessionTurn] | None = None
+    rolling_summary: str | None = None
+    compacted_event_count: int | None = None
+    consolidated_event_count: int | None = None
+    state: dict[str, Any] | None = None
+    ttl_seconds: int | None = None
 
 
 class RegisterIntentRouteRequest(BaseModel):
@@ -195,6 +209,11 @@ class TriggerAutoDreamRequest(BaseModel):
 class PurgeLineageRequest(BaseModel):
     app_name: str
     user_id: str
+
+
+class ReplayOutboxDlqRequest(BaseModel):
+    tenant_id: str = "*"
+    limit: int = Field(default=100, ge=1, le=5000)
 
 
 class RegisterPlaybookRequest(BaseModel):
@@ -414,6 +433,8 @@ class OutboxPreviewItem(BaseModel):
     tenant_id: str
     operation_type: str
     attempts: int
+    status: str = "PENDING"
+    last_error: str | None = None
 
 
 class OutboxStatusResponse(BaseModel):

@@ -6,6 +6,7 @@ from typing import Any, Mapping, Sequence
 
 import httpx
 
+from .adapters.session_stores import StaleSessionRevisionError
 from .models import (
     ActiveSessionTurn,
     AppMemoryManifest,
@@ -255,6 +256,16 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         """Inspects transactional graph outbox status (`GET /v1/outbox/status`, requires global PLATFORM_ADMIN)."""
         return await self._request("GET", f"/v1/outbox/status?batch_size={batch_size}")
 
+    async def replay_dead_letter_outbox(
+        self, tenant_id: str = "*", limit: int = 100
+    ) -> dict[str, Any]:
+        """Re-queues DEAD_LETTER outbox entries back to PENDING (`POST /v1/outbox/replay-dlq`, requires global PLATFORM_ADMIN)."""
+        return await self._request(
+            "POST",
+            "/v1/outbox/replay-dlq",
+            {"tenant_id": tenant_id, "limit": limit},
+        )
+
     async def get_background_tasks_status(self) -> dict[str, Any]:
         """Inspects app-managed background queue workers, outbox relay, and Auto-Dreaming status (`GET /v1/tasks/status`)."""
         return await self._request("GET", "/v1/tasks/status")
@@ -499,6 +510,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         session_id: str | None = None,
         recency_weight: float | None = None,
         recency_half_life_days: float | None = None,
+        preset: str | None = None,
     ) -> SearchMemoryResponse:
         resp, _trace = await self.search_memory_with_trace(
             app_name=app_name,
@@ -520,6 +532,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
             session_id=session_id,
             recency_weight=recency_weight,
             recency_half_life_days=recency_half_life_days,
+            preset=preset,
         )
         return resp
 
@@ -545,6 +558,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         session_id: str | None = None,
         recency_weight: float | None = None,
         recency_half_life_days: float | None = None,
+        preset: str | None = None,
     ) -> tuple[SearchMemoryResponse, list[dict[str, Any]]]:
         data = await self._request(
             "POST",
@@ -569,6 +583,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "session_id": session_id,
                 "recency_weight": recency_weight,
                 "recency_half_life_days": recency_half_life_days,
+                "preset": preset,
             },
         )
         entries: list[MemoryEntry] = []
@@ -906,6 +921,88 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         )
         return ManagedSessionRecord.model_validate(data.get("session", data))
 
+    async def upsert_managed_session_checkpoint(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        checkpoint_blob_b64: str,
+        expected_revision: int | None = None,
+        events: Sequence[ActiveSessionTurn] | None = None,
+        rolling_summary: str | None = None,
+        compacted_event_count: int | None = None,
+        consolidated_event_count: int | None = None,
+        state: dict[str, Any] | None = None,
+        ttl_seconds: int | None = None,
+    ) -> ManagedSessionRecord:
+        """
+        Atomically persists a LangGraph/agent session checkpoint over REST (`PUT /v1/sessions/{session_id}/checkpoint`)
+        with optimistic Compare-And-Swap (`expected_revision`). Raises `StaleSessionRevisionError` on HTTP 409.
+        """
+        from urllib.parse import quote as _quote
+
+        safe_sid = _quote(session_id, safe="")
+        try:
+            data = await self._request(
+                "PUT",
+                f"/v1/sessions/{safe_sid}/checkpoint",
+                {
+                    "app_name": app_name,
+                    "user_id": user_id,
+                    "checkpoint_blob_b64": checkpoint_blob_b64,
+                    "expected_revision": expected_revision,
+                    "events": (
+                        [e.model_dump(mode="json") for e in events]
+                        if events is not None
+                        else None
+                    ),
+                    "rolling_summary": rolling_summary,
+                    "compacted_event_count": compacted_event_count,
+                    "consolidated_event_count": consolidated_event_count,
+                    "state": state,
+                    "ttl_seconds": ttl_seconds,
+                },
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 409:
+                raise StaleSessionRevisionError(
+                    session_id,
+                    int(expected_revision or 0),
+                    None,
+                ) from exc
+            raise
+        return ManagedSessionRecord.model_validate(data.get("session", data))
+
+    async def upsert_session_checkpoint(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        checkpoint_blob_b64: str,
+        expected_revision: int | None = None,
+        events: Sequence[ActiveSessionTurn] | None = None,
+        rolling_summary: str | None = None,
+        compacted_event_count: int | None = None,
+        consolidated_event_count: int | None = None,
+        state: dict[str, Any] | None = None,
+        ttl_seconds: int | None = None,
+    ) -> ManagedSessionRecord:
+        return await self.upsert_managed_session_checkpoint(
+            app_name=app_name,
+            user_id=user_id,
+            session_id=session_id,
+            checkpoint_blob_b64=checkpoint_blob_b64,
+            expected_revision=expected_revision,
+            events=events,
+            rolling_summary=rolling_summary,
+            compacted_event_count=compacted_event_count,
+            consolidated_event_count=consolidated_event_count,
+            state=state,
+            ttl_seconds=ttl_seconds,
+        )
+
     async def get_managed_session(
         self,
         *,
@@ -913,11 +1010,12 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         user_id: str,
         session_id: str,
     ) -> ManagedSessionRecord | None:
-        from urllib.parse import urlencode
+        from urllib.parse import quote as _quote, urlencode
 
+        safe_sid = _quote(session_id, safe="")
         qs = urlencode({"app_name": app_name, "user_id": user_id})
         try:
-            data = await self._request("GET", f"/v1/sessions/{session_id}?{qs}")
+            data = await self._request("GET", f"/v1/sessions/{safe_sid}?{qs}")
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404:
                 return None
@@ -953,9 +1051,12 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         ttl_seconds: int | None = None,
         summarizer_llm_fn: Any = None,
     ) -> ManagedSessionRecord:
+        from urllib.parse import quote as _quote
+
+        safe_sid = _quote(session_id, safe="")
         data = await self._request(
             "POST",
-            f"/v1/sessions/{session_id}/events",
+            f"/v1/sessions/{safe_sid}/events",
             {
                 "app_name": app_name,
                 "user_id": user_id,
@@ -978,9 +1079,12 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         session_id: str,
         background: bool = False,
     ) -> dict[str, Any]:
+        from urllib.parse import quote as _quote
+
+        safe_sid = _quote(session_id, safe="")
         return await self._request(
             "POST",
-            f"/v1/sessions/{session_id}/consolidate",
+            f"/v1/sessions/{safe_sid}/consolidate",
             {"app_name": app_name, "user_id": user_id, "background": background},
         )
 
@@ -992,8 +1096,9 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         session_id: str,
         consolidate_before_delete: bool = True,
     ) -> bool:
-        from urllib.parse import urlencode
+        from urllib.parse import quote as _quote, urlencode
 
+        safe_sid = _quote(session_id, safe="")
         qs = urlencode(
             {
                 "app_name": app_name,
@@ -1001,7 +1106,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "consolidate_before_delete": str(consolidate_before_delete).lower(),
             }
         )
-        data = await self._request("DELETE", f"/v1/sessions/{session_id}?{qs}")
+        data = await self._request("DELETE", f"/v1/sessions/{safe_sid}?{qs}")
         return bool(data.get("deleted", True))
 
     async def get_managed_user_state(
@@ -1358,9 +1463,31 @@ class CompositeMemoryAdkPlugin(_AdkPluginBase):
             return
 
         session = getattr(ctx_obj, "session", None)
+        sess_state = getattr(session, "state", None)
         all_events = list(getattr(session, "events", None) or [])
         cursor_key = (app_name, user_id, session_id)
-        prev_idx = self._session_event_cursors.get(cursor_key, 0)
+        durable_key = f"_adk_cursor:{session_id}"
+        persisted_cursor = 0
+        if sess_state is not None and hasattr(sess_state, "get"):
+            try:
+                persisted_cursor = int(
+                    sess_state.get("_adk_memory_ingested_cursor", 0) or 0
+                )
+            except (TypeError, ValueError):
+                persisted_cursor = 0
+        if (
+            persisted_cursor == 0
+            and cursor_key not in self._session_event_cursors
+            and hasattr(self.memory_service, "get_managed_user_state")
+        ):
+            try:
+                u_state = await getattr(self.memory_service, "get_managed_user_state")(
+                    app_name=app_name, user_id=user_id
+                )
+                persisted_cursor = int((u_state or {}).get(durable_key, 0) or 0)
+            except Exception:
+                persisted_cursor = 0
+        prev_idx = max(self._session_event_cursors.get(cursor_key, 0), persisted_cursor)
         if prev_idx > len(all_events):
             prev_idx = 0
         delta_events = [
@@ -1372,7 +1499,22 @@ class CompositeMemoryAdkPlugin(_AdkPluginBase):
         if not delta_events and user_content is not None and _extract_adk_content_text(user_content):
             delta_events = [Event(author="user", content=user_content)]
 
-        self._session_event_cursors[cursor_key] = len(all_events)
+        new_cursor = len(all_events)
+        self._session_event_cursors[cursor_key] = new_cursor
+        if sess_state is not None and hasattr(sess_state, "__setitem__"):
+            try:
+                sess_state["_adk_memory_ingested_cursor"] = new_cursor
+            except Exception:
+                pass
+        if new_cursor > 0 and hasattr(self.memory_service, "upsert_managed_user_state"):
+            try:
+                await getattr(self.memory_service, "upsert_managed_user_state")(
+                    app_name=app_name,
+                    user_id=user_id,
+                    state_patch={durable_key: new_cursor},
+                )
+            except Exception:
+                pass
         self._committed_invocations.add(inv_id)
         trace_steps = self._invocation_trace_steps.pop(inv_id, [])
 

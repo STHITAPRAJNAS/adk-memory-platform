@@ -1,5 +1,5 @@
 {
-  "verified_at": "2026-12-29T15:58:42Z",
+  "verified_at": "2026-12-29T18:29:09Z",
   "surfaces_verified": [
     "1. Google ADK A2A Multi-Agent Mesh (:8090 platform_concierge -> :8091 sre_specialist & :8092 crm_specialist)",
     "2. Centralized FastAPI Memory Platform API (:8095 /v1/apps/register, /v1/memory/*, /v1/domains/packs/review, /v1/maintenance/run, /v1/audit/ontology)",
@@ -10,7 +10,7 @@
   ],
   "a2a_agent_turns": {
     "sre_active_query_reply": "[SRE Specialist] Recalled from `domain:t1:sre_infra`:\n[ACTIVE_ONTOLOGY_GRAPH_FACTS]\n- [domain:t1:sre_infra] (checkout-api) -[DEPLOYED_IN_PRIMARY]-> (us-west-2): checkout-api failed over to primary region us-west-2 [valid_from=2026-11-01T00:00:00Z]\n- [domain:t1:sre_infra] (checkout-api) -[READS_FROM]-> (aurora-payments-01): checkout-api reads from aurora-payments-01 [valid_from=2026-01-15T00:00:00Z]\n- [app:t1:sre_specialist] (checkout-api) -[RELATED_TO]-> (experimental-chaos-mesh): [ProposedPredicate=TESTED_WITH_UNREGISTERED_TOOL|Microservice->UnregisteredChaosTool] checkout-api was tested with experimental-chaos-mesh [valid_from=2026-11-01T00:00:00Z]\n\n---\nRemember: checkout-api is deployed in us-east-1 and reads from aurora-payments-01\n---\nRemember: We failed checkout-api over to us-west-2 using experimental-chaos-mesh",
-    "sre_historical_time_travel_2026_06_01_reply": "[SRE Specialist] Recalled from `domain:t1:sre_infra`:\n[ACTIVE_ONTOLOGY_GRAPH_FACTS]\n- [domain:t1:sre_infra] (checkout-api) -[READS_FROM]-> (aurora-payments-01): checkout-api reads from aurora-payments-01 [valid_from=2026-01-15T00:00:00Z]\n- [domain:t1:sre_infra] (checkout-api) -[DEPLOYED_IN_PRIMARY]-> (us-east-1): checkout-api primary region is us-east-1 [valid_from=2026-01-15T00:00:00Z]\n\n---\nRemember: We failed checkout-api over to us-west-2 using experimental-chaos-mesh\n---\nRemember: checkout-api is deployed in us-east-1 and reads from aurora-payments-01",
+    "sre_historical_time_travel_2026_06_01_reply": "[SRE Specialist] Recalled from `domain:t1:sre_infra`:\n[ACTIVE_ONTOLOGY_GRAPH_FACTS]\n- [domain:t1:sre_infra] (checkout-api) -[DEPLOYED_IN_PRIMARY]-> (us-east-1): checkout-api primary region is us-east-1 [valid_from=2026-01-15T00:00:00Z]\n- [domain:t1:sre_infra] (checkout-api) -[READS_FROM]-> (aurora-payments-01): checkout-api reads from aurora-payments-01 [valid_from=2026-01-15T00:00:00Z]\n\n---\nRemember: We failed checkout-api over to us-west-2 using experimental-chaos-mesh\n---\nRemember: checkout-api is deployed in us-east-1 and reads from aurora-payments-01",
     "crm_query_reply": "[CRM Specialist] Recalled from `domain:t1:customer_crm`:\n[ACTIVE_ONTOLOGY_GRAPH_FACTS]\n- [domain:t1:customer_crm] (Acme-Corp) -[SUBSCRIBED_TO_TIER]-> (Enterprise-Platinum): Acme-Corp is subscribed to Enterprise-Platinum tier [valid_from=2026-11-05T00:00:00Z]\n\n---\nRemember: Acme-Corp upgraded to Enterprise-Platinum",
     "cross_domain_isolation_probe_reply": "[CRM Specialist] Recalled from `domain:t1:customer_crm`:\n[ACTIVE_ONTOLOGY_GRAPH_FACTS]\n- [domain:t1:customer_crm] (Acme-Corp) -[SUBSCRIBED_TO_TIER]-> (Enterprise-Platinum): Acme-Corp is subscribed to Enterprise-Platinum tier [valid_from=2026-11-05T00:00:00Z]\n\n---\nRemember: Acme-Corp upgraded to Enterprise-Platinum"
   },
@@ -64,34 +64,34 @@
     ],
     "episodic_memories": [
       {
-        "episode_id": "db62256a-53c8-4487-a5ac-7386f90cdafb",
+        "episode_id": "fd6fb305-74e5-418c-8106-3faff2443d10",
         "tenant_id": "t1",
         "app_name": "sre_specialist",
         "user_id": "sre_operator",
         "namespace": "app:t1:sre_specialist",
         "author": "sre_specialist",
         "content_text": "Remember: checkout-api is deployed in us-east-1 and reads from aurora-payments-01",
-        "created_at": "2026-12-29T15:58:37.654975+00:00"
+        "created_at": "2026-12-29T18:29:04.697801+00:00"
       },
       {
-        "episode_id": "f3916e11-9c3e-47bc-b5ac-2fce60239388",
+        "episode_id": "9e33d7e7-21ad-45b7-8eaa-081aa1b0652b",
         "tenant_id": "t1",
         "app_name": "sre_specialist",
         "user_id": "sre_operator",
         "namespace": "app:t1:sre_specialist",
         "author": "sre_specialist",
         "content_text": "Remember: We failed checkout-api over to us-west-2 using experimental-chaos-mesh",
-        "created_at": "2026-12-29T15:58:38.774217+00:00"
+        "created_at": "2026-12-29T18:29:05.319277+00:00"
       },
       {
-        "episode_id": "31e3af38-213e-4bcc-8a8d-49c4b1c3cad8",
+        "episode_id": "cccaab61-0df6-4b70-a36f-e195348670ca",
         "tenant_id": "t1",
         "app_name": "crm_specialist",
         "user_id": "crm_account_exec",
         "namespace": "app:t1:crm_specialist",
         "author": "crm_specialist",
         "content_text": "Remember: Acme-Corp upgraded to Enterprise-Platinum",
-        "created_at": "2026-12-29T15:58:39.894737+00:00"
+        "created_at": "2026-12-29T18:29:06.464894+00:00"
       }
     ],
     "graph_seed_index": [
@@ -216,23 +216,23 @@
     "bitemporal_edges": [
       {
         "source": "checkout-api",
-        "predicate": "READS_FROM",
-        "target": "aurora-payments-01",
-        "namespace": "domain:t1:sre_infra",
-        "t_valid": "2026-01-15T00:00:00Z",
-        "t_invalid": "ACTIVE",
-        "confidence": 0.95,
-        "source_episode_id": "db62256a-53c8-4487-a5ac-7386f90cdafb"
-      },
-      {
-        "source": "checkout-api",
         "predicate": "DEPLOYED_IN_PRIMARY",
         "target": "us-east-1",
         "namespace": "domain:t1:sre_infra",
         "t_valid": "2026-01-15T00:00:00Z",
         "t_invalid": "2026-11-01T00:00:00Z",
         "confidence": 0.95,
-        "source_episode_id": "db62256a-53c8-4487-a5ac-7386f90cdafb"
+        "source_episode_id": "fd6fb305-74e5-418c-8106-3faff2443d10"
+      },
+      {
+        "source": "checkout-api",
+        "predicate": "READS_FROM",
+        "target": "aurora-payments-01",
+        "namespace": "domain:t1:sre_infra",
+        "t_valid": "2026-01-15T00:00:00Z",
+        "t_invalid": "ACTIVE",
+        "confidence": 0.95,
+        "source_episode_id": "fd6fb305-74e5-418c-8106-3faff2443d10"
       },
       {
         "source": "checkout-api",
@@ -242,7 +242,7 @@
         "t_valid": "2026-11-01T00:00:00Z",
         "t_invalid": "ACTIVE",
         "confidence": 0.9,
-        "source_episode_id": "f3916e11-9c3e-47bc-b5ac-2fce60239388"
+        "source_episode_id": "9e33d7e7-21ad-45b7-8eaa-081aa1b0652b"
       },
       {
         "source": "checkout-api",
@@ -252,7 +252,7 @@
         "t_valid": "2026-11-01T00:00:00Z",
         "t_invalid": "ACTIVE",
         "confidence": 0.96,
-        "source_episode_id": "f3916e11-9c3e-47bc-b5ac-2fce60239388"
+        "source_episode_id": "9e33d7e7-21ad-45b7-8eaa-081aa1b0652b"
       },
       {
         "source": "Acme-Corp",
@@ -262,7 +262,7 @@
         "t_valid": "2026-11-05T00:00:00Z",
         "t_invalid": "ACTIVE",
         "confidence": 0.95,
-        "source_episode_id": "31e3af38-213e-4bcc-8a8d-49c4b1c3cad8"
+        "source_episode_id": "cccaab61-0df6-4b70-a36f-e195348670ca"
       }
     ],
     "procedural_reasoning_trace_steps": 2
@@ -282,13 +282,770 @@
         ],
         "resolution_summary": "Standard Route53 + Aurora failover playbook for checkout-api",
         "success_count": 2,
-        "updated_at": "2026-12-29T15:58:40.774695+00:00"
+        "updated_at": "2026-12-29T18:29:07.320090+00:00"
       }
     ]
   },
   "ontology_steward_audit_log": [
     {
-      "audit_id": "aud_4c0b10a0affd",
+      "audit_id": "aud_800475bd5871",
+      "tenant_id": "ent_retail_feb3a9",
+      "target_id": "retail_fulfillment@1.0.0",
+      "action": "REGISTER_DOMAIN_PACK",
+      "previous_version": "0.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "RetailStore": "p:SpatialLocation",
+        "FulfillmentCenter": "p:SpatialLocation"
+      },
+      "added_or_modified_relations": {
+        "PRIMARY_FULFILLMENT_CENTER": {
+          "predicate": "PRIMARY_FULFILLMENT_CENTER",
+          "description": "Active primary fulfillment warehouse serving a retail store",
+          "range_class": "FulfillmentCenter",
+          "domain_class": "RetailStore",
+          "is_functional": true,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Registered domain pack 'retail_fulfillment@1.0.0'"
+      ],
+      "triggered_by": "domain_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T17:48:57.527317+00:00"
+    },
+    {
+      "audit_id": "aud_8baa757bf491",
+      "tenant_id": "rls_ta_949598f6",
+      "target_id": "retail_private_rls_ta_949598f6@1.0.0",
+      "action": "REGISTER_DOMAIN_PACK",
+      "previous_version": "0.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "LoyaltyMember": "p:Actor"
+      },
+      "added_or_modified_relations": {},
+      "modifications_summary": [
+        "Registered domain pack 'retail_private_rls_ta_949598f6@1.0.0'"
+      ],
+      "triggered_by": "domain_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T17:50:22.256121+00:00"
+    },
+    {
+      "audit_id": "aud_8cce16a2d14f",
+      "tenant_id": "rls_ta_949598f6",
+      "target_id": "retail_private_rls_ta_949598f6@1.0.0",
+      "action": "CERTIFY_DOMAIN_PACK",
+      "previous_version": "1.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "LoyaltyMember": "p:Actor"
+      },
+      "added_or_modified_relations": {},
+      "modifications_summary": [
+        "Domain pack 'retail_private_rls_ta_949598f6@1.0.0' certified by 'steward_pg'"
+      ],
+      "triggered_by": "steward_pg",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T17:50:22.681514+00:00"
+    },
+    {
+      "audit_id": "aud_d97ae2c6c15c",
+      "tenant_id": "*",
+      "target_id": "finops@v1.0",
+      "action": "LLM_REVIEW_AND_REFINE",
+      "previous_version": "1.0.0",
+      "new_version": "1.0.1",
+      "added_or_modified_classes": {
+        "CloudBudget": "p:Object",
+        "FinOpsOwner": "p:Actor"
+      },
+      "added_or_modified_relations": {
+        "OWNED_BY_PRIMARY": {
+          "predicate": "OWNED_BY_PRIMARY",
+          "description": "",
+          "range_class": "FinOpsOwner",
+          "domain_class": "CloudBudget",
+          "is_functional": true,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Rooted unanchored class 'CloudBudget' under Layer 0 'p:Object'",
+        "Rooted unanchored class 'FinOpsOwner' under Layer 0 'p:Actor'",
+        "Normalized predicate 'owned-by-primary' -> 'OWNED_BY_PRIMARY'",
+        "Enabled bi-temporal functional invalidation (is_functional=True) on singular-state predicate 'OWNED_BY_PRIMARY'"
+      ],
+      "triggered_by": "ontology_intelligence_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T17:52:38.722404+00:00"
+    },
+    {
+      "audit_id": "aud_170b1ec0b12a",
+      "tenant_id": "t_bench",
+      "target_id": "secops_auditor",
+      "action": "AUTO_EVOLVE_FROM_OVERFLOW",
+      "previous_version": "1.0.0",
+      "new_version": "1.1.0",
+      "added_or_modified_classes": {
+        "ZeroDayVulnerability": "p:Concept"
+      },
+      "added_or_modified_relations": {
+        "MITIGATED_BY_WAF_RULE": {
+          "predicate": "MITIGATED_BY_WAF_RULE",
+          "description": "Auto-promoted from Neo4j emergent runtime overflow",
+          "range_class": "ZeroDayVulnerability",
+          "domain_class": "Microservice",
+          "is_functional": false,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Promoted emergent class 'ZeroDayVulnerability' -> 'p:Concept' from PostgreSQL quarantined overflow (support=1)",
+        "Promoted emergent relation 'MITIGATED_BY_WAF_RULE' (Microservice -> ZeroDayVulnerability, functional=False, support=1)"
+      ],
+      "triggered_by": "overflow_auto_evolution_steward",
+      "source_episode_ids": [
+        "13bd9c63-6bc8-43a7-91a7-c6c2f77cffa1"
+      ],
+      "timestamp": "2026-12-29T17:52:43.207440+00:00"
+    },
+    {
+      "audit_id": "aud_021aa31d8558",
+      "tenant_id": "ent_corp_5024d2",
+      "target_id": "retail_ent@1.0.0",
+      "action": "LLM_REVIEW_AND_REFINE",
+      "previous_version": "1.0.0",
+      "new_version": "1.0.1",
+      "added_or_modified_classes": {
+        "CustomerOrder": "Retail customer order",
+        "FulfillmentCenter": "Warehouse or locker node",
+        "Retail customer order": "p:Event",
+        "Warehouse or locker node": "p:Object"
+      },
+      "added_or_modified_relations": {
+        "FULFILLED_BY": {
+          "predicate": "FULFILLED_BY",
+          "description": "",
+          "range_class": "owl:Thing",
+          "domain_class": "owl:Thing",
+          "is_functional": true,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Added missing intermediate parent class 'Retail customer order' -> 'p:Event'",
+        "Added missing intermediate parent class 'Warehouse or locker node' -> 'p:Object'"
+      ],
+      "triggered_by": "ontology_intelligence_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T17:54:11.070348+00:00"
+    },
+    {
+      "audit_id": "aud_5652df16d0de",
+      "tenant_id": "ent_corp_5024d2",
+      "target_id": "retail_ent@1.0.0",
+      "action": "CERTIFY_DOMAIN_PACK",
+      "previous_version": "1.0.1",
+      "new_version": "1.0.1",
+      "added_or_modified_classes": {
+        "CustomerOrder": "Retail customer order",
+        "FulfillmentCenter": "Warehouse or locker node",
+        "Retail customer order": "p:Event",
+        "Warehouse or locker node": "p:Object"
+      },
+      "added_or_modified_relations": {
+        "FULFILLED_BY": {
+          "predicate": "FULFILLED_BY",
+          "description": "",
+          "range_class": "owl:Thing",
+          "domain_class": "owl:Thing",
+          "is_functional": true,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Domain pack 'retail_ent@1.0.0' certified by 'chief_ontology_steward'"
+      ],
+      "triggered_by": "chief_ontology_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T17:54:11.114554+00:00"
+    },
+    {
+      "audit_id": "aud_dae53664d707",
+      "tenant_id": "ent_corp_5024d2",
+      "target_id": "sre_ent@1.0.0",
+      "action": "LLM_REVIEW_AND_REFINE",
+      "previous_version": "1.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "CloudService": "p:Object",
+        "DatabaseCluster": "p:Object",
+        "ServiceClusterLink": "p:Object"
+      },
+      "added_or_modified_relations": {
+        "HAS_CLUSTER": {
+          "predicate": "HAS_CLUSTER",
+          "description": "Induced from SQL foreign key ServiceClusterLink.cluster_id -> DatabaseCluster",
+          "range_class": "DatabaseCluster",
+          "domain_class": "ServiceClusterLink",
+          "is_functional": true,
+          "is_transitive": false
+        },
+        "HAS_SERVICE": {
+          "predicate": "HAS_SERVICE",
+          "description": "Induced from SQL foreign key ServiceClusterLink.service_id -> CloudService",
+          "range_class": "CloudService",
+          "domain_class": "ServiceClusterLink",
+          "is_functional": true,
+          "is_transitive": false
+        },
+        "INCLUDES_DATABASE_CLUSTER": {
+          "predicate": "INCLUDES_DATABASE_CLUSTER",
+          "description": "Many-to-many join relation induced via bridge table ServiceClusterLink",
+          "range_class": "DatabaseCluster",
+          "domain_class": "CloudService",
+          "is_functional": false,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Verified clean: no schema modifications required"
+      ],
+      "triggered_by": "ontology_intelligence_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T17:54:11.131204+00:00"
+    },
+    {
+      "audit_id": "aud_e289f2712082",
+      "tenant_id": "ent_corp_5024d2",
+      "target_id": "hr_compliance_bot",
+      "action": "AUTO_EVOLVE_FROM_OVERFLOW",
+      "previous_version": "1.0.0",
+      "new_version": "1.1.0",
+      "added_or_modified_classes": {
+        "AuditControl": "p:Event",
+        "ComplianceCertification": "p:Concept"
+      },
+      "added_or_modified_relations": {
+        "REQUIRES_ATTESTATION": {
+          "predicate": "REQUIRES_ATTESTATION",
+          "description": "Auto-promoted from Neo4j emergent runtime overflow",
+          "range_class": "AuditControl",
+          "domain_class": "ComplianceCertification",
+          "is_functional": false,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Promoted emergent class 'ComplianceCertification' -> 'p:Concept' from PostgreSQL quarantined overflow (support=1)",
+        "Promoted emergent class 'AuditControl' -> 'p:Event' from PostgreSQL quarantined overflow (support=1)",
+        "Promoted emergent relation 'REQUIRES_ATTESTATION' (ComplianceCertification -> AuditControl, functional=False, support=1)"
+      ],
+      "triggered_by": "overflow_auto_evolution_steward",
+      "source_episode_ids": [
+        "b2fd29c3-8350-49dc-a404-7b12a2f3aadf"
+      ],
+      "timestamp": "2026-12-29T17:54:15.094928+00:00"
+    },
+    {
+      "audit_id": "aud_e0914cd93f7f",
+      "tenant_id": "ent_retail_0e3f1f",
+      "target_id": "retail_fulfillment@1.0.0",
+      "action": "REGISTER_DOMAIN_PACK",
+      "previous_version": "0.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "RetailStore": "p:SpatialLocation",
+        "FulfillmentCenter": "p:SpatialLocation"
+      },
+      "added_or_modified_relations": {
+        "PRIMARY_FULFILLMENT_CENTER": {
+          "predicate": "PRIMARY_FULFILLMENT_CENTER",
+          "description": "Active primary fulfillment warehouse serving a retail store",
+          "range_class": "FulfillmentCenter",
+          "domain_class": "RetailStore",
+          "is_functional": true,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Registered domain pack 'retail_fulfillment@1.0.0'"
+      ],
+      "triggered_by": "domain_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T17:55:42.205976+00:00"
+    },
+    {
+      "audit_id": "aud_46ba914cdb63",
+      "tenant_id": "rls_ta_c8571eff",
+      "target_id": "retail_private_rls_ta_c8571eff@1.0.0",
+      "action": "REGISTER_DOMAIN_PACK",
+      "previous_version": "0.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "LoyaltyMember": "p:Actor"
+      },
+      "added_or_modified_relations": {},
+      "modifications_summary": [
+        "Registered domain pack 'retail_private_rls_ta_c8571eff@1.0.0'"
+      ],
+      "triggered_by": "domain_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T17:57:10.038591+00:00"
+    },
+    {
+      "audit_id": "aud_b0d3f82bc616",
+      "tenant_id": "rls_ta_c8571eff",
+      "target_id": "retail_private_rls_ta_c8571eff@1.0.0",
+      "action": "CERTIFY_DOMAIN_PACK",
+      "previous_version": "1.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "LoyaltyMember": "p:Actor"
+      },
+      "added_or_modified_relations": {},
+      "modifications_summary": [
+        "Domain pack 'retail_private_rls_ta_c8571eff@1.0.0' certified by 'steward_pg'"
+      ],
+      "triggered_by": "steward_pg",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T17:57:10.583140+00:00"
+    },
+    {
+      "audit_id": "aud_bd76e6828da1",
+      "tenant_id": "rls_ta_48206c18",
+      "target_id": "retail_private_rls_ta_48206c18@1.0.0",
+      "action": "REGISTER_DOMAIN_PACK",
+      "previous_version": "0.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "LoyaltyMember": "p:Actor"
+      },
+      "added_or_modified_relations": {},
+      "modifications_summary": [
+        "Registered domain pack 'retail_private_rls_ta_48206c18@1.0.0'"
+      ],
+      "triggered_by": "domain_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:03:34.827548+00:00"
+    },
+    {
+      "audit_id": "aud_34bf5470d6a2",
+      "tenant_id": "rls_ta_48206c18",
+      "target_id": "retail_private_rls_ta_48206c18@1.0.0",
+      "action": "CERTIFY_DOMAIN_PACK",
+      "previous_version": "1.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "LoyaltyMember": "p:Actor"
+      },
+      "added_or_modified_relations": {},
+      "modifications_summary": [
+        "Domain pack 'retail_private_rls_ta_48206c18@1.0.0' certified by 'steward_pg'"
+      ],
+      "triggered_by": "steward_pg",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:03:35.401498+00:00"
+    },
+    {
+      "audit_id": "aud_5666c5678a18",
+      "tenant_id": "ent_retail_aee3aa",
+      "target_id": "retail_fulfillment@1.0.0",
+      "action": "REGISTER_DOMAIN_PACK",
+      "previous_version": "0.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "RetailStore": "p:SpatialLocation",
+        "FulfillmentCenter": "p:SpatialLocation"
+      },
+      "added_or_modified_relations": {
+        "PRIMARY_FULFILLMENT_CENTER": {
+          "predicate": "PRIMARY_FULFILLMENT_CENTER",
+          "description": "Active primary fulfillment warehouse serving a retail store",
+          "range_class": "FulfillmentCenter",
+          "domain_class": "RetailStore",
+          "is_functional": true,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Registered domain pack 'retail_fulfillment@1.0.0'"
+      ],
+      "triggered_by": "domain_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:20:28.471966+00:00"
+    },
+    {
+      "audit_id": "aud_aa76c33e31ca",
+      "tenant_id": "rls_ta_8bfe96c9",
+      "target_id": "retail_private_rls_ta_8bfe96c9@1.0.0",
+      "action": "REGISTER_DOMAIN_PACK",
+      "previous_version": "0.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "LoyaltyMember": "p:Actor"
+      },
+      "added_or_modified_relations": {},
+      "modifications_summary": [
+        "Registered domain pack 'retail_private_rls_ta_8bfe96c9@1.0.0'"
+      ],
+      "triggered_by": "domain_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:21:34.123950+00:00"
+    },
+    {
+      "audit_id": "aud_34982512ea76",
+      "tenant_id": "rls_ta_8bfe96c9",
+      "target_id": "retail_private_rls_ta_8bfe96c9@1.0.0",
+      "action": "CERTIFY_DOMAIN_PACK",
+      "previous_version": "1.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "LoyaltyMember": "p:Actor"
+      },
+      "added_or_modified_relations": {},
+      "modifications_summary": [
+        "Domain pack 'retail_private_rls_ta_8bfe96c9@1.0.0' certified by 'steward_pg'"
+      ],
+      "triggered_by": "steward_pg",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:21:34.647178+00:00"
+    },
+    {
+      "audit_id": "aud_ca6526d8f3a7",
+      "tenant_id": "*",
+      "target_id": "global_shared_pack_02bd1679@1.0.0",
+      "action": "REGISTER_DOMAIN_PACK",
+      "previous_version": "0.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "GlobalStore": "p:SpatialLocation"
+      },
+      "added_or_modified_relations": {},
+      "modifications_summary": [
+        "Registered domain pack 'global_shared_pack_02bd1679@1.0.0'"
+      ],
+      "triggered_by": "domain_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:21:35.146460+00:00"
+    },
+    {
+      "audit_id": "aud_68b6df446e66",
+      "tenant_id": "*",
+      "target_id": "finops@v1.0",
+      "action": "LLM_REVIEW_AND_REFINE",
+      "previous_version": "1.0.0",
+      "new_version": "1.0.1",
+      "added_or_modified_classes": {
+        "CloudBudget": "p:Object",
+        "FinOpsOwner": "p:Actor"
+      },
+      "added_or_modified_relations": {
+        "OWNED_BY_PRIMARY": {
+          "predicate": "OWNED_BY_PRIMARY",
+          "description": "",
+          "range_class": "FinOpsOwner",
+          "domain_class": "CloudBudget",
+          "is_functional": true,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Rooted unanchored class 'CloudBudget' under Layer 0 'p:Object'",
+        "Rooted unanchored class 'FinOpsOwner' under Layer 0 'p:Actor'",
+        "Normalized predicate 'owned-by-primary' -> 'OWNED_BY_PRIMARY'",
+        "Enabled bi-temporal functional invalidation (is_functional=True) on singular-state predicate 'OWNED_BY_PRIMARY'"
+      ],
+      "triggered_by": "ontology_intelligence_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:24:06.009642+00:00"
+    },
+    {
+      "audit_id": "aud_db8d4d139220",
+      "tenant_id": "t_bench",
+      "target_id": "secops_auditor",
+      "action": "AUTO_EVOLVE_FROM_OVERFLOW",
+      "previous_version": "1.0.0",
+      "new_version": "1.1.0",
+      "added_or_modified_classes": {
+        "ZeroDayVulnerability": "p:Concept"
+      },
+      "added_or_modified_relations": {
+        "MITIGATED_BY_WAF_RULE": {
+          "predicate": "MITIGATED_BY_WAF_RULE",
+          "description": "Auto-promoted from Neo4j emergent runtime overflow",
+          "range_class": "ZeroDayVulnerability",
+          "domain_class": "Microservice",
+          "is_functional": false,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Promoted emergent class 'ZeroDayVulnerability' -> 'p:Concept' from PostgreSQL quarantined overflow (support=1)",
+        "Promoted emergent relation 'MITIGATED_BY_WAF_RULE' (Microservice -> ZeroDayVulnerability, functional=False, support=1)"
+      ],
+      "triggered_by": "overflow_auto_evolution_steward",
+      "source_episode_ids": [
+        "9f1c0f13-7ae9-495a-aa93-3841acc3b779"
+      ],
+      "timestamp": "2026-12-29T18:24:09.615112+00:00"
+    },
+    {
+      "audit_id": "aud_16ea192ac0c1",
+      "tenant_id": "ent_corp_823bfe",
+      "target_id": "retail_ent@1.0.0",
+      "action": "LLM_REVIEW_AND_REFINE",
+      "previous_version": "1.0.0",
+      "new_version": "1.0.1",
+      "added_or_modified_classes": {
+        "CustomerOrder": "Retail customer order",
+        "FulfillmentCenter": "Warehouse or locker node",
+        "Retail customer order": "p:Event",
+        "Warehouse or locker node": "p:Object"
+      },
+      "added_or_modified_relations": {
+        "FULFILLED_BY": {
+          "predicate": "FULFILLED_BY",
+          "description": "",
+          "range_class": "owl:Thing",
+          "domain_class": "owl:Thing",
+          "is_functional": true,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Added missing intermediate parent class 'Retail customer order' -> 'p:Event'",
+        "Added missing intermediate parent class 'Warehouse or locker node' -> 'p:Object'"
+      ],
+      "triggered_by": "ontology_intelligence_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:24:32.558527+00:00"
+    },
+    {
+      "audit_id": "aud_259a506b9b36",
+      "tenant_id": "ent_corp_823bfe",
+      "target_id": "retail_ent@1.0.0",
+      "action": "CERTIFY_DOMAIN_PACK",
+      "previous_version": "1.0.1",
+      "new_version": "1.0.1",
+      "added_or_modified_classes": {
+        "CustomerOrder": "Retail customer order",
+        "FulfillmentCenter": "Warehouse or locker node",
+        "Retail customer order": "p:Event",
+        "Warehouse or locker node": "p:Object"
+      },
+      "added_or_modified_relations": {
+        "FULFILLED_BY": {
+          "predicate": "FULFILLED_BY",
+          "description": "",
+          "range_class": "owl:Thing",
+          "domain_class": "owl:Thing",
+          "is_functional": true,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Domain pack 'retail_ent@1.0.0' certified by 'chief_ontology_steward'"
+      ],
+      "triggered_by": "chief_ontology_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:24:32.596239+00:00"
+    },
+    {
+      "audit_id": "aud_f413f028fe80",
+      "tenant_id": "ent_corp_823bfe",
+      "target_id": "sre_ent@1.0.0",
+      "action": "LLM_REVIEW_AND_REFINE",
+      "previous_version": "1.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "CloudService": "p:Object",
+        "DatabaseCluster": "p:Object",
+        "ServiceClusterLink": "p:Object"
+      },
+      "added_or_modified_relations": {
+        "HAS_CLUSTER": {
+          "predicate": "HAS_CLUSTER",
+          "description": "Induced from SQL foreign key ServiceClusterLink.cluster_id -> DatabaseCluster",
+          "range_class": "DatabaseCluster",
+          "domain_class": "ServiceClusterLink",
+          "is_functional": true,
+          "is_transitive": false
+        },
+        "HAS_SERVICE": {
+          "predicate": "HAS_SERVICE",
+          "description": "Induced from SQL foreign key ServiceClusterLink.service_id -> CloudService",
+          "range_class": "CloudService",
+          "domain_class": "ServiceClusterLink",
+          "is_functional": true,
+          "is_transitive": false
+        },
+        "INCLUDES_DATABASE_CLUSTER": {
+          "predicate": "INCLUDES_DATABASE_CLUSTER",
+          "description": "Many-to-many join relation induced via bridge table ServiceClusterLink",
+          "range_class": "DatabaseCluster",
+          "domain_class": "CloudService",
+          "is_functional": false,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Verified clean: no schema modifications required"
+      ],
+      "triggered_by": "ontology_intelligence_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:24:32.613683+00:00"
+    },
+    {
+      "audit_id": "aud_5c3c85830175",
+      "tenant_id": "ent_corp_823bfe",
+      "target_id": "hr_compliance_bot",
+      "action": "AUTO_EVOLVE_FROM_OVERFLOW",
+      "previous_version": "1.0.0",
+      "new_version": "1.1.0",
+      "added_or_modified_classes": {
+        "AuditControl": "p:Event",
+        "ComplianceCertification": "p:Concept"
+      },
+      "added_or_modified_relations": {
+        "REQUIRES_ATTESTATION": {
+          "predicate": "REQUIRES_ATTESTATION",
+          "description": "Auto-promoted from Neo4j emergent runtime overflow",
+          "range_class": "AuditControl",
+          "domain_class": "ComplianceCertification",
+          "is_functional": false,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Promoted emergent class 'ComplianceCertification' -> 'p:Concept' from PostgreSQL quarantined overflow (support=1)",
+        "Promoted emergent class 'AuditControl' -> 'p:Event' from PostgreSQL quarantined overflow (support=1)",
+        "Promoted emergent relation 'REQUIRES_ATTESTATION' (ComplianceCertification -> AuditControl, functional=False, support=1)"
+      ],
+      "triggered_by": "overflow_auto_evolution_steward",
+      "source_episode_ids": [
+        "548617ed-67d9-4273-b28f-43fc2c9d6a90"
+      ],
+      "timestamp": "2026-12-29T18:24:35.558621+00:00"
+    },
+    {
+      "audit_id": "aud_847ac879ea5e",
+      "tenant_id": "ent_retail_42f128",
+      "target_id": "retail_fulfillment@1.0.0",
+      "action": "REGISTER_DOMAIN_PACK",
+      "previous_version": "0.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "RetailStore": "p:SpatialLocation",
+        "FulfillmentCenter": "p:SpatialLocation"
+      },
+      "added_or_modified_relations": {
+        "PRIMARY_FULFILLMENT_CENTER": {
+          "predicate": "PRIMARY_FULFILLMENT_CENTER",
+          "description": "Active primary fulfillment warehouse serving a retail store",
+          "range_class": "FulfillmentCenter",
+          "domain_class": "RetailStore",
+          "is_functional": true,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Registered domain pack 'retail_fulfillment@1.0.0'"
+      ],
+      "triggered_by": "domain_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:25:23.765836+00:00"
+    },
+    {
+      "audit_id": "aud_637b8a10515a",
+      "tenant_id": "rls_ta_f49c5b9c",
+      "target_id": "retail_private_rls_ta_f49c5b9c@1.0.0",
+      "action": "REGISTER_DOMAIN_PACK",
+      "previous_version": "0.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "LoyaltyMember": "p:Actor"
+      },
+      "added_or_modified_relations": {},
+      "modifications_summary": [
+        "Registered domain pack 'retail_private_rls_ta_f49c5b9c@1.0.0'"
+      ],
+      "triggered_by": "domain_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:26:24.083729+00:00"
+    },
+    {
+      "audit_id": "aud_6fc3ce5dc22c",
+      "tenant_id": "rls_ta_f49c5b9c",
+      "target_id": "retail_private_rls_ta_f49c5b9c@1.0.0",
+      "action": "CERTIFY_DOMAIN_PACK",
+      "previous_version": "1.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "LoyaltyMember": "p:Actor"
+      },
+      "added_or_modified_relations": {},
+      "modifications_summary": [
+        "Domain pack 'retail_private_rls_ta_f49c5b9c@1.0.0' certified by 'steward_pg'"
+      ],
+      "triggered_by": "steward_pg",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:26:24.660918+00:00"
+    },
+    {
+      "audit_id": "aud_0f28898c7de5",
+      "tenant_id": "*",
+      "target_id": "global_shared_pack_0b5bc503@1.0.0",
+      "action": "REGISTER_DOMAIN_PACK",
+      "previous_version": "0.0.0",
+      "new_version": "1.0.0",
+      "added_or_modified_classes": {
+        "GlobalStore": "p:SpatialLocation"
+      },
+      "added_or_modified_relations": {},
+      "modifications_summary": [
+        "Registered domain pack 'global_shared_pack_0b5bc503@1.0.0'"
+      ],
+      "triggered_by": "domain_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:26:25.167212+00:00"
+    },
+    {
+      "audit_id": "aud_0d206e166881",
+      "tenant_id": "*",
+      "target_id": "finops@v1.0",
+      "action": "LLM_REVIEW_AND_REFINE",
+      "previous_version": "1.0.0",
+      "new_version": "1.0.1",
+      "added_or_modified_classes": {
+        "CloudBudget": "p:Object",
+        "FinOpsOwner": "p:Actor"
+      },
+      "added_or_modified_relations": {
+        "OWNED_BY_PRIMARY": {
+          "predicate": "OWNED_BY_PRIMARY",
+          "description": "",
+          "range_class": "FinOpsOwner",
+          "domain_class": "CloudBudget",
+          "is_functional": true,
+          "is_transitive": false
+        }
+      },
+      "modifications_summary": [
+        "Rooted unanchored class 'CloudBudget' under Layer 0 'p:Object'",
+        "Rooted unanchored class 'FinOpsOwner' under Layer 0 'p:Actor'",
+        "Normalized predicate 'owned-by-primary' -> 'OWNED_BY_PRIMARY'",
+        "Enabled bi-temporal functional invalidation (is_functional=True) on singular-state predicate 'OWNED_BY_PRIMARY'"
+      ],
+      "triggered_by": "ontology_intelligence_steward",
+      "source_episode_ids": [],
+      "timestamp": "2026-12-29T18:29:07.357045+00:00"
+    },
+    {
+      "audit_id": "aud_909995818787",
       "tenant_id": "platform",
       "target_id": "customer_crm@v2.0",
       "action": "REGISTER_DOMAIN_PACK",
@@ -331,10 +1088,10 @@
       ],
       "triggered_by": "domain_steward",
       "source_episode_ids": [],
-      "timestamp": "2026-12-29T15:58:32.872950+00:00"
+      "timestamp": "2026-12-29T18:28:59.752408+00:00"
     },
     {
-      "audit_id": "aud_1fa67257260b",
+      "audit_id": "aud_225fbae70fa4",
       "tenant_id": "platform",
       "target_id": "clinical_trials@v1.0",
       "action": "REGISTER_DOMAIN_PACK",
@@ -377,10 +1134,10 @@
       ],
       "triggered_by": "domain_steward",
       "source_episode_ids": [],
-      "timestamp": "2026-12-29T15:58:32.872950+00:00"
+      "timestamp": "2026-12-29T18:28:59.752939+00:00"
     },
     {
-      "audit_id": "aud_4914841ecad4",
+      "audit_id": "aud_cf598e6f8a96",
       "tenant_id": "platform",
       "target_id": "retail_omnichannel@1.0.0",
       "action": "REGISTER_DOMAIN_PACK",
@@ -452,10 +1209,10 @@
       ],
       "triggered_by": "domain_steward",
       "source_episode_ids": [],
-      "timestamp": "2026-12-29T15:58:32.872950+00:00"
+      "timestamp": "2026-12-29T18:28:59.752939+00:00"
     },
     {
-      "audit_id": "aud_a9fca25e15a3",
+      "audit_id": "aud_e6fb86783222",
       "tenant_id": "platform",
       "target_id": "sre_infra@v1.2",
       "action": "REGISTER_DOMAIN_PACK",
@@ -518,38 +1275,7 @@
       ],
       "triggered_by": "domain_steward",
       "source_episode_ids": [],
-      "timestamp": "2026-12-29T15:58:32.873950+00:00"
-    },
-    {
-      "audit_id": "aud_2744989504c4",
-      "tenant_id": "platform",
-      "target_id": "finops@v1.0",
-      "action": "LLM_REVIEW_AND_REFINE",
-      "previous_version": "1.0.0",
-      "new_version": "1.0.1",
-      "added_or_modified_classes": {
-        "CloudBudget": "p:Object",
-        "FinOpsOwner": "p:Actor"
-      },
-      "added_or_modified_relations": {
-        "OWNED_BY_PRIMARY": {
-          "predicate": "OWNED_BY_PRIMARY",
-          "domain_class": "CloudBudget",
-          "range_class": "FinOpsOwner",
-          "is_functional": true,
-          "is_transitive": false,
-          "description": ""
-        }
-      },
-      "modifications_summary": [
-        "Rooted unanchored class 'CloudBudget' under Layer 0 'p:Object'",
-        "Rooted unanchored class 'FinOpsOwner' under Layer 0 'p:Actor'",
-        "Normalized predicate 'owned-by-primary' -> 'OWNED_BY_PRIMARY'",
-        "Enabled bi-temporal functional invalidation (is_functional=True) on singular-state predicate 'OWNED_BY_PRIMARY'"
-      ],
-      "triggered_by": "ontology_intelligence_steward",
-      "source_episode_ids": [],
-      "timestamp": "2026-12-29T15:58:40.800857+00:00"
+      "timestamp": "2026-12-29T18:28:59.752939+00:00"
     }
   ]
 }

@@ -56,6 +56,9 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                 processed += 1
             except Exception as exc:
                 logger.error("Outbox op %s failed: %s", op.outbox_id, exc)
+                self.observability.inc("outbox_relay_failures")
+                if int(op.attempts) + 1 >= 5:
+                    self.observability.inc("outbox_dead_letter")
                 await self.episodic_store.mark_outbox_failed(op.outbox_id, str(exc))
         return processed
 
@@ -209,19 +212,37 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
 
     async def purge_user_lineage(self, app_name: str, user_id: str) -> list[str]:
         """
-        Complete GDPR Right-to-be-Forgotten deletion across ALL tiers:
-        Episodic, Seed, Bi-Temporal Graph, Working Memory Blocks, and Memory Revision History
-        (both in-memory and PostgreSQL).
+        Complete GDPR / CCPA Right-to-be-Forgotten deletion across ALL tiers & audit queues:
+        Episodic, Harmonic Cues, Seed Index, Bi-Temporal Graph, Reasoning Traces, Outbox,
+        Background Tasks, Working Memory Blocks, Active Sessions, Semantic Cache, and PII-bearing
+        Memory Revision History—recording one PII-free hashed compliance tombstone for audit proof.
         """
+        import hashlib
+        import hmac
+        import os as _os
+        import uuid as _uuid
+
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
         ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
         purged_episode_ids = await self.episodic_store.purge_user_data(ctx)
         if hasattr(self.semantic_store, "purge_user_semantic_seeds"):
             await self.semantic_store.purge_user_semantic_seeds(ctx)
+        if hasattr(self.episodic_store, "purge_user_outbox"):
+            await getattr(self.episodic_store, "purge_user_outbox")(
+                ctx.tenant_id, user_id, purged_episode_ids
+            )
         await self.graph.purge_episode_lineage(
             ctx.tenant_id, purged_episode_ids, user_id
         )
-        # Purge in-memory Working Memory Blocks & Memory Revisions for this (tenant_id, user_id)
+        # Purge in-memory trace history & background tasks for (tenant_id, user_id)
+        self._recorded_trace_history = [
+            tr
+            for tr in self._recorded_trace_history
+            if not (tr.get("tenant_id") == ctx.tenant_id and tr.get("user_id") == user_id)
+        ]
+        await self.background_tasks.purge_user_tasks(ctx.tenant_id, user_id)
+
+        # Purge in-memory Working Memory Blocks & PII-bearing Memory Revisions for (tenant_id, user_id)
         block_keys_to_remove = [
             k
             for k in self.working_memory_blocks
@@ -234,7 +255,33 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
             for rev in self.memory_revisions
             if not (rev.tenant_id == ctx.tenant_id and rev.user_id == user_id)
         ]
-        # Purge PostgreSQL Working Memory Blocks & Memory Revisions if backed by Postgres
+
+        tombstone_salt = (
+            _os.getenv("MEMORY_TOMBSTONE_SALT")
+            or _os.getenv("MEMORY_JWT_SECRET")
+            or getattr(self, "_ephemeral_tombstone_salt", None)
+        )
+        if not tombstone_salt:
+            tombstone_salt = _uuid.uuid4().hex
+            setattr(self, "_ephemeral_tombstone_salt", tombstone_salt)
+        tombstone_hash = hmac.new(
+            tombstone_salt.encode("utf-8"),
+            f"{ctx.tenant_id}:{user_id}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:16]
+        tombstone_rev = MemoryRevisionRecord(
+            tenant_id=ctx.tenant_id,
+            app_name=clean_app,
+            user_id="__gdpr_tombstone__",
+            memory_id=f"gdpr_purge:{tombstone_hash}",
+            action="GDPR_PURGE",
+            previous_content=None,
+            new_content=f"purged_episodes={len(purged_episode_ids)}",
+            reason="GDPR Right-to-be-Forgotten cascading lineage purge completed",
+            actor="compliance_engine",
+        )
+
+        # Purge PostgreSQL Working Memory Blocks & PII-bearing Memory Revisions, writing PII-free tombstone
         pg_store = self._pg_lifecycle_store()
         if pg_store is not None:
             await self._ensure_pg_lifecycle_tables()
@@ -254,9 +301,36 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                         ctx.tenant_id,
                         user_id,
                     )
+                    await conn.execute(
+                        """
+                        INSERT INTO memory_revisions
+                            (revision_id, tenant_id, app_name, user_id, memory_id, action,
+                             previous_content, new_content, reason, actor, timestamp_iso)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                        ON CONFLICT (revision_id) DO NOTHING
+                        """,
+                        tombstone_rev.revision_id,
+                        tombstone_rev.tenant_id,
+                        tombstone_rev.app_name,
+                        tombstone_rev.user_id,
+                        tombstone_rev.memory_id,
+                        tombstone_rev.action,
+                        tombstone_rev.previous_content,
+                        tombstone_rev.new_content,
+                        tombstone_rev.reason,
+                        tombstone_rev.actor,
+                        tombstone_rev.timestamp,
+                    )
+        self.memory_revisions.append(tombstone_rev)
+        if len(self.memory_revisions) > 2000:
+            self.memory_revisions = self.memory_revisions[-2000:]
         await self.session_store.purge_user_sessions(ctx.tenant_id, "*", user_id)
         await self.semantic_cache.invalidate_scope(ctx.tenant_id, user_id=user_id)
-        self._recent_content_hashes.pop((ctx.tenant_id, ctx.app_name, user_id), None)
+        keys_to_drop = [
+            hk for hk in self._recent_content_hashes if hk[0] == ctx.tenant_id and hk[2] == user_id
+        ]
+        for hk in keys_to_drop:
+            self._recent_content_hashes.pop(hk, None)
         return purged_episode_ids
 
     async def run_memory_maintenance(
@@ -279,6 +353,7 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
         pruned_overflow_edges = 0
         sleep_time_extracted_batches = 0
         sleep_time_extracted_episodes = 0
+        now_iso = datetime.now(timezone.utc).isoformat()
 
         # Supports InMemoryUnifiedAdapter directly and PostgresPgVectorAdapter via SQL maintenance
         if hasattr(self.seed_store, "episodes"):
@@ -350,10 +425,12 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
             groups: dict[tuple[str, str, str, str], list[EpisodicRecord]] = defaultdict(list)
             passthrough: list[EpisodicRecord] = []
             for ep in kept_episodes:
+                exp_ts = ep.expires_at or ep.metadata.get("expires_at")
                 if (
                     ep.metadata.get("is_summary")
                     or ep.metadata.get("pinned_cognitive")
                     or ep.namespace.startswith("user:")
+                    or (exp_ts and str(exp_ts) <= now_iso)
                 ):
                     passthrough.append(ep)
                 else:
@@ -409,7 +486,7 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                     await conn.execute(
                         "SELECT set_config('app.maintenance_sweep', 'true', true)"
                     )
-                    # 1. Prune ephemeral chitchat in PostgreSQL
+                    # 1. Prune ephemeral chitchat in PostgreSQL (TTL expiration runs in Step 5 with EXPIRE revisions)
                     del_rows = await conn.fetch(
                         """
                         DELETE FROM episodic_memories
@@ -559,31 +636,194 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                             )
                     compacted_episodes += len(row_group)
                     summaries_created += 1
+        elif hasattr(self.episodic_store, "list_episodes_for_maintenance"):
+            from collections import defaultdict
+
+            principal_m = get_current_principal()
+            if principal_m is not None and not (
+                principal_m.has_role(MemoryRole.PLATFORM_ADMIN)
+                and principal_m.tenant_id == "*"
+            ):
+                sweep_tenant: str | None = principal_m.tenant_id
+            else:
+                sweep_tenant = tenant_filter
+
+            all_eps: list[EpisodicRecord] = await getattr(
+                self.episodic_store, "list_episodes_for_maintenance"
+            )(sweep_tenant)
+
+            eph_by_tenant: dict[str, list[str]] = defaultdict(list)
+            active_eps: list[EpisodicRecord] = []
+            for ep in all_eps:
+                exp_ts = ep.expires_at or ep.metadata.get("expires_at")
+                if ep.metadata.get("ephemeral") is True:
+                    eph_by_tenant[ep.tenant_id].append(ep.episode_id)
+                elif exp_ts and str(exp_ts) <= now_iso:
+                    # Leave for Step 5 TTL sweep so an immutable EXPIRE revision is recorded
+                    continue
+                else:
+                    active_eps.append(ep)
+
+            for t_id, eph_ids in eph_by_tenant.items():
+                pruned_ephemeral += int(
+                    await getattr(self.episodic_store, "delete_episodes_by_ids")(
+                        t_id, eph_ids
+                    )
+                )
+
+            ext_pending: dict[tuple[str, str, str, str], list[EpisodicRecord]] = (
+                defaultdict(list)
+            )
+            for ep in active_eps:
+                if ep.metadata.get("extraction_pending") is True:
+                    ext_pending[
+                        (ep.tenant_id, ep.app_name, ep.user_id, ep.session_id)
+                    ].append(ep)
+
+            for (t_id, a_name, u_id, _s_id), pending_group in ext_pending.items():
+                ctx = await self.registry.resolve_context(t_id, a_name, u_id)
+                batch_transcript = [
+                    f"{e.author}: {e.content_text}" for e in pending_group
+                ]
+                v_upserts, e_mutations = await self._extract_entities_and_edges(
+                    ctx=ctx,
+                    sanitized_transcript=batch_transcript,
+                    source_ep_id=pending_group[-1].episode_id,
+                    target_episodes=pending_group,
+                )
+                outbox_op = None
+                if v_upserts or e_mutations:
+                    outbox_op = OutboxOperation(
+                        tenant_id=ctx.tenant_id,
+                        operation_type="UPSERT_GRAPH_BATCH",
+                        payload={
+                            "vertices": [
+                                v.model_dump(exclude={"embedding"}) for v in v_upserts
+                            ],
+                            "edges": [e.model_dump() for e in e_mutations],
+                        },
+                    )
+                if self.semantic_store is not self.episodic_store and v_upserts:
+                    await self.semantic_store.upsert_semantic_seeds(ctx, v_upserts)
+                    await self.episodic_store.commit_episodes_and_outbox(
+                        ctx, [], [], outbox_op
+                    )
+                else:
+                    await self.episodic_store.commit_episodes_and_outbox(
+                        ctx, [], v_upserts, outbox_op
+                    )
+                if self.sync_outbox_immediately and outbox_op is not None:
+                    await self.process_outbox_batch(batch_size=10)
+                await getattr(self.episodic_store, "clear_extraction_pending_flag")(
+                    t_id, [e.episode_id for e in pending_group]
+                )
+                sleep_time_extracted_batches += 1
+                sleep_time_extracted_episodes += len(pending_group)
+
+            ext_groups: dict[tuple[str, str, str, str], list[EpisodicRecord]] = (
+                defaultdict(list)
+            )
+            for ep in active_eps:
+                if (
+                    ep.metadata.get("is_summary")
+                    or ep.metadata.get("pinned_cognitive")
+                    or ep.namespace.startswith("user:")
+                ):
+                    continue
+                ext_groups[
+                    (ep.tenant_id, ep.app_name, ep.user_id, ep.session_id)
+                ].append(ep)
+
+            for (t_id, a_name, u_id, s_id), ep_group in ext_groups.items():
+                if len(ep_group) >= min_episodes_to_compact:
+                    bullet_points = " | ".join(
+                        f"{e.author}: {e.content_text.strip()}" for e in ep_group
+                    )
+                    summary_text = f"[AUTO_SESSION_SUMMARY ({len(ep_group)} turns)]: {bullet_points[:600]}"
+                    sum_vec = await self.embedder.embed(summary_text)
+                    summary_ep = EpisodicRecord(
+                        tenant_id=t_id,
+                        app_name=a_name,
+                        user_id=u_id,
+                        session_id=s_id,
+                        namespace=ep_group[0].namespace,
+                        author="memory_compactor",
+                        content_text=summary_text,
+                        embedding=sum_vec,
+                        metadata={
+                            "is_summary": True,
+                            "compacted_count": len(ep_group),
+                            "source_episode_ids": [e.episode_id for e in ep_group],
+                        },
+                    )
+                    ctx = await self.registry.resolve_context(t_id, a_name, u_id)
+                    await self.episodic_store.commit_episodes_and_outbox(
+                        ctx, [summary_ep], [], None
+                    )
+                    await getattr(self.episodic_store, "delete_episodes_by_ids")(
+                        t_id, [e.episode_id for e in ep_group]
+                    )
+                    compacted_episodes += len(ep_group)
+                    summaries_created += 1
+
+        principal_graph = get_current_principal()
+        if principal_graph is not None and not (
+            principal_graph.has_role(MemoryRole.PLATFORM_ADMIN)
+            and principal_graph.tenant_id == "*"
+        ):
+            eff_graph_tenant: str | None = principal_graph.tenant_id
+        else:
+            eff_graph_tenant = tenant_filter
 
         if hasattr(self.graph, "edges"):
             edges_list: list[dict[str, Any]] = getattr(self.graph, "edges")
             kept_edges: list[dict[str, Any]] = []
             for edge in edges_list:
-                is_app_overflow = str(edge.get("namespace", "")).startswith("app:") and edge.get("predicate") == "RELATED_TO"
+                edge_tid = str(edge.get("tenant_id", ""))
+                if eff_graph_tenant and edge_tid != eff_graph_tenant:
+                    kept_edges.append(edge)
+                    continue
+                is_app_overflow = (
+                    str(edge.get("namespace", "")).startswith("app:")
+                    and edge.get("predicate") == "RELATED_TO"
+                )
                 if is_app_overflow and float(edge.get("confidence", 1.0)) < min_overflow_confidence:
                     pruned_overflow_edges += 1
                 else:
                     kept_edges.append(edge)
             setattr(self.graph, "edges", kept_edges)
         elif hasattr(self.graph, "_run_cypher"):
-            pruned_rows = await getattr(self.graph, "_run_cypher")(
-                self.default_tenant_id,
-                """
-                MATCH ()-[r:RELATES]->()
-                WHERE r.namespace STARTS WITH 'app:'
-                  AND r.predicate = 'RELATED_TO'
-                  AND coalesce(r.confidence, 1.0) < $min_conf
-                WITH r
-                DELETE r
-                RETURN count(*) AS pruned
-                """,
-                {"min_conf": min_overflow_confidence},
-            )
+            if eff_graph_tenant:
+                pruned_rows = await getattr(self.graph, "_run_cypher")(
+                    eff_graph_tenant,
+                    """
+                    MATCH (s:Entity {tenant_id: $tid})-[r:RELATES]->(t:Entity {tenant_id: $tid})
+                    WHERE r.tenant_id = $tid
+                      AND r.namespace STARTS WITH 'app:'
+                      AND r.predicate = 'RELATED_TO'
+                      AND coalesce(r.confidence, 1.0) < $min_conf
+                    WITH r
+                    DELETE r
+                    RETURN count(*) AS pruned
+                    """,
+                    {"tid": eff_graph_tenant, "min_conf": min_overflow_confidence},
+                )
+            else:
+                pruned_rows = await getattr(self.graph, "_run_cypher")(
+                    self.default_tenant_id,
+                    """
+                    MATCH (s:Entity)-[r:RELATES]->(t:Entity)
+                    WHERE r.tenant_id = s.tenant_id
+                      AND s.tenant_id = t.tenant_id
+                      AND r.namespace STARTS WITH 'app:'
+                      AND r.predicate = 'RELATED_TO'
+                      AND coalesce(r.confidence, 1.0) < $min_conf
+                    WITH r
+                    DELETE r
+                    RETURN count(*) AS pruned
+                    """,
+                    {"min_conf": min_overflow_confidence},
+                )
             if pruned_rows:
                 pruned_overflow_edges += int(pruned_rows[0].get("pruned", 0))
 
@@ -602,6 +842,8 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                 if edge.get("t_invalid") != "ACTIVE":
                     continue
                 t_id = str(edge.get("tenant_id", ""))
+                if eff_graph_tenant and t_id != eff_graph_tenant:
+                    continue
                 src_vid = str(edge.get("source_vertex_id", ""))
                 tgt_vid = str(edge.get("target_vertex_id", ""))
                 tgt_seed = seeds_dict.get((t_id, tgt_vid))
@@ -626,19 +868,36 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
         ):
             from collections import defaultdict
 
-            cypher_rels = await getattr(self.graph, "_run_cypher")(
-                self.default_tenant_id,
-                """
-                MATCH (s:Entity)-[r:RELATES {t_invalid: 'ACTIVE'}]->(t:Entity)
-                RETURN s.tenant_id AS tenant_id,
-                       s.`~id` AS src_vid,
-                       coalesce(s.canonical_name, '') AS src_name,
-                       coalesce(s.summary, '') AS src_summary,
-                       r.predicate AS pred,
-                       t.canonical_name AS tgt_name
-                """,
-                {},
-            )
+            if eff_graph_tenant:
+                cypher_rels = await getattr(self.graph, "_run_cypher")(
+                    eff_graph_tenant,
+                    """
+                    MATCH (s:Entity {tenant_id: $tid})-[r:RELATES {t_invalid: 'ACTIVE'}]->(t:Entity {tenant_id: $tid})
+                    WHERE r.tenant_id = $tid
+                    RETURN s.tenant_id AS tenant_id,
+                           s.`~id` AS src_vid,
+                           coalesce(s.canonical_name, '') AS src_name,
+                           coalesce(s.summary, '') AS src_summary,
+                           r.predicate AS pred,
+                           t.canonical_name AS tgt_name
+                    """,
+                    {"tid": eff_graph_tenant},
+                )
+            else:
+                cypher_rels = await getattr(self.graph, "_run_cypher")(
+                    self.default_tenant_id,
+                    """
+                    MATCH (s:Entity)-[r:RELATES {t_invalid: 'ACTIVE'}]->(t:Entity)
+                    WHERE r.tenant_id = s.tenant_id AND s.tenant_id = t.tenant_id
+                    RETURN s.tenant_id AS tenant_id,
+                           s.`~id` AS src_vid,
+                           coalesce(s.canonical_name, '') AS src_name,
+                           coalesce(s.summary, '') AS src_summary,
+                           r.predicate AS pred,
+                           t.canonical_name AS tgt_name
+                    """,
+                    {},
+                )
             rels_by_vid: dict[tuple[str, str], list[str]] = defaultdict(list)
             base_by_vid: dict[tuple[str, str], tuple[str, str]] = {}
             for row in cypher_rels:
@@ -687,6 +946,8 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                             actor="retention_policy_sweeper",
                         )
                     )
+                    if len(self.memory_revisions) > 2000:
+                        self.memory_revisions = self.memory_revisions[-2000:]
                 else:
                     unexpired_eps.append(ep)
             setattr(self.seed_store, "episodes", unexpired_eps)
@@ -731,6 +992,46 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                             actor="retention_policy_sweeper",
                         )
                     )
+        elif hasattr(self.episodic_store, "list_episodes_for_maintenance"):
+            from collections import defaultdict
+
+            principal_exp_m = get_current_principal()
+            if principal_exp_m is not None and not (
+                principal_exp_m.has_role(MemoryRole.PLATFORM_ADMIN)
+                and principal_exp_m.tenant_id == "*"
+            ):
+                sweep_exp_t: str | None = principal_exp_m.tenant_id
+            else:
+                sweep_exp_t = tenant_filter
+            rem_eps: list[EpisodicRecord] = await getattr(
+                self.episodic_store, "list_episodes_for_maintenance"
+            )(sweep_exp_t)
+            exp_ids_by_t: dict[str, list[str]] = defaultdict(list)
+            exp_recs: list[EpisodicRecord] = []
+            for ep in rem_eps:
+                exp_ts = ep.expires_at or ep.metadata.get("expires_at")
+                if exp_ts and str(exp_ts) <= now_iso_maint:
+                    exp_ids_by_t[ep.tenant_id].append(ep.episode_id)
+                    exp_recs.append(ep)
+            for t_id, eids in exp_ids_by_t.items():
+                expired_memories += int(
+                    await getattr(self.episodic_store, "delete_episodes_by_ids")(
+                        t_id, eids
+                    )
+                )
+            for ep in exp_recs:
+                await self._persist_revision(
+                    MemoryRevisionRecord(
+                        tenant_id=ep.tenant_id,
+                        app_name=ep.app_name,
+                        user_id=ep.user_id,
+                        memory_id=ep.episode_id,
+                        action="EXPIRE",
+                        previous_content=ep.content_text,
+                        reason=f"TTL expired at {ep.expires_at or ep.metadata.get('expires_at')}",
+                        actor="retention_policy_sweeper",
+                    )
+                )
         if expired_memories:
             self.observability.inc("expired_memories", expired_memories)
 
@@ -739,6 +1040,7 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
             "sleep_time_extracted_episodes": sleep_time_extracted_episodes,
             "pruned_ephemeral_episodes": pruned_ephemeral,
             "expired_memories": expired_memories,
+            "pruned_expired": expired_memories,
             "compacted_raw_episodes": compacted_episodes,
             "summaries_created": summaries_created,
             "pruned_low_confidence_overflow_edges": pruned_overflow_edges,
@@ -786,8 +1088,10 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
         custom_metadata: dict[str, Any] | None = None,
         defer_extraction: bool | None = None,
         extraction_mode: ExtractionMode | str | None = None,
+        extraction_profile: Any = None,
         segment_topically: bool = False,
         extract_atomic_facts: bool = False,
+        consolidate_concepts: bool = True,
     ) -> BackgroundTaskRecord:
         """
         Enqueues turn ingestion onto the app-managed `BackgroundTaskManager` queue with
@@ -806,8 +1110,10 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                 custom_metadata=meta_snapshot,
                 defer_extraction=defer_extraction,
                 extraction_mode=extraction_mode,
+                extraction_profile=extraction_profile,
                 segment_topically=segment_topically,
                 extract_atomic_facts=extract_atomic_facts,
+                consolidate_concepts=consolidate_concepts,
             )
             return {
                 "events_ingested": len(events_snapshot),
@@ -985,21 +1291,41 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
 
         if hasattr(self.graph, "_run_cypher"):
             c_tid = tenant_filter or self.default_tenant_id
-            cypher_runs = await getattr(self.graph, "_run_cypher")(
-                c_tid,
-                """
-                MATCH (run:AgentRun)-[es:EXECUTED_STEP]->(tc:ToolCall)
-                RETURN run.tenant_id AS tenant_id,
-                       coalesce(run.app_name, 'agent') AS app_name,
-                       run.`~id` AS run_id,
-                       es.step_index AS step_index,
-                       tc.tool_name AS tool_name,
-                       coalesce(tc.input_summary, '') AS input_summary
-                ORDER BY run.`~id` ASC, es.step_index ASC
-                LIMIT 400
-                """,
-                {},
-            )
+            if tenant_filter:
+                cypher_runs = await getattr(self.graph, "_run_cypher")(
+                    c_tid,
+                    """
+                    MATCH (run:AgentRun {tenant_id: $tid})-[es:EXECUTED_STEP]->(tc:ToolCall {tenant_id: $tid})
+                    WHERE ($app = '' OR coalesce(run.app_name, 'agent') = $app)
+                    RETURN run.tenant_id AS tenant_id,
+                           coalesce(run.app_name, 'agent') AS app_name,
+                           run.`~id` AS run_id,
+                           es.step_index AS step_index,
+                           tc.tool_name AS tool_name,
+                           coalesce(tc.input_summary, '') AS input_summary
+                    ORDER BY run.`~id` ASC, es.step_index ASC
+                    LIMIT 400
+                    """,
+                    {"tid": tenant_filter, "app": app_filter or ""},
+                )
+            else:
+                cypher_runs = await getattr(self.graph, "_run_cypher")(
+                    c_tid,
+                    """
+                    MATCH (run:AgentRun)-[es:EXECUTED_STEP]->(tc:ToolCall)
+                    WHERE run.tenant_id = tc.tenant_id
+                      AND ($app = '' OR coalesce(run.app_name, 'agent') = $app)
+                    RETURN run.tenant_id AS tenant_id,
+                           coalesce(run.app_name, 'agent') AS app_name,
+                           run.`~id` AS run_id,
+                           es.step_index AS step_index,
+                           tc.tool_name AS tool_name,
+                           coalesce(tc.input_summary, '') AS input_summary
+                    ORDER BY run.`~id` ASC, es.step_index ASC
+                    LIMIT 400
+                    """,
+                    {"app": app_filter or ""},
+                )
             by_run: dict[tuple[str, str, str], list[tuple[int, str, str]]] = defaultdict(list)
             for r in cypher_runs:
                 t_id = str(r.get("tenant_id") or "")

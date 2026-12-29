@@ -137,6 +137,7 @@ class CompositeMemoryService(
         auto_dream_config: AutoDreamConfig | None = None,
         background_worker_concurrency: int = 2,
         background_queue_max_size: int = 1024,
+        dlp_scrubber_fn: Any = None,
     ):
         resolved_episodic = episodic_adapter or seed_store_adapter
         resolved_semantic: Any = semantic_adapter or seed_store_adapter
@@ -168,6 +169,7 @@ class CompositeMemoryService(
         self.query_decomposer_llm_fn = query_decomposer_llm_fn
         self.relevance_filter_llm_fn = relevance_filter_llm_fn
         self.fact_distiller_llm_fn = fact_distiller_llm_fn
+        self.dlp_scrubber_fn = dlp_scrubber_fn
         self.grpo_controller = grpo_controller
         eff_grpo_ckpt = grpo_checkpoint_path or os.environ.get("ADK_GRPO_CHECKPOINT_PATH")
         if self.grpo_controller is None and eff_grpo_ckpt:
@@ -646,7 +648,7 @@ class CompositeMemoryService(
 
             name_to_vertex_id: dict[str, str] = {}
             cleaned_entities = [
-                (ent, target_ns, PIIScrubber.scrub(ent.summary))
+                (ent, target_ns, self._scrub_text(ent.summary))
                 for ent, target_ns in routed_entities
             ]
             ent_vectors = await asyncio.gather(
@@ -693,7 +695,7 @@ class CompositeMemoryService(
                         source_vertex_id=src_vid,
                         target_vertex_id=tgt_vid,
                         predicate=fact.predicate,
-                        fact_summary=PIIScrubber.scrub(fact.fact_summary),
+                        fact_summary=self._scrub_text(fact.fact_summary),
                         is_functional=is_func,
                         confidence=fact.confidence,
                         source_episode_id=source_ep_id,
@@ -707,6 +709,12 @@ class CompositeMemoryService(
                 "Ontology extraction failed; committing episodic memory only: %s", exc
             )
         return vertex_upserts, edge_mutations
+
+    def _scrub_text(self, text: str) -> str:
+        return PIIScrubber.scrub(text, extra_scrubber=self.dlp_scrubber_fn)
+
+    def _scrub_value(self, value: Any) -> Any:
+        return PIIScrubber.scrub_value(value, extra_scrubber=self.dlp_scrubber_fn)
 
     def _split_tenant_app(
         self, app_name: str, user_id: str | None = None
@@ -818,7 +826,17 @@ class CompositeMemoryService(
         reconcile_updated_count = 0
         ingested_turn_count = 0
         hash_scope_key = (ctx.tenant_id, ctx.app_name, ctx.user_id)
+        if (
+            len(self._recent_content_hashes) >= 4096
+            and hash_scope_key not in self._recent_content_hashes
+        ):
+            oldest_key = next(iter(self._recent_content_hashes), None)
+            if oldest_key is not None:
+                self._recent_content_hashes.pop(oldest_key, None)
         seen_hashes = self._recent_content_hashes.setdefault(hash_scope_key, set())
+        sanitized_custom_meta: dict[str, Any] = (
+            self._scrub_value(dict(custom_metadata)) if custom_metadata else {}
+        )
 
         # 1. Scrub PII/Secrets, SHA-256 content-hash pre-dedup, and embed raw episodic chunks
         prev_text: str | None = None
@@ -834,7 +852,7 @@ class CompositeMemoryService(
             if not raw_text.strip():
                 continue
 
-            clean_text = PIIScrubber.scrub(raw_text)
+            clean_text = self._scrub_text(raw_text)
             author = getattr(ev, "author", None) or "agent"
             is_ephemeral = SmartMemoryClassifier.is_ephemeral_turn(
                 clean_text, preceding_text=prev_text
@@ -868,7 +886,7 @@ class CompositeMemoryService(
                     reconcile_noop_count += 1
                     continue
 
-            ep_meta = dict(custom_metadata or {})
+            ep_meta = dict(sanitized_custom_meta)
             ep_meta["session_turn_index"] = session_turn_idx
             ep_meta["content_sha256"] = content_sha256
             ep_meta["extraction_profile"] = eff_profile.value
@@ -1120,7 +1138,7 @@ class CompositeMemoryService(
                         )
                         seg_vec = await self.embedder.embed(seg.topic or seg.combined_text)
                         parent_meta = {
-                            **(custom_metadata or {}),
+                            **sanitized_custom_meta,
                             "is_parent_segment": True,
                             "segment_index": seg.segment_index,
                             "segment_topic": seg.topic,
@@ -1400,14 +1418,22 @@ class CompositeMemoryService(
             )
 
         # 4. Pre-compute cue anchor embeddings & commit all writes in ONE atomic transaction
-        await self._commit_ingestion_transaction(
-            ctx=ctx,
-            episodic_records=episodic_records,
-            vertex_upserts=vertex_upserts,
-            outbox_op=outbox_op,
-            reconciliation_patches=pending_reconciliation_patches,
-            revisions=pending_revisions,
-        )
+        with self.observability.observe_span(
+            "add_events_commit",
+            attributes={
+                "tenant_id": ctx.tenant_id,
+                "app_name": ctx.app_name,
+                "turns": ingested_turn_count,
+            },
+        ):
+            await self._commit_ingestion_transaction(
+                ctx=ctx,
+                episodic_records=episodic_records,
+                vertex_upserts=vertex_upserts,
+                outbox_op=outbox_op,
+                reconciliation_patches=pending_reconciliation_patches,
+                revisions=pending_revisions,
+            )
         self.observability.inc("episodes_ingested", ingested_turn_count)
         if reconcile_updated_count:
             self.observability.inc("reconcile_updated", reconcile_updated_count)
@@ -1500,6 +1526,8 @@ class CompositeMemoryService(
                 revisions=revisions,
             )
             self.memory_revisions.extend(revisions)
+            if len(self.memory_revisions) > 2000:
+                self.memory_revisions = self.memory_revisions[-2000:]
             if (
                 revisions
                 and not hasattr(self.episodic_store, "_get_pool")
@@ -1613,7 +1641,7 @@ class CompositeMemoryService(
 
         fmt, entries = HarmonicDocumentProcessor.build_section_entries(
             raw_input,
-            document_title=PIIScrubber.scrub(document_title),
+            document_title=self._scrub_text(document_title),
             filename=filename,
             mime_type=mime_type,
         )
@@ -1636,9 +1664,9 @@ class CompositeMemoryService(
         procedural_cnt = 0
 
         for entry in entries:
-            clean_body = PIIScrubber.scrub(entry.content_text)
-            clean_abs = PIIScrubber.scrub(entry.primary_abstraction)
-            clean_cues = [PIIScrubber.scrub(c) for c in entry.cue_anchors if c.strip()]
+            clean_body = self._scrub_text(entry.content_text)
+            clean_abs = self._scrub_text(entry.primary_abstraction)
+            clean_cues = [self._scrub_text(c) for c in entry.cue_anchors if c.strip()]
             vec = await self.embedder.embed(clean_abs or clean_body)
             ep = EpisodicRecord(
                 tenant_id=ctx.tenant_id,
@@ -1681,9 +1709,9 @@ class CompositeMemoryService(
                 if register_playbooks and entry.workflow_steps:
                     pending_playbooks.append(
                         (
-                            PIIScrubber.scrub(entry.hierarchy_path),
-                            [PIIScrubber.scrub(s) for s in entry.workflow_steps],
-                            PIIScrubber.scrub(entry.summary),
+                            self._scrub_text(entry.hierarchy_path),
+                            [self._scrub_text(s) for s in entry.workflow_steps],
+                            self._scrub_text(entry.summary),
                         )
                     )
             else:
@@ -1712,13 +1740,22 @@ class CompositeMemoryService(
                 },
             )
 
-        await self._commit_ingestion_transaction(
-            ctx=ctx,
-            episodic_records=episodic_records,
-            vertex_upserts=vertex_upserts,
-            outbox_op=outbox_op,
-            revisions=pending_doc_revisions,
-        )
+        with self.observability.observe_span(
+            "ingest_document",
+            attributes={
+                "tenant_id": ctx.tenant_id,
+                "app_name": ctx.app_name,
+                "sections": len(episodic_records),
+                "format": fmt,
+            },
+        ):
+            await self._commit_ingestion_transaction(
+                ctx=ctx,
+                episodic_records=episodic_records,
+                vertex_upserts=vertex_upserts,
+                outbox_op=outbox_op,
+                revisions=pending_doc_revisions,
+            )
         self.observability.inc("episodes_ingested", len(episodic_records))
 
         for trig_intent, wf_steps, res_summary in pending_playbooks:
@@ -1792,6 +1829,7 @@ class CompositeMemoryService(
         grpo_controller: Any = None,
         query_decomposer_llm_fn: Any = None,
         relevance_filter_llm_fn: Any = None,
+        preset: str | None = None,
     ) -> SearchMemoryResponse:
         resp, _trace = await self.search_memory_with_trace(
             app_name=app_name,
@@ -1819,8 +1857,86 @@ class CompositeMemoryService(
             grpo_controller=grpo_controller,
             query_decomposer_llm_fn=query_decomposer_llm_fn,
             relevance_filter_llm_fn=relevance_filter_llm_fn,
+            preset=preset,
         )
         return resp
+
+    @staticmethod
+    def _apply_retrieval_preset(
+        preset: str | None,
+        *,
+        max_hops: int,
+        query_mode: HarmonicQueryMode | str,
+        retrieval_strategy: RetrievalStrategy | str,
+        max_policy_steps: int,
+        decompose_query: bool,
+        enable_relevance_filter: bool,
+        hydrate_parent_segments: bool,
+        max_hydration_tokens: int | str | None,
+        hydrate_session_window: bool,
+    ) -> tuple[
+        int,
+        HarmonicQueryMode | str,
+        RetrievalStrategy | str,
+        int,
+        bool,
+        bool,
+        bool,
+        int | str | None,
+        bool,
+    ]:
+        if not preset:
+            return (
+                max_hops,
+                query_mode,
+                retrieval_strategy,
+                max_policy_steps,
+                decompose_query,
+                enable_relevance_filter,
+                hydrate_parent_segments,
+                max_hydration_tokens,
+                hydrate_session_window,
+            )
+        norm = preset.strip().lower()
+        if norm == "fast":
+            return (
+                1,
+                HarmonicQueryMode.PRIMARY_ONLY,
+                RetrievalStrategy.HARMONIC_RRF,
+                1,
+                False,
+                False,
+                False,
+                None,
+                False,
+            )
+        if norm == "balanced":
+            return (
+                2,
+                HarmonicQueryMode.BOTH,
+                RetrievalStrategy.HARMONIC_RRF,
+                max_policy_steps,
+                decompose_query,
+                enable_relevance_filter,
+                True,
+                max_hydration_tokens or "auto",
+                hydrate_session_window,
+            )
+        if norm == "deep_multihop":
+            return (
+                max(max_hops, 3),
+                HarmonicQueryMode.BOTH,
+                RetrievalStrategy.ITERATIVE_POLICY,
+                max(max_policy_steps, 4),
+                True,
+                enable_relevance_filter,
+                True,
+                max_hydration_tokens or "auto",
+                True,
+            )
+        raise ValueError(
+            f"Unsupported search preset '{preset}'. Choose from: fast, balanced, deep_multihop."
+        )
 
     async def search_memory_with_trace(
         self,
@@ -1850,10 +1966,101 @@ class CompositeMemoryService(
         grpo_controller: Any = None,
         query_decomposer_llm_fn: Any = None,
         relevance_filter_llm_fn: Any = None,
+        preset: str | None = None,
+    ) -> tuple[SearchMemoryResponse, list[PolicyRetrievalStep]]:
+        (
+            max_hops,
+            query_mode,
+            retrieval_strategy,
+            max_policy_steps,
+            decompose_query,
+            enable_relevance_filter,
+            hydrate_parent_segments,
+            max_hydration_tokens,
+            hydrate_session_window,
+        ) = self._apply_retrieval_preset(
+            preset,
+            max_hops=max_hops,
+            query_mode=query_mode,
+            retrieval_strategy=retrieval_strategy,
+            max_policy_steps=max_policy_steps,
+            decompose_query=decompose_query,
+            enable_relevance_filter=enable_relevance_filter,
+            hydrate_parent_segments=hydrate_parent_segments,
+            max_hydration_tokens=max_hydration_tokens,
+            hydrate_session_window=hydrate_session_window,
+        )
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        with self.observability.observe_span(
+            "search_memory",
+            attributes={
+                "tenant_id": tenant_id,
+                "app_name": clean_app,
+                "strategy": str(retrieval_strategy),
+                "preset": preset or "custom",
+            },
+        ):
+            return await self._search_memory_with_trace_inner(
+                tenant_id=tenant_id,
+                clean_app=clean_app,
+                user_id=user_id,
+                query=query,
+                as_of_iso=as_of_iso,
+                max_hops=max_hops,
+                query_mode=query_mode,
+                retrieval_strategy=retrieval_strategy,
+                max_policy_steps=max_policy_steps,
+                decompose_query=decompose_query,
+                enable_relevance_filter=enable_relevance_filter,
+                hydrate_parent_segments=hydrate_parent_segments,
+                max_hydration_tokens=max_hydration_tokens,
+                hydrate_session_window=hydrate_session_window,
+                chronological_order=chronological_order,
+                topics=topics,
+                entities=entities,
+                created_after=created_after,
+                created_before=created_before,
+                session_id=session_id,
+                recency_weight=recency_weight,
+                recency_half_life_days=recency_half_life_days,
+                policy_llm_fn=policy_llm_fn,
+                grpo_controller=grpo_controller,
+                query_decomposer_llm_fn=query_decomposer_llm_fn,
+                relevance_filter_llm_fn=relevance_filter_llm_fn,
+            )
+
+    async def _search_memory_with_trace_inner(
+        self,
+        *,
+        tenant_id: str,
+        clean_app: str,
+        user_id: str,
+        query: str,
+        as_of_iso: str | None = None,
+        max_hops: int = 2,
+        query_mode: HarmonicQueryMode | str = HarmonicQueryMode.BOTH,
+        retrieval_strategy: RetrievalStrategy | str = RetrievalStrategy.HARMONIC_RRF,
+        max_policy_steps: int = 3,
+        decompose_query: bool = False,
+        enable_relevance_filter: bool = False,
+        hydrate_parent_segments: bool = False,
+        max_hydration_tokens: int | str | None = None,
+        hydrate_session_window: bool = False,
+        chronological_order: bool = False,
+        topics: Sequence[str] | None = None,
+        entities: Sequence[str] | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        session_id: str | None = None,
+        recency_weight: float | None = None,
+        recency_half_life_days: float | None = None,
+        policy_llm_fn: Any = None,
+        grpo_controller: Any = None,
+        query_decomposer_llm_fn: Any = None,
+        relevance_filter_llm_fn: Any = None,
     ) -> tuple[SearchMemoryResponse, list[PolicyRetrievalStep]]:
         import time as _time
 
-        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
         ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
         q_mode = HarmonicQueryMode(query_mode)
         strategy = RetrievalStrategy(retrieval_strategy)
@@ -2303,11 +2510,30 @@ class CompositeMemoryService(
         session_id: str,
         steps: Sequence[ReasoningTraceStep],
     ) -> None:
-        """Records Tier 3 Procedural Reasoning Trace (`AgentRun -> ToolCall -> Entity`)."""
+        """Records Tier 3 Procedural Reasoning Trace (`AgentRun -> ToolCall -> Entity`) with DLP scrubbing."""
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
         ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
-        await self.graph.record_reasoning_trace(ctx, run_id, session_id, steps)
-        if steps:
+        scrubbed_steps = [
+            s.model_copy(
+                update={
+                    "tool_input_summary": self._scrub_text(s.tool_input_summary),
+                    "tool_output_summary": self._scrub_text(s.tool_output_summary),
+                }
+            )
+            for s in steps
+        ]
+        with self.observability.observe_span(
+            "record_decision_trace",
+            attributes={
+                "tenant_id": ctx.tenant_id,
+                "app_name": ctx.app_name,
+                "steps": len(scrubbed_steps),
+            },
+        ):
+            await self.graph.record_reasoning_trace(
+                ctx, run_id, session_id, scrubbed_steps
+            )
+        if scrubbed_steps:
             self._recorded_trace_history.append(
                 {
                     "tenant_id": ctx.tenant_id,
@@ -2315,7 +2541,7 @@ class CompositeMemoryService(
                     "user_id": user_id,
                     "run_id": run_id,
                     "session_id": session_id,
-                    "steps": [s.model_dump() for s in steps],
+                    "steps": [s.model_dump() for s in scrubbed_steps],
                 }
             )
             if len(self._recorded_trace_history) > 500:
@@ -2339,16 +2565,53 @@ class CompositeMemoryService(
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
         ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
         target_ns = ctx.write_namespace if share_in_domain else ctx.app_private_namespace
-        clean_intent = PIIScrubber.scrub(trigger_intent)
-        clean_res = PIIScrubber.scrub(resolution_summary)
+        clean_intent = self._scrub_text(trigger_intent)
+        clean_res = self._scrub_text(resolution_summary)
+        clean_steps = [self._scrub_text(st) for st in workflow_steps]
         vec = await self.embedder.embed(clean_intent)
         pb = PlaybookRecord(
             tenant_id=ctx.tenant_id,
             namespace=target_ns,
             app_name=ctx.app_name,
             trigger_intent=clean_intent,
-            workflow_steps=list(workflow_steps),
+            workflow_steps=clean_steps,
             resolution_summary=clean_res,
             embedding=vec,
         )
         return await self.playbook_adapter.upsert_playbook(pb)
+
+    async def close(self) -> None:
+        """
+        Gracefully drains background workers, stops outbox/maintenance loops, and closes
+        all underlying storage/LLM adapter connection pools (asyncpg, Neo4j, Redis, OpenSearch).
+        """
+        import inspect as _inspect
+
+        await self.stop_background_workers(drain=True)
+        await self.stop_outbox_worker()
+        await self.stop_maintenance_worker()
+
+        seen_ids: set[int] = set()
+        for adapter in (
+            self.registry,
+            self.episodic_store,
+            self.semantic_store,
+            self.graph,
+            self.playbook_adapter,
+            self.session_store,
+            self.embedder,
+            self.extractor,
+        ):
+            if adapter is None or id(adapter) in seen_ids:
+                continue
+            seen_ids.add(id(adapter))
+            close_fn = getattr(adapter, "close", None)
+            if callable(close_fn):
+                try:
+                    res = close_fn()
+                    if _inspect.isawaitable(res):
+                        await res
+                except Exception as exc:
+                    logger.warning(
+                        "Error closing adapter %s: %s", type(adapter).__name__, exc
+                    )

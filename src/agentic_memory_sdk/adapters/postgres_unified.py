@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 import json
 from typing import Sequence
 
@@ -33,22 +35,39 @@ class _PostgresPoolBase:
         self.auth_provider = auth_provider
         self.tls_config = tls_config
         self._pool = None
+        self._pool_lock = asyncio.Lock()
 
     async def _get_pool(self):
-        if self._pool is None:
-            import asyncpg
+        if self._pool is not None:
+            return self._pool
+        async with self._pool_lock:
+            if self._pool is None:
+                import asyncpg
 
-            pool_kwargs: dict = {
-                "min_size": self.min_pool_size,
-                "max_size": self.max_pool_size,
-            }
-            if self.auth_provider is not None:
-                pool_kwargs["user"] = await self.auth_provider.get_username()
-                pool_kwargs["password"] = self.auth_provider.get_password
-            if self.tls_config is not None:
-                pool_kwargs["ssl"] = self.tls_config.build_ssl_context()
-            self._pool = await asyncpg.create_pool(self.dsn, **pool_kwargs)
+                pool_kwargs: dict = {
+                    "min_size": self.min_pool_size,
+                    "max_size": self.max_pool_size,
+                    "timeout": 10.0,
+                    "command_timeout": 30.0,
+                    "max_inactive_connection_lifetime": 300.0,
+                }
+                if self.auth_provider is not None:
+                    pool_kwargs["user"] = await self.auth_provider.get_username()
+                    pool_kwargs["password"] = self.auth_provider.get_password
+                if self.tls_config is not None:
+                    pool_kwargs["ssl"] = self.tls_config.build_ssl_context()
+                self._pool = await asyncpg.create_pool(self.dsn, **pool_kwargs)
         return self._pool
+
+    @asynccontextmanager
+    async def _tenant_tx(self, tenant_id: str):
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT set_config('app.tenant_id', $1, true)", tenant_id
+                )
+                yield conn
 
     async def close(self) -> None:
         if self._pool is not None:
@@ -83,12 +102,17 @@ class PostgresPlaybookAdapter(_PostgresPoolBase, PlaybookStoreAdapter):
                     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     PRIMARY KEY (tenant_id, playbook_id)
                 );
+                ALTER TABLE platform_playbooks ENABLE ROW LEVEL SECURITY;
+                ALTER TABLE platform_playbooks FORCE ROW LEVEL SECURITY;
+                DROP POLICY IF EXISTS playbooks_tenant_policy ON platform_playbooks;
+                CREATE POLICY playbooks_tenant_policy ON platform_playbooks
+                    USING (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*')
+                    WITH CHECK (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*');
                 """
             )
 
     async def upsert_playbook(self, playbook: PlaybookRecord) -> PlaybookRecord:
-        pool = await self._get_pool()
-        async with pool.acquire() as conn:
+        async with self._tenant_tx(playbook.tenant_id) as conn:
             existing = await conn.fetchrow(
                 """
                 SELECT playbook_id, success_count
@@ -137,8 +161,7 @@ class PostgresPlaybookAdapter(_PostgresPoolBase, PlaybookStoreAdapter):
         limit: int = 2,
         query_text: str = "",
     ) -> list[PlaybookRecord]:
-        pool = await self._get_pool()
-        async with pool.acquire() as conn:
+        async with self._tenant_tx(tenant_id) as conn:
             rows = await conn.fetch(
                 """
                 WITH scored AS (
@@ -236,11 +259,31 @@ class PostgresGraphAdapter(_PostgresPoolBase, GraphStoreAdapter):
                     run_id      TEXT NOT NULL,
                     session_id  TEXT NOT NULL,
                     app_name    TEXT NOT NULL,
+                    user_id     TEXT NOT NULL DEFAULT '',
                     namespace   TEXT NOT NULL,
                     steps_json  JSONB NOT NULL,
                     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     PRIMARY KEY (tenant_id, run_id)
                 );
+                ALTER TABLE platform_reasoning_traces ADD COLUMN IF NOT EXISTS user_id TEXT NOT NULL DEFAULT '';
+                ALTER TABLE platform_graph_vertices ENABLE ROW LEVEL SECURITY;
+                ALTER TABLE platform_graph_vertices FORCE ROW LEVEL SECURITY;
+                DROP POLICY IF EXISTS graph_vertices_tenant_policy ON platform_graph_vertices;
+                CREATE POLICY graph_vertices_tenant_policy ON platform_graph_vertices
+                    USING (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*')
+                    WITH CHECK (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*');
+                ALTER TABLE platform_graph_edges ENABLE ROW LEVEL SECURITY;
+                ALTER TABLE platform_graph_edges FORCE ROW LEVEL SECURITY;
+                DROP POLICY IF EXISTS graph_edges_tenant_policy ON platform_graph_edges;
+                CREATE POLICY graph_edges_tenant_policy ON platform_graph_edges
+                    USING (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*')
+                    WITH CHECK (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*');
+                ALTER TABLE platform_reasoning_traces ENABLE ROW LEVEL SECURITY;
+                ALTER TABLE platform_reasoning_traces FORCE ROW LEVEL SECURITY;
+                DROP POLICY IF EXISTS reasoning_traces_tenant_policy ON platform_reasoning_traces;
+                CREATE POLICY reasoning_traces_tenant_policy ON platform_reasoning_traces
+                    USING (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*')
+                    WITH CHECK (tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = '*');
                 """
             )
 
@@ -250,37 +293,35 @@ class PostgresGraphAdapter(_PostgresPoolBase, GraphStoreAdapter):
         vertices: Sequence[GraphVertexUpsert],
         edges: Sequence[GraphEdgeMutation],
     ) -> None:
-        pool = await self._get_pool()
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                for v in vertices:
+        async with self._tenant_tx(tenant_id) as conn:
+            for v in vertices:
+                await conn.execute(
+                    """
+                    INSERT INTO platform_graph_vertices
+                        (tenant_id, vertex_id, namespace, entity_class, upper_class, canonical_name, summary, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+                    ON CONFLICT (tenant_id, vertex_id) DO UPDATE
+                    SET summary = EXCLUDED.summary,
+                        entity_class = EXCLUDED.entity_class,
+                        upper_class = EXCLUDED.upper_class,
+                        updated_at = NOW()
+                    """,
+                    tenant_id,
+                    v.vertex_id,
+                    v.namespace,
+                    v.entity_class,
+                    v.upper_class,
+                    v.canonical_name,
+                    v.summary,
+                )
+
+            for e in edges:
+                if e.is_functional:
                     await conn.execute(
                         """
-                        INSERT INTO platform_graph_vertices
-                            (tenant_id, vertex_id, namespace, entity_class, upper_class, canonical_name, summary, updated_at)
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-                        ON CONFLICT (tenant_id, vertex_id) DO UPDATE
-                        SET summary = EXCLUDED.summary,
-                            entity_class = EXCLUDED.entity_class,
-                            upper_class = EXCLUDED.upper_class,
-                            updated_at = NOW()
-                        """,
-                        tenant_id,
-                        v.vertex_id,
-                        v.namespace,
-                        v.entity_class,
-                        v.upper_class,
-                        v.canonical_name,
-                        v.summary,
-                    )
-
-                for e in edges:
-                    if e.is_functional:
-                        await conn.execute(
-                            """
-                            UPDATE platform_graph_edges
-                            SET t_invalid = $6
-                            WHERE tenant_id = $1
+                        UPDATE platform_graph_edges
+                        SET t_invalid = $6
+                        WHERE tenant_id = $1
                               AND source_vertex_id = $2
                               AND predicate = $3
                               AND namespace = $4
@@ -364,13 +405,12 @@ class PostgresGraphAdapter(_PostgresPoolBase, GraphStoreAdapter):
         if not seed_vertex_ids:
             return []
 
-        pool = await self._get_pool()
         frontier = list(dict.fromkeys(seed_vertex_ids))
         visited_vertices = set(frontier)
         seen_edges: set[str] = set()
         results: list[GraphFactReadResult] = []
 
-        async with pool.acquire() as conn:
+        async with self._tenant_tx(ctx.tenant_id) as conn:
             for _hop in range(max(1, max_hops)):
                 if not frontier or len(results) >= limit:
                     break
@@ -468,20 +508,21 @@ class PostgresGraphAdapter(_PostgresPoolBase, GraphStoreAdapter):
         session_id: str,
         steps: Sequence[ReasoningTraceStep],
     ) -> None:
-        pool = await self._get_pool()
-        async with pool.acquire() as conn:
+        async with self._tenant_tx(ctx.tenant_id) as conn:
             await conn.execute(
                 """
                 INSERT INTO platform_reasoning_traces
-                    (tenant_id, run_id, session_id, app_name, namespace, steps_json)
-                VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+                    (tenant_id, run_id, session_id, app_name, user_id, namespace, steps_json)
+                VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
                 ON CONFLICT (tenant_id, run_id) DO UPDATE
-                SET steps_json = EXCLUDED.steps_json
+                SET steps_json = EXCLUDED.steps_json,
+                    user_id = EXCLUDED.user_id
                 """,
                 ctx.tenant_id,
                 run_id,
                 session_id,
                 ctx.app_name,
+                ctx.user_id,
                 ctx.app_private_namespace,
                 json.dumps([s.model_dump() for s in steps]),
             )
@@ -489,8 +530,7 @@ class PostgresGraphAdapter(_PostgresPoolBase, GraphStoreAdapter):
     async def purge_episode_lineage(
         self, tenant_id: str, episode_ids: Sequence[str], user_id: str
     ) -> None:
-        pool = await self._get_pool()
-        async with pool.acquire() as conn:
+        async with self._tenant_tx(tenant_id) as conn:
             await conn.execute(
                 """
                 DELETE FROM platform_graph_edges
@@ -499,6 +539,22 @@ class PostgresGraphAdapter(_PostgresPoolBase, GraphStoreAdapter):
                 tenant_id,
                 list(episode_ids),
                 user_id,
+            )
+            await conn.execute(
+                """
+                DELETE FROM platform_reasoning_traces
+                WHERE tenant_id = $1 AND user_id = $2
+                """,
+                tenant_id,
+                user_id,
+            )
+            await conn.execute(
+                """
+                DELETE FROM platform_graph_vertices
+                WHERE tenant_id = $1 AND namespace = $2
+                """,
+                tenant_id,
+                f"user:{tenant_id}:{user_id}",
             )
 
 

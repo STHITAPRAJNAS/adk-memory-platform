@@ -3,17 +3,21 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 from contextlib import asynccontextmanager
 from typing import Any, Sequence
+import uuid
 
 from ..auth import CloudAuthProvider, EnterpriseTlsConfig
 from ..governance import EntityResolutionGuard
 from ..models import (
     CompiledTBox,
+    DomainPackSpec,
     EpisodicRecord,
     GraphVertexUpsert,
     HarmonicCueAnchorRecord,
+    OntologyAuditLogEntry,
     OutboxOperation,
     PlatformTenantContext,
 )
@@ -63,6 +67,8 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         self._provisioned_tenants: set[str] = set()
         self._cue_table_checked: bool = False
         self._revisions_table_checked: bool = False
+        self._outbox_lease_cols_available: bool | None = None
+        self._worker_id: str = f"pod_{os.getpid()}_{uuid.uuid4().hex[:8]}"
 
     async def _get_pool(self):
         if self._pool is not None:
@@ -74,6 +80,9 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                 pool_kwargs: dict = {
                     "min_size": self.min_pool_size,
                     "max_size": self.max_pool_size,
+                    "timeout": 10.0,
+                    "command_timeout": 30.0,
+                    "max_inactive_connection_lifetime": 300.0,
                 }
                 if self.auth_provider is not None:
                     pool_kwargs["user"] = await self.auth_provider.get_username()
@@ -135,43 +144,244 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
     ) -> None:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
-            # Ensure tenant partitions exist before registering app
-            await conn.execute("SELECT provision_tenant_memory_partitions($1)", tenant_id)
-            self._provisioned_tenants.add(tenant_id)
-            await conn.execute(
-                """
-                INSERT INTO platform_app_registry
-                    (tenant_id, app_name, domain_namespace, read_namespaces, write_namespace, ontology_schema, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW())
-                ON CONFLICT (tenant_id, app_name) DO UPDATE
-                SET domain_namespace = EXCLUDED.domain_namespace,
-                    read_namespaces = EXCLUDED.read_namespaces,
-                    write_namespace = EXCLUDED.write_namespace,
-                    ontology_schema = EXCLUDED.ontology_schema,
-                    updated_at = NOW()
-                """,
-                tenant_id,
-                app_name,
-                write_namespace,
-                read_namespaces,
-                write_namespace,
-                tbox.model_dump_json(),
+            async with conn.transaction():
+                await conn.execute("SELECT set_config('app.tenant_id', $1, true)", tenant_id)
+                # Ensure tenant partitions exist before registering app
+                await conn.execute("SELECT provision_tenant_memory_partitions($1)", tenant_id)
+                self._provisioned_tenants.add(tenant_id)
+                await conn.execute(
+                    """
+                    INSERT INTO platform_app_registry
+                        (tenant_id, app_name, domain_namespace, read_namespaces, write_namespace, ontology_schema, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW())
+                    ON CONFLICT (tenant_id, app_name) DO UPDATE
+                    SET domain_namespace = EXCLUDED.domain_namespace,
+                        read_namespaces = EXCLUDED.read_namespaces,
+                        write_namespace = EXCLUDED.write_namespace,
+                        ontology_schema = EXCLUDED.ontology_schema,
+                        updated_at = NOW()
+                    """,
+                    tenant_id,
+                    app_name,
+                    write_namespace,
+                    read_namespaces,
+                    write_namespace,
+                    tbox.model_dump_json(),
+                )
+
+    async def list_registered_apps(
+        self, tenant_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        pool = await self._get_pool()
+        rls_tenant = tenant_id if tenant_id else "*"
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT set_config('app.tenant_id', $1, true)", rls_tenant
+                )
+                if tenant_id:
+                    rows = await conn.fetch(
+                        """
+                        SELECT tenant_id, app_name, read_namespaces, write_namespace,
+                               ontology_schema, max_rpm, updated_at
+                        FROM platform_app_registry
+                        WHERE tenant_id = $1
+                        ORDER BY tenant_id ASC, app_name ASC
+                        """,
+                        tenant_id,
+                    )
+                else:
+                    rows = await conn.fetch(
+                        """
+                        SELECT tenant_id, app_name, read_namespaces, write_namespace,
+                               ontology_schema, max_rpm, updated_at
+                        FROM platform_app_registry
+                        ORDER BY tenant_id ASC, app_name ASC
+                        """
+                    )
+        apps_out: list[dict[str, Any]] = []
+        for r in rows:
+            raw_ont = r["ontology_schema"]
+            if isinstance(raw_ont, str):
+                raw_ont = json.loads(raw_ont)
+            tbox_dict = raw_ont if isinstance(raw_ont, dict) else {}
+            apps_out.append(
+                {
+                    "tenant_id": str(r["tenant_id"]),
+                    "app_name": str(r["app_name"]),
+                    "read_namespaces": list(r["read_namespaces"] or []),
+                    "write_namespace": str(r["write_namespace"]),
+                    "tbox_version": str(tbox_dict.get("version", "1.0.0")),
+                    "classes_count": len(tbox_dict.get("classes") or {}),
+                    "relations_count": len(tbox_dict.get("relations") or {}),
+                    "extraction_mode": str(tbox_dict.get("extraction_mode", "hot")),
+                    "max_rpm": int(r["max_rpm"]),
+                    "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
+                }
             )
+        return apps_out
+
+    async def upsert_domain_pack(
+        self, tenant_id: str, pack: DomainPackSpec
+    ) -> None:
+        eff_tenant = tenant_id if tenant_id else "*"
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT set_config('app.tenant_id', $1, true)", eff_tenant
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO platform_domain_packs
+                        (tenant_id, pack_id, domain_name, version, tbox_spec, certified, updated_at)
+                    VALUES ($1, $2, $3, $4, $5::jsonb, $6, NOW())
+                    ON CONFLICT (tenant_id, pack_id) DO UPDATE
+                    SET domain_name = EXCLUDED.domain_name,
+                        version = EXCLUDED.version,
+                        tbox_spec = EXCLUDED.tbox_spec,
+                        certified = EXCLUDED.certified,
+                        updated_at = NOW()
+                    """,
+                    eff_tenant,
+                    pack.pack_id,
+                    pack.domain_name,
+                    pack.version,
+                    pack.model_dump_json(),
+                    bool(pack.certified),
+                )
+
+    async def list_domain_packs(
+        self, tenant_id: str = "*"
+    ) -> list[DomainPackSpec]:
+        eff_tenant = tenant_id if tenant_id else "*"
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT set_config('app.tenant_id', $1, true)", eff_tenant
+                )
+                if eff_tenant == "*":
+                    rows = await conn.fetch(
+                        """
+                        SELECT tbox_spec
+                        FROM platform_domain_packs
+                        ORDER BY updated_at ASC
+                        """
+                    )
+                else:
+                    rows = await conn.fetch(
+                        """
+                        SELECT tbox_spec
+                        FROM platform_domain_packs
+                        WHERE tenant_id IN ($1, '*', 'platform')
+                        ORDER BY CASE WHEN tenant_id = $1 THEN 1 ELSE 0 END ASC, updated_at ASC
+                        """,
+                        eff_tenant,
+                    )
+        out: list[DomainPackSpec] = []
+        for r in rows:
+            raw_spec = r["tbox_spec"]
+            if isinstance(raw_spec, str):
+                out.append(DomainPackSpec.model_validate_json(raw_spec))
+            elif isinstance(raw_spec, dict):
+                out.append(DomainPackSpec.model_validate(raw_spec))
+        return out
+
+    async def append_ontology_audit(
+        self, entry: OntologyAuditLogEntry
+    ) -> None:
+        from ..security import MemoryRole, get_current_principal
+
+        cp = get_current_principal()
+        if cp is not None and not (
+            cp.has_role(MemoryRole.PLATFORM_ADMIN) and cp.tenant_id == "*"
+        ):
+            eff_tenant = cp.tenant_id
+        else:
+            eff_tenant = (
+                "*"
+                if entry.tenant_id in ("*", "platform", "")
+                else entry.tenant_id
+            )
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT set_config('app.tenant_id', $1, true)", eff_tenant
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO platform_ontology_audit_log
+                        (entry_id, tenant_id, pack_id, action, actor, payload_json, created_at)
+                    VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW())
+                    ON CONFLICT (entry_id) DO NOTHING
+                    """,
+                    entry.audit_id,
+                    eff_tenant,
+                    entry.target_id,
+                    entry.action,
+                    entry.triggered_by,
+                    entry.model_dump_json(),
+                )
+
+    async def list_ontology_audits(
+        self, tenant_id: str = "*", limit: int = 200
+    ) -> list[OntologyAuditLogEntry]:
+        eff_tenant = tenant_id if tenant_id else "*"
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT set_config('app.tenant_id', $1, true)", eff_tenant
+                )
+                if eff_tenant == "*":
+                    rows = await conn.fetch(
+                        """
+                        SELECT payload_json
+                        FROM platform_ontology_audit_log
+                        ORDER BY created_at DESC
+                        LIMIT $1
+                        """,
+                        limit,
+                    )
+                else:
+                    rows = await conn.fetch(
+                        """
+                        SELECT payload_json
+                        FROM platform_ontology_audit_log
+                        WHERE tenant_id IN ($1, '*', 'platform')
+                        ORDER BY created_at DESC
+                        LIMIT $2
+                        """,
+                        eff_tenant,
+                        limit,
+                    )
+        out: list[OntologyAuditLogEntry] = []
+        for r in reversed(rows):
+            raw_p = r["payload_json"]
+            if isinstance(raw_p, str):
+                out.append(OntologyAuditLogEntry.model_validate_json(raw_p))
+            elif isinstance(raw_p, dict):
+                out.append(OntologyAuditLogEntry.model_validate(raw_p))
+        return out
 
     async def resolve_context(
         self, tenant_id: str, app_name: str, user_id: str
     ) -> PlatformTenantContext:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                SELECT read_namespaces, write_namespace, ontology_schema, max_rpm, max_active_vertices
-                FROM platform_app_registry
-                WHERE tenant_id = $1 AND app_name = $2
-                """,
-                tenant_id,
-                app_name,
-            )
+            async with conn.transaction():
+                await conn.execute("SELECT set_config('app.tenant_id', $1, true)", tenant_id)
+                row = await conn.fetchrow(
+                    """
+                    SELECT read_namespaces, write_namespace, ontology_schema, max_rpm, max_active_vertices
+                    FROM platform_app_registry
+                    WHERE tenant_id = $1 AND app_name = $2
+                    """,
+                    tenant_id,
+                    app_name,
+                )
             app_private_ns = f"app:{tenant_id}:{app_name}"
             user_private_ns = f"user:{tenant_id}:{user_id}"
             if not row:
@@ -900,8 +1110,11 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                             CREATE POLICY harmonic_cues_isolation_policy ON harmonic_cue_anchors
                                 USING (
                                     tenant_id = current_setting('app.tenant_id', true)
-                                    AND app_name = current_setting('app.app_name', true)
                                     AND user_id = current_setting('app.user_id', true)
+                                    AND (
+                                        app_name = current_setting('app.app_name', true)
+                                        OR current_setting('app.maintenance_sweep', true) = 'true'
+                                    )
                                 )
                                 WITH CHECK (
                                     tenant_id = current_setting('app.tenant_id', true)
@@ -1257,28 +1470,139 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                         r["cue_id"],
                     )
 
-    async def fetch_pending_outbox(self, batch_size: int = 25) -> list[OutboxOperation]:
+    async def _has_outbox_lease_columns(self, conn: Any) -> bool:
+        if self._outbox_lease_cols_available is not None:
+            return self._outbox_lease_cols_available
+        self._outbox_lease_cols_available = bool(
+            await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_name = 'graph_transactional_outbox'
+                      AND column_name = 'locked_until'
+                )
+                """
+            )
+        )
+        return self._outbox_lease_cols_available
+
+    async def fetch_pending_outbox(
+        self, batch_size: int = 25, lease_sec: int = 60
+    ) -> list[OutboxOperation]:
+        """
+        Atomically claims pending/retryable (or expired-lease) outbox rows across pods
+        using `FOR UPDATE SKIP LOCKED` + `status = 'PROCESSING'` + `locked_until` + `locked_by` lease,
+        preventing duplicate multi-replica execution while self-healing if a worker crashes.
+        """
         pool = await self._get_pool()
         async with pool.acquire() as conn:
             async with conn.transaction():
-                rows = await conn.fetch(
-                    """
-                    SELECT outbox_id::text, tenant_id, operation_type, payload, attempts
-                    FROM graph_transactional_outbox
-                    WHERE status IN ('PENDING', 'RETRY') AND attempts < 5
-                    ORDER BY created_at ASC
-                    LIMIT $1
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    batch_size,
-                )
+                await conn.execute("SELECT set_config('app.tenant_id', '*', true)")
+                has_lease_cols = await self._has_outbox_lease_columns(conn)
+                if has_lease_cols:
+                    rows = await conn.fetch(
+                        """
+                        WITH claimed AS (
+                            SELECT outbox_id
+                            FROM graph_transactional_outbox
+                            WHERE attempts < 5
+                              AND (
+                                  (status IN ('PENDING', 'RETRY') AND COALESCE(next_retry_at, created_at) <= NOW())
+                                  OR (status = 'PROCESSING' AND locked_until <= NOW())
+                              )
+                            ORDER BY created_at ASC
+                            LIMIT $1
+                            FOR UPDATE SKIP LOCKED
+                        )
+                        UPDATE graph_transactional_outbox o
+                        SET status = 'PROCESSING',
+                            locked_until = NOW() + ($2::text || ' seconds')::interval,
+                            locked_by = $3
+                        FROM claimed c
+                        WHERE o.outbox_id = c.outbox_id
+                        RETURNING o.outbox_id::text, o.tenant_id, o.operation_type, o.payload, o.attempts, o.last_error
+                        """,
+                        batch_size,
+                        str(max(5, int(lease_sec))),
+                        self._worker_id,
+                    )
+                else:
+                    rows = await conn.fetch(
+                        """
+                        WITH claimed AS (
+                            SELECT outbox_id
+                            FROM graph_transactional_outbox
+                            WHERE status IN ('PENDING', 'RETRY') AND attempts < 5
+                            ORDER BY created_at ASC
+                            LIMIT $1
+                            FOR UPDATE SKIP LOCKED
+                        )
+                        UPDATE graph_transactional_outbox o
+                        SET status = 'PROCESSING'
+                        FROM claimed c
+                        WHERE o.outbox_id = c.outbox_id
+                        RETURNING o.outbox_id::text, o.tenant_id, o.operation_type, o.payload, o.attempts, o.last_error
+                        """,
+                        batch_size,
+                    )
                 return [
                     OutboxOperation(
                         outbox_id=r["outbox_id"],
                         tenant_id=r["tenant_id"],
                         operation_type=r["operation_type"],
-                        payload=json.loads(r["payload"]),
-                        attempts=r["attempts"],
+                        payload=json.loads(r["payload"])
+                        if isinstance(r["payload"], str)
+                        else dict(r["payload"]),
+                        status="PROCESSING",
+                        attempts=int(r["attempts"]),
+                        last_error=r["last_error"],
+                    )
+                    for r in rows
+                ]
+
+    async def peek_pending_outbox(
+        self, batch_size: int = 50, tenant_id: str = "*"
+    ) -> list[OutboxOperation]:
+        """Read-only inspection of pending/retry/dead-letter outbox items without acquiring a lease."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT set_config('app.tenant_id', $1, true)", tenant_id)
+                if tenant_id == "*":
+                    rows = await conn.fetch(
+                        """
+                        SELECT outbox_id::text, tenant_id, operation_type, payload, status, attempts, last_error
+                        FROM graph_transactional_outbox
+                        WHERE status IN ('PENDING', 'RETRY', 'PROCESSING', 'DEAD_LETTER')
+                        ORDER BY created_at ASC
+                        LIMIT $1
+                        """,
+                        batch_size,
+                    )
+                else:
+                    rows = await conn.fetch(
+                        """
+                        SELECT outbox_id::text, tenant_id, operation_type, payload, status, attempts, last_error
+                        FROM graph_transactional_outbox
+                        WHERE tenant_id = $1
+                          AND status IN ('PENDING', 'RETRY', 'PROCESSING', 'DEAD_LETTER')
+                        ORDER BY created_at ASC
+                        LIMIT $2
+                        """,
+                        tenant_id,
+                        batch_size,
+                    )
+                return [
+                    OutboxOperation(
+                        outbox_id=r["outbox_id"],
+                        tenant_id=r["tenant_id"],
+                        operation_type=r["operation_type"],
+                        payload=json.loads(r["payload"])
+                        if isinstance(r["payload"], str)
+                        else dict(r["payload"]),
+                        status=str(r["status"]),
+                        attempts=int(r["attempts"]),
+                        last_error=r["last_error"],
                     )
                     for r in rows
                 ]
@@ -1286,39 +1610,247 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
     async def mark_outbox_processed(self, outbox_id: str) -> None:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
-            await conn.execute(
-                "UPDATE graph_transactional_outbox SET status = 'PROCESSED', processed_at = NOW() WHERE outbox_id = $1::uuid",
-                outbox_id,
-            )
+            async with conn.transaction():
+                await conn.execute("SELECT set_config('app.tenant_id', '*', true)")
+                has_lease_cols = await self._has_outbox_lease_columns(conn)
+                if has_lease_cols:
+                    await conn.execute(
+                        """
+                        UPDATE graph_transactional_outbox
+                        SET status = 'PROCESSED',
+                            locked_until = NULL,
+                            locked_by = NULL,
+                            next_retry_at = NULL,
+                            processed_at = NOW()
+                        WHERE outbox_id = $1::uuid
+                          AND status != 'PROCESSED'
+                          AND (locked_by IS NULL OR locked_by = $2)
+                        """,
+                        outbox_id,
+                        self._worker_id,
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        UPDATE graph_transactional_outbox
+                        SET status = 'PROCESSED',
+                            processed_at = NOW()
+                        WHERE outbox_id = $1::uuid
+                          AND status != 'PROCESSED'
+                        """,
+                        outbox_id,
+                    )
 
     async def mark_outbox_failed(self, outbox_id: str, error_msg: str) -> None:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
-                UPDATE graph_transactional_outbox
-                SET status = CASE WHEN attempts + 1 >= 5 THEN 'DEAD_LETTER' ELSE 'RETRY' END,
-                    attempts = attempts + 1,
-                    last_error = $2
-                WHERE outbox_id = $1::uuid
-                """,
-                outbox_id,
-                error_msg[:500],
-            )
+            async with conn.transaction():
+                await conn.execute("SELECT set_config('app.tenant_id', '*', true)")
+                has_retry_col = await self._has_outbox_lease_columns(conn)
+                if has_retry_col:
+                    await conn.execute(
+                        """
+                        UPDATE graph_transactional_outbox
+                        SET status = CASE WHEN attempts + 1 >= 5 THEN 'DEAD_LETTER' ELSE 'RETRY' END,
+                            attempts = attempts + 1,
+                            last_error = $2,
+                            locked_until = NULL,
+                            locked_by = NULL,
+                            next_retry_at = CASE
+                                WHEN attempts + 1 >= 5 THEN NULL
+                                ELSE NOW() + (POWER(2, LEAST(attempts + 1, 6))::text || ' seconds')::interval
+                            END
+                        WHERE outbox_id = $1::uuid
+                          AND status != 'PROCESSED'
+                          AND (locked_by IS NULL OR locked_by = $3)
+                        """,
+                        outbox_id,
+                        error_msg[:500],
+                        self._worker_id,
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        UPDATE graph_transactional_outbox
+                        SET status = CASE WHEN attempts + 1 >= 5 THEN 'DEAD_LETTER' ELSE 'RETRY' END,
+                            attempts = attempts + 1,
+                            last_error = $2
+                        WHERE outbox_id = $1::uuid
+                          AND status != 'PROCESSED'
+                        """,
+                        outbox_id,
+                        error_msg[:500],
+                    )
+
+    async def replay_dead_letter_outbox(
+        self, tenant_id: str = "*", limit: int = 100
+    ) -> int:
+        """Resets DEAD_LETTER outbox rows back to PENDING (`attempts = 0`) for operator-triggered replay."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT set_config('app.tenant_id', $1, true)", tenant_id)
+                has_retry_col = await self._has_outbox_lease_columns(conn)
+                reset_cols = (
+                    "status = 'PENDING', attempts = 0, locked_until = NULL, next_retry_at = NULL"
+                    if has_retry_col
+                    else "status = 'PENDING', attempts = 0"
+                )
+                if tenant_id == "*":
+                    rows = await conn.fetch(
+                        f"""
+                        WITH dlq AS (
+                            SELECT outbox_id FROM graph_transactional_outbox
+                            WHERE status = 'DEAD_LETTER'
+                            ORDER BY created_at ASC
+                            LIMIT $1
+                            FOR UPDATE SKIP LOCKED
+                        )
+                        UPDATE graph_transactional_outbox o
+                        SET {reset_cols}
+                        FROM dlq
+                        WHERE o.outbox_id = dlq.outbox_id
+                        RETURNING o.outbox_id
+                        """,
+                        max(1, int(limit)),
+                    )
+                else:
+                    rows = await conn.fetch(
+                        f"""
+                        WITH dlq AS (
+                            SELECT outbox_id FROM graph_transactional_outbox
+                            WHERE tenant_id = $1 AND status = 'DEAD_LETTER'
+                            ORDER BY created_at ASC
+                            LIMIT $2
+                            FOR UPDATE SKIP LOCKED
+                        )
+                        UPDATE graph_transactional_outbox o
+                        SET {reset_cols}
+                        FROM dlq
+                        WHERE o.outbox_id = dlq.outbox_id
+                        RETURNING o.outbox_id
+                        """,
+                        tenant_id,
+                        max(1, int(limit)),
+                    )
+                return len(rows)
+
+    async def purge_user_outbox(
+        self, tenant_id: str, user_id: str, episode_ids: Sequence[str]
+    ) -> int:
+        """Purges pending/retry/dead-letter outbox batches belonging to a GDPR-purged user."""
+        pool = await self._get_pool()
+        ep_set = set(episode_ids)
+        user_ns = f"user:{tenant_id}:{user_id}"
+        deleted = 0
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT set_config('app.tenant_id', $1, true)", tenant_id)
+                rows = await conn.fetch(
+                    """
+                    SELECT outbox_id::text, payload
+                    FROM graph_transactional_outbox
+                    WHERE tenant_id = $1 AND status <> 'PROCESSED'
+                    """,
+                    tenant_id,
+                )
+                target_ids: list[str] = []
+                for r in rows:
+                    pl = (
+                        json.loads(r["payload"])
+                        if isinstance(r["payload"], str)
+                        else dict(r["payload"] or {})
+                    )
+                    edges = pl.get("edges") or []
+                    verts = pl.get("vertices") or []
+                    matches_user = (
+                        pl.get("user_id") == user_id
+                        or any(
+                            e.get("user_id") == user_id or e.get("source_episode_id") in ep_set
+                            for e in edges
+                        )
+                        or any(v.get("namespace") == user_ns for v in verts)
+                    )
+                    if matches_user:
+                        target_ids.append(str(r["outbox_id"]))
+                if target_ids:
+                    await conn.execute(
+                        """
+                        DELETE FROM graph_transactional_outbox
+                        WHERE tenant_id = $1 AND outbox_id = ANY($2::uuid[])
+                        """,
+                        tenant_id,
+                        target_ids,
+                    )
+                    deleted = len(target_ids)
+        return deleted
 
     async def purge_user_data(self, ctx: PlatformTenantContext) -> list[str]:
         await self._ensure_cue_table()
-        async with self._rls_tx(ctx) as conn:
-            await conn.execute(
-                "DELETE FROM harmonic_cue_anchors WHERE tenant_id = $1 AND user_id = $2",
-                ctx.tenant_id,
-                ctx.user_id,
-            )
-            rows = await conn.fetch(
-                "DELETE FROM episodic_memories WHERE user_id = $1 RETURNING episode_id::text",
-                ctx.user_id,
-            )
-            return [r["episode_id"] for r in rows]
+        from ..security import get_current_principal
+
+        principal = get_current_principal()
+        restrict_to_app = bool(
+            principal is not None and principal.allowed_apps is not None
+        )
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT set_config('app.tenant_id', $1, true)", ctx.tenant_id)
+                await conn.execute("SELECT set_config('app.app_name', $1, true)", ctx.app_name)
+                await conn.execute("SELECT set_config('app.user_id', $1, true)", ctx.user_id)
+                if restrict_to_app:
+                    await conn.execute(
+                        "DELETE FROM harmonic_cue_anchors WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3",
+                        ctx.tenant_id,
+                        ctx.app_name,
+                        ctx.user_id,
+                    )
+                    rows = await conn.fetch(
+                        "DELETE FROM episodic_memories WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3 RETURNING episode_id::text",
+                        ctx.tenant_id,
+                        ctx.app_name,
+                        ctx.user_id,
+                    )
+                else:
+                    await conn.execute("SELECT set_config('app.maintenance_sweep', 'true', true)")
+                    # Delete ALL harmonic_cue_anchors for (tenant_id, user_id) across every app
+                    # (covers orphan cues even if episodic_memories for an app were previously deleted/compacted)
+                    cue_deleted = False
+                    try:
+                        await conn.execute(
+                            "DELETE FROM harmonic_cue_anchors WHERE tenant_id = $1 AND user_id = $2",
+                            ctx.tenant_id,
+                            ctx.user_id,
+                        )
+                        cue_deleted = True
+                    except Exception:
+                        cue_deleted = False
+                    if not cue_deleted:
+                        app_rows = await conn.fetch(
+                            """
+                            SELECT app_name FROM episodic_memories WHERE tenant_id = $1 AND user_id = $2
+                            UNION
+                            SELECT app_name FROM platform_app_registry WHERE tenant_id = $1
+                            """,
+                            ctx.tenant_id,
+                            ctx.user_id,
+                        )
+                        target_apps = sorted({ctx.app_name, *(str(r["app_name"]) for r in app_rows)})
+                        for a_name in target_apps:
+                            await conn.execute("SELECT set_config('app.app_name', $1, true)", a_name)
+                            await conn.execute(
+                                "DELETE FROM harmonic_cue_anchors WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3",
+                                ctx.tenant_id,
+                                a_name,
+                                ctx.user_id,
+                            )
+                    rows = await conn.fetch(
+                        "DELETE FROM episodic_memories WHERE tenant_id = $1 AND user_id = $2 RETURNING episode_id::text",
+                        ctx.tenant_id,
+                        ctx.user_id,
+                    )
+                return [r["episode_id"] for r in rows]
 
     async def upsert_semantic_seeds(
         self,

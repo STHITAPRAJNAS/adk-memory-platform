@@ -37,27 +37,41 @@ class Neo4jGraphAdapter(NeptuneOpenCypherAdapter):
         self._driver: Any = None
         self._driver_lock = asyncio.Lock()
         self._indexes_ensured: bool = False
+        self._active_auth_creds: tuple[str, str] | None = None
+        self._bg_close_tasks: set[asyncio.Task[None]] = set()
 
     async def close(self) -> None:
         async with self._driver_lock:
             if self._driver is not None:
-                await self._driver.close()
-                self._driver = None
-                self._indexes_ensured = False
+                try:
+                    await self._driver.close()
+                finally:
+                    self._driver = None
+                    self._indexes_ensured = False
+                    self._active_auth_creds = None
 
     async def _run_cypher(
         self, tenant_id: str, query: str, params: dict[str, Any]
     ) -> list[dict[str, Any]]:
-        if self._driver is None:
+        latest_creds: tuple[str, str] | None = None
+        if self.auth_provider is not None:
+            latest_creds = await self.auth_provider.get_credentials()
+        if self._driver is None or (
+            latest_creds is not None and latest_creds != self._active_auth_creds
+        ):
             async with self._driver_lock:
-                if self._driver is None:
+                if self.auth_provider is not None:
+                    latest_creds = await self.auth_provider.get_credentials()
+                if self._driver is None or (
+                    latest_creds is not None and latest_creds != self._active_auth_creds
+                ):
                     import neo4j
                     from neo4j import AsyncGraphDatabase
 
+                    old_driver = self._driver
                     resolved_auth: Any = self.auth
-                    if self.auth_provider is not None:
-                        user, pwd = await self.auth_provider.get_credentials()
-                        resolved_auth = (user, pwd)
+                    if latest_creds is not None:
+                        resolved_auth = latest_creds
                     elif self.bearer_token is not None:
                         resolved_auth = neo4j.bearer_auth(self.bearer_token)
 
@@ -69,8 +83,24 @@ class Neo4jGraphAdapter(NeptuneOpenCypherAdapter):
                             ("neo4j+s://", "bolt+s://", "neo4j+ssc://", "bolt+ssc://")
                         )
                     ):
-                        driver_kwargs["encrypted"] = True
+                        ssl_ctx = self.tls_config.build_ssl_context()
+                        if isinstance(ssl_ctx, bool):
+                            driver_kwargs["encrypted"] = ssl_ctx
+                        else:
+                            driver_kwargs["ssl_context"] = ssl_ctx
                     self._driver = AsyncGraphDatabase.driver(self.uri, **driver_kwargs)
+                    self._active_auth_creds = latest_creds
+                    if old_driver is not None:
+                        async def _graceful_close_neo(drv: Any) -> None:
+                            try:
+                                await asyncio.sleep(5.0)
+                                await drv.close()
+                            except Exception:
+                                pass
+
+                        bg_task = asyncio.create_task(_graceful_close_neo(old_driver))
+                        self._bg_close_tasks.add(bg_task)
+                        bg_task.add_done_callback(self._bg_close_tasks.discard)
 
         if not self._indexes_ensured:
             self._indexes_ensured = True

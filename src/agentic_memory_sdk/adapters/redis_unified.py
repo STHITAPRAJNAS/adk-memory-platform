@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import re
-from typing import Sequence
+from typing import Any, Sequence
 
 from ..governance import EntityResolutionGuard
 from ..models import (
     CompiledTBox,
+    DomainPackSpec,
     EpisodicRecord,
     GraphEdgeMutation,
     GraphFactReadResult,
     GraphVertexUpsert,
     HarmonicCueAnchorRecord,
+    OntologyAuditLogEntry,
     OutboxOperation,
     PlatformTenantContext,
     ReasoningTraceStep,
@@ -52,6 +55,98 @@ class RedisRegistryAdapter(RedisPlaybookAndWorkingAdapter, RegistryStoreAdapter)
             "tbox": tbox.model_dump(mode="json"),
         }
         await r.hset(self._k_registry(tenant_id), app_name, json.dumps(payload))
+
+    async def list_registered_apps(
+        self, tenant_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        r = await self._get_redis()
+        if r is None:
+            raise RuntimeError("RedisRegistryAdapter requires a valid `redis_url`.")
+        apps_out: list[dict[str, Any]] = []
+        if tenant_id:
+            keys = [self._k_registry(tenant_id)]
+        else:
+            keys = sorted([k async for k in r.scan_iter(match=f"{self.key_prefix}:registry:*")])
+        for hkey in keys:
+            raw_vals = await r.hvals(hkey)
+            for raw_v in raw_vals:
+                parsed = json.loads(raw_v)
+                tbox_dict = parsed.get("tbox") or {}
+                apps_out.append(
+                    {
+                        "tenant_id": str(parsed.get("tenant_id", tenant_id or "")),
+                        "app_name": str(parsed.get("app_name", "")),
+                        "read_namespaces": list(parsed.get("read_namespaces") or []),
+                        "write_namespace": str(parsed.get("write_namespace", "")),
+                        "tbox_version": str(tbox_dict.get("version", "1.0.0")),
+                        "classes_count": len(tbox_dict.get("classes") or {}),
+                        "relations_count": len(tbox_dict.get("relations") or {}),
+                        "extraction_mode": str(tbox_dict.get("extraction_mode", "hot")),
+                    }
+                )
+        apps_out.sort(key=lambda item: (item["tenant_id"], item["app_name"]))
+        return apps_out
+
+    async def upsert_domain_pack(
+        self, tenant_id: str, pack: DomainPackSpec
+    ) -> None:
+        r = await self._get_redis()
+        eff_t = tenant_id or "*"
+        await r.hset(
+            f"{self.key_prefix}:domain_packs:{eff_t}",
+            pack.pack_id,
+            pack.model_dump_json(),
+        )
+
+    async def list_domain_packs(
+        self, tenant_id: str = "*"
+    ) -> list[DomainPackSpec]:
+        r = await self._get_redis()
+        eff_t = tenant_id or "*"
+        if eff_t == "*":
+            keys = sorted([k async for k in r.scan_iter(match=f"{self.key_prefix}:domain_packs:*")])
+        else:
+            keys = [
+                f"{self.key_prefix}:domain_packs:*",
+                f"{self.key_prefix}:domain_packs:platform",
+                f"{self.key_prefix}:domain_packs:{eff_t}",
+            ]
+        out: list[DomainPackSpec] = []
+        for hk in keys:
+            for raw in await r.hvals(hk):
+                out.append(DomainPackSpec.model_validate_json(raw))
+        return out
+
+    async def append_ontology_audit(
+        self, entry: OntologyAuditLogEntry
+    ) -> None:
+        r = await self._get_redis()
+        eff_t = "*" if entry.tenant_id in ("*", "platform", "") else entry.tenant_id
+        await r.hset(
+            f"{self.key_prefix}:ontology_audit:{eff_t}",
+            entry.audit_id,
+            entry.model_dump_json(),
+        )
+
+    async def list_ontology_audits(
+        self, tenant_id: str = "*", limit: int = 200
+    ) -> list[OntologyAuditLogEntry]:
+        r = await self._get_redis()
+        eff_t = tenant_id or "*"
+        if eff_t == "*":
+            keys = sorted([k async for k in r.scan_iter(match=f"{self.key_prefix}:ontology_audit:*")])
+        else:
+            keys = [
+                f"{self.key_prefix}:ontology_audit:*",
+                f"{self.key_prefix}:ontology_audit:platform",
+                f"{self.key_prefix}:ontology_audit:{eff_t}",
+            ]
+        entries: list[OntologyAuditLogEntry] = []
+        for hk in keys:
+            for raw in await r.hvals(hk):
+                entries.append(OntologyAuditLogEntry.model_validate_json(raw))
+        entries.sort(key=lambda e: e.timestamp)
+        return entries[-limit:]
 
     async def resolve_context(
         self, tenant_id: str, app_name: str, user_id: str
@@ -422,12 +517,29 @@ class RedisEpisodicAndSeedAdapter(
     async def fetch_pending_outbox(self, batch_size: int = 25) -> list[OutboxOperation]:
         r = await self._get_redis()
         raw_ops = await r.hvals(self._k_outbox())
+        now_iso = datetime.now(timezone.utc).isoformat()
         pending: list[OutboxOperation] = []
         for raw in raw_ops:
             op = OutboxOperation.model_validate_json(raw)
             if op.status in ("PENDING", "RETRY") and op.attempts < 5:
+                if op.next_retry_at and op.next_retry_at > now_iso:
+                    continue
                 pending.append(op)
         return pending[:batch_size]
+
+    async def peek_pending_outbox(
+        self, batch_size: int = 50, tenant_id: str = "*"
+    ) -> list[OutboxOperation]:
+        r = await self._get_redis()
+        raw_ops = await r.hvals(self._k_outbox())
+        out: list[OutboxOperation] = []
+        for raw in raw_ops:
+            op = OutboxOperation.model_validate_json(raw)
+            if tenant_id != "*" and op.tenant_id != tenant_id:
+                continue
+            if op.status in ("PENDING", "RETRY", "PROCESSING", "DEAD_LETTER"):
+                out.append(op)
+        return out[:batch_size]
 
     async def mark_outbox_processed(self, outbox_id: str) -> None:
         r = await self._get_redis()
@@ -438,13 +550,41 @@ class RedisEpisodicAndSeedAdapter(
             await r.hset(self._k_outbox(), outbox_id, op.model_dump_json())
 
     async def mark_outbox_failed(self, outbox_id: str, error_msg: str) -> None:
+        from datetime import timedelta
+
         r = await self._get_redis()
         raw = await r.hget(self._k_outbox(), outbox_id)
         if raw:
             op = OutboxOperation.model_validate_json(raw)
             op.attempts += 1
-            op.status = "DEAD_LETTER" if op.attempts >= 5 else "RETRY"
+            op.last_error = error_msg[:500]
+            if op.attempts >= 5:
+                op.status = "DEAD_LETTER"
+                op.next_retry_at = None
+            else:
+                op.status = "RETRY"
+                op.next_retry_at = (
+                    datetime.now(timezone.utc) + timedelta(seconds=2 ** min(op.attempts, 6))
+                ).isoformat()
             await r.hset(self._k_outbox(), outbox_id, op.model_dump_json())
+
+    async def replay_dead_letter_outbox(
+        self, tenant_id: str = "*", limit: int = 100
+    ) -> int:
+        r = await self._get_redis()
+        raw_map = await r.hgetall(self._k_outbox())
+        replayed = 0
+        for oid, raw in raw_map.items():
+            if replayed >= limit:
+                break
+            op = OutboxOperation.model_validate_json(raw)
+            if op.status == "DEAD_LETTER" and (tenant_id == "*" or op.tenant_id == tenant_id):
+                op.status = "PENDING"
+                op.attempts = 0
+                op.next_retry_at = None
+                await r.hset(self._k_outbox(), oid, op.model_dump_json())
+                replayed += 1
+        return replayed
 
     async def purge_user_data(self, ctx: PlatformTenantContext) -> list[str]:
         r = await self._get_redis()
@@ -466,6 +606,76 @@ class RedisEpisodicAndSeedAdapter(
         if cue_del:
             await r.hdel(cue_key, *cue_del)
         return purged_ids
+
+    async def purge_user_outbox(
+        self,
+        tenant_id: str,
+        user_id: str,
+        episode_ids: Sequence[str] = (),
+    ) -> int:
+        r = await self._get_redis()
+        ep_set = set(episode_ids)
+        raw_map = await r.hgetall(self._k_outbox())
+        to_del: list[str] = []
+        for oid, raw in raw_map.items():
+            op = OutboxOperation.model_validate_json(raw)
+            if op.tenant_id != tenant_id:
+                continue
+            edges = (op.payload or {}).get("edges") or []
+            matches_user = any(
+                isinstance(ed, dict)
+                and (
+                    ed.get("user_id") == user_id
+                    or (ed.get("source_episode_id") and ed.get("source_episode_id") in ep_set)
+                )
+                for ed in edges
+            )
+            if matches_user or (op.payload or {}).get("user_id") == user_id:
+                to_del.append(oid)
+        if to_del:
+            await r.hdel(self._k_outbox(), *to_del)
+        return len(to_del)
+
+    async def list_episodes_for_maintenance(
+        self, tenant_id: str | None = None
+    ) -> list[EpisodicRecord]:
+        r = await self._get_redis()
+        if tenant_id and tenant_id != "*":
+            keys = [self._k_episodes(tenant_id)]
+        else:
+            keys = sorted([k async for k in r.scan_iter(match=f"{self.key_prefix}:episodes:*")])
+        out: list[EpisodicRecord] = []
+        for hk in keys:
+            for raw in await r.hvals(hk):
+                out.append(EpisodicRecord.model_validate_json(raw))
+        out.sort(key=lambda ep: ep.created_at)
+        return out
+
+    async def delete_episodes_by_ids(
+        self, tenant_id: str, episode_ids: Sequence[str]
+    ) -> int:
+        if not episode_ids:
+            return 0
+        r = await self._get_redis()
+        return int(await r.hdel(self._k_episodes(tenant_id), *list(episode_ids)))
+
+    async def clear_extraction_pending_flag(
+        self, tenant_id: str, episode_ids: Sequence[str]
+    ) -> int:
+        if not episode_ids:
+            return 0
+        r = await self._get_redis()
+        updated = 0
+        ep_key = self._k_episodes(tenant_id)
+        for eid in episode_ids:
+            raw = await r.hget(ep_key, eid)
+            if not raw:
+                continue
+            ep = EpisodicRecord.model_validate_json(raw)
+            if ep.metadata.pop("extraction_pending", None) is not None:
+                await r.hset(ep_key, eid, ep.model_dump_json())
+                updated += 1
+        return updated
 
     async def upsert_semantic_seeds(
         self,
@@ -742,6 +952,7 @@ class RedisGraphAdapter(RedisPlaybookAndWorkingAdapter, GraphStoreAdapter):
             "run_id": run_id,
             "session_id": session_id,
             "app_name": ctx.app_name,
+            "user_id": ctx.user_id,
             "namespace": ctx.app_private_namespace,
             "steps": [s.model_dump(mode="json") for s in steps],
         }
@@ -760,6 +971,15 @@ class RedisGraphAdapter(RedisPlaybookAndWorkingAdapter, GraphStoreAdapter):
                 to_delete.append(eid)
         if to_delete:
             await r.hdel(self._k_edges(tenant_id), *to_delete)
+
+        raw_traces = await r.hgetall(self._k_traces(tenant_id))
+        trace_del = [
+            rid
+            for rid, traw in raw_traces.items()
+            if json.loads(traw).get("user_id") == user_id
+        ]
+        if trace_del:
+            await r.hdel(self._k_traces(tenant_id), *trace_del)
 
 
 class RedisUnifiedAdapter(

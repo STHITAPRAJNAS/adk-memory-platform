@@ -1,0 +1,69 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: adk-memory-migrate-db
+  namespace: adk-memory-platform
+  labels:
+    app.kubernetes.io/name: agentic-composite-memory
+    app.kubernetes.io/component: db-migration
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 180
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentic-composite-memory
+        app.kubernetes.io/component: db-migration
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate-db
+          image: ghcr.io/sthitaprajnas/agentic-composite-memory:1.0.0
+          imagePullPolicy: IfNotPresent
+          # Reads POSTGRES_MIGRATION_ADMIN_DSN and ADK_EMBEDDING_DIM directly from env
+          # so database credentials never appear in CLI argv / `/proc/<pid>/cmdline`.
+          args:
+            - "migrate-db"
+          env:
+            - name: POSTGRES_MIGRATION_ADMIN_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: adk-memory-secrets
+                  key: POSTGRES_MIGRATION_ADMIN_DSN
+            - name: ADK_EMBEDDING_DIM
+              valueFrom:
+                configMapKeyRef:
+                  name: adk-memory-config
+                  key: ADK_EMBEDDING_DIM
+                  optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "192Mi"
+            limits:
+              cpu: "500m"
+              memory: "384Mi"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Mi

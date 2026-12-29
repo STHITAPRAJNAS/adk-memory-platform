@@ -2,12 +2,17 @@
 Self-contained Visual Memory & Ontology Governance Console UI (`GET /ui`).
 
 Provides Vertex AI Memory Bank Console & Letta ADE parity out of the box with zero
-external frontend build steps:
+external frontend build steps and strict XSS hardening (zero inline event-handler
+attributes; all user/entity strings strictly HTML-escaped and bound via `data-*`
+event delegation):
   - Tab 1: User Memory Inspector & Inline Editor (Edit / Delete / Cognitive Badges / TTL)
-  - Tab 2: Letta-Style Working Memory Blocks Editor (Replace / Append)
-  - Tab 3: Immutable Memory Revisions Audit Trail (ADD / UPDATE / RESOLVE / DELETE / EXPIRE / MANUAL_EDIT)
-  - Tab 4: Ontology Governance & Steward Console (Domain Packs, Certify, Auto-Evolve, Audit Log)
-  - Tab 5: Live Observability & Telemetry (`/v1/metrics` + `/metrics`)
+  - Tab 2: Tier-2 Bi-Temporal Graph & Tier-3 Procedural Playbooks
+  - Tab 3: Letta-Style Working Memory Blocks Editor (Replace / Append)
+  - Tab 4: Immutable Memory Revisions Audit Trail (ADD / UPDATE / RESOLVE / DELETE / EXPIRE / MANUAL_EDIT)
+  - Tab 5: Ontology Governance & Steward Console (Domain Packs, Certify, Auto-Evolve, Audit Log)
+  - Tab 6: Multi-Format Documents & Operational Runbooks Ingestor
+  - Tab 7: 7-Stage Auto-Dreaming & Background Task Supervisor
+  - Tab 8: Live Observability, Topology & Telemetry (`/v1/metrics` + `/v1/platform/topology`)
 """
 
 from __future__ import annotations
@@ -61,25 +66,25 @@ CONSOLE_HTML = """<!DOCTYPE html>
   <header>
     <div>
       <h1>Agentic Composite Memory Console <span class="badge b-blue">v{{VERSION}}</span></h1>
-      <div class="muted">3-Tier Ontology-Grounded Memory Inspector · Bi-Temporal Graph · Overflow Queue · Playbooks · <a href="/docs" target="_blank" style="color:var(--accent);">OpenAPI /docs</a></div>
+      <div class="muted">3-Tier Ontology-Grounded Memory Inspector · Bi-Temporal Graph · Overflow Queue · Playbooks · <a href="/docs" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">OpenAPI /docs</a></div>
     </div>
     <div class="controls">
       <input id="appName" placeholder="tenant:app_name" value="t1:default_app" />
       <input id="userId" placeholder="user_id" value="user_1" />
       <input id="apiKey" type="password" placeholder="Optional API Key / JWT" />
-      <button onclick="refreshAll()">Refresh</button>
+      <button type="button" data-action="refresh-all">Refresh</button>
     </div>
   </header>
 
   <nav>
-    <button class="active" onclick="showTab('memories', this)">Memory Inspector</button>
-    <button onclick="showTab('graph', this)">Graph &amp; Playbooks</button>
-    <button onclick="showTab('blocks', this)">Working Blocks</button>
-    <button onclick="showTab('revisions', this)">Memory Revisions</button>
-    <button onclick="showTab('ontology', this)">Ontology Steward</button>
-    <button onclick="showTab('documents', this)">Documents &amp; Runbooks</button>
-    <button onclick="showTab('dream', this)">Auto-Dream &amp; Tasks</button>
-    <button onclick="showTab('metrics', this)">Metrics &amp; Topology</button>
+    <button type="button" class="active" data-action="show-tab" data-tab="memories">Memory Inspector</button>
+    <button type="button" data-action="show-tab" data-tab="graph">Graph &amp; Playbooks</button>
+    <button type="button" data-action="show-tab" data-tab="blocks">Working Blocks</button>
+    <button type="button" data-action="show-tab" data-tab="revisions">Memory Revisions</button>
+    <button type="button" data-action="show-tab" data-tab="ontology">Ontology Steward</button>
+    <button type="button" data-action="show-tab" data-tab="documents">Documents &amp; Runbooks</button>
+    <button type="button" data-action="show-tab" data-tab="dream">Auto-Dream &amp; Tasks</button>
+    <button type="button" data-action="show-tab" data-tab="metrics">Metrics &amp; Topology</button>
   </nav>
 
   <main>
@@ -90,7 +95,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
             <strong>User Episodic &amp; Cognitive Memories</strong>
             <div class="muted">Inspect, manually edit (re-embeds + logs revision), or delete individual memories.</div>
           </div>
-          <button onclick="loadMemories()">Reload Memories</button>
+          <button type="button" data-action="load-memories">Reload Memories</button>
         </div>
       </div>
       <div id="memoriesList"></div>
@@ -104,7 +109,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
           <input id="blkLabel" placeholder="label (e.g. human_profile)" />
           <select id="blkMode"><option value="replace">replace</option><option value="append">append</option></select>
           <input id="blkValue" placeholder="block contents..." style="min-width:340px;" />
-          <button onclick="saveBlock()">Save Block</button>
+          <button type="button" data-action="save-block">Save Block</button>
         </div>
       </div>
       <div id="blocksList"></div>
@@ -114,9 +119,9 @@ CONSOLE_HTML = """<!DOCTYPE html>
       <div class="card row">
         <div>
           <strong>Immutable Memory Revisions Audit Trail</strong>
-          <div class="muted">Every ADD, UPDATE, RESOLVE, EXPIRE, DELETE, and MANUAL_EDIT event.</div>
+          <div class="muted">Every ADD, UPDATE, RESOLVE, EXPIRE, DELETE, GDPR_PURGE, and MANUAL_EDIT event.</div>
         </div>
-        <button onclick="loadRevisions()">Reload Revisions</button>
+        <button type="button" data-action="load-revisions">Reload Revisions</button>
       </div>
       <div id="revisionsList"></div>
     </section>
@@ -129,7 +134,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
         </div>
         <div class="controls">
           <input id="graphQuery" placeholder="Optional entity/fact filter..." />
-          <button onclick="loadGraphAndPlaybooks()">Reload Graph &amp; Playbooks</button>
+          <button type="button" data-action="load-graph">Reload Graph &amp; Playbooks</button>
         </div>
       </div>
       <div id="graphFactsList"></div>
@@ -150,8 +155,8 @@ CONSOLE_HTML = """<!DOCTYPE html>
           <div class="muted">Review quarantined Bucket-2 candidate classes/relations, certify Domain Packs, or promote overflow schemas.</div>
         </div>
         <div class="controls">
-          <button class="sec" onclick="evolveOntology()">Promote Overflow (/v1/ontology/evolve)</button>
-          <button onclick="loadOntology()">Reload Packs, Overflow &amp; Audit</button>
+          <button type="button" class="sec" data-action="evolve-ontology">Promote Overflow (/v1/ontology/evolve)</button>
+          <button type="button" data-action="load-ontology">Reload Packs, Overflow &amp; Audit</button>
         </div>
       </div>
       <div class="card"><strong>Quarantined Overflow Queue (/v1/ontology/overflow)</strong><pre id="overflowQueue">{}</pre></div>
@@ -164,11 +169,11 @@ CONSOLE_HTML = """<!DOCTYPE html>
         <strong>Hierarchical Document &amp; Procedural Runbook Ingestor</strong>
         <div class="muted" style="margin-bottom:10px;">Splits Markdown/Text/CSV/JSON/YAML/HTML into hierarchical Harmonic Memories and auto-registers numbered SOPs into Tier-3 Procedural Playbooks.</div>
         <div class="controls" style="margin-bottom:8px;">
-          <input id="docTitle" placeholder="Document Title (e.g. Payment Failover Runbook)" style="min-width:280px;" />
+          <input id="docTitle" placeholder="Document Title (e.g. Regional Failover Runbook)" style="min-width:280px;" />
           <input id="docFilename" placeholder="filename (e.g. runbook.md)" />
-          <button onclick="ingestDoc()">Ingest Document</button>
+          <button type="button" data-action="ingest-doc">Ingest Document</button>
         </div>
-        <textarea id="docContent" rows="8" placeholder="# Payment Router Runbook&#10;## Region Failover Procedure&#10;1. Drain us-east-1 traffic.&#10;2. Promote eu-central-1 replica." style="width:100%;"></textarea>
+        <textarea id="docContent" rows="8" placeholder="# Service Router Runbook&#10;## Region Failover Procedure&#10;1. Drain us-east-1 traffic.&#10;2. Promote eu-central-1 replica." style="width:100%;"></textarea>
         <pre id="docReport" style="margin-top:8px;">Awaiting ingestion...</pre>
       </div>
     </section>
@@ -180,9 +185,9 @@ CONSOLE_HTML = """<!DOCTYPE html>
           <div class="muted">Inspect worker queue health, Sleep-Time extraction, implicit playbook synthesis from traces, and recent background tasks.</div>
         </div>
         <div class="controls">
-          <button onclick="triggerDream(true)">Run Auto-Dream Now</button>
-          <button class="sec" onclick="triggerDream(false)">Queue Async Auto-Dream</button>
-          <button class="sec" onclick="loadTasks()">Reload Tasks</button>
+          <button type="button" data-action="trigger-dream" data-wait="true">Run Auto-Dream Now</button>
+          <button type="button" class="sec" data-action="trigger-dream" data-wait="false">Queue Async Auto-Dream</button>
+          <button type="button" class="sec" data-action="load-tasks">Reload Tasks</button>
         </div>
       </div>
       <div class="card"><strong>Worker &amp; Auto-Dream Supervisor Status (/v1/tasks/status)</strong><pre id="tasksStatusRaw">{}</pre></div>
@@ -197,6 +202,17 @@ CONSOLE_HTML = """<!DOCTYPE html>
   </main>
 
   <script>
+    const memoryById = new Map();
+    const factByIdx = new Map();
+
+    function escapeHtml(val) {
+      return String(val ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
     function headers() {
       const h = { "Content-Type": "application/json" };
       const key = document.getElementById("apiKey").value.trim();
@@ -214,8 +230,9 @@ CONSOLE_HTML = """<!DOCTYPE html>
     function showTab(name, btn) {
       document.querySelectorAll(".tab").forEach(el => el.classList.remove("active"));
       document.querySelectorAll("nav button").forEach(el => el.classList.remove("active"));
-      document.getElementById("tab-" + name).classList.add("active");
-      btn.classList.add("active");
+      const target = document.getElementById("tab-" + name);
+      if (target) { target.classList.add("active"); }
+      if (btn) { btn.classList.add("active"); }
       refreshAll();
     }
     async function loadMemories() {
@@ -224,38 +241,42 @@ CONSOLE_HTML = """<!DOCTYPE html>
       const data = await res.json();
       const el = document.getElementById("memoriesList");
       const items = data.memories || [];
+      memoryById.clear();
       if (!items.length) { el.innerHTML = '<div class="card muted">No memories found for this app/user.</div>'; return; }
       el.innerHTML = items.map(m => {
-        const markers = (m.metadata?.cognitive_types || []).map(t => `<span class="badge b-purple">${t}</span>`).join(" ");
-        const pinned = m.metadata?.pinned_cognitive ? '<span class="badge b-green">PINNED</span>' : '';
-        const status = m.metadata?.reconciled_status ? `<span class="badge b-amber">${m.metadata.reconciled_status}</span>` : '';
-        const exp = m.expires_at ? `<span class="badge b-red">TTL: ${m.expires_at.slice(0,10)}</span>` : '';
-        const absText = m.primary_abstraction || m.metadata?.primary_abstraction || '';
-        const absHtml = absText ? `<div style="margin-top:6px;font-size:12px;"><strong>Primary Abstraction:</strong> <span class="badge b-blue">${escapeHtml(absText)}</span></div>` : '';
-        const cues = (m.cue_anchors || m.metadata?.cue_anchors || []).map(c => `<span class="badge b-green">${escapeHtml(c)}</span>`).join(" ");
-        const cuesHtml = cues ? `<div style="margin-top:4px;font-size:12px;"><strong>Cue Anchors:</strong> ${cues}</div>` : '';
+        const epId = String(m.episode_id || "");
+        memoryById.set(epId, String(m.content_text || ""));
+        const markers = (m.metadata?.cognitive_types || []).map(t => `<span class="badge b-purple">${escapeHtml(t)}</span>`).join(" ");
+        const pinned = m.metadata?.pinned_cognitive ? '<span class="badge b-green">PINNED</span>' : "";
+        const status = m.metadata?.reconciled_status ? `<span class="badge b-amber">${escapeHtml(m.metadata.reconciled_status)}</span>` : "";
+        const exp = m.expires_at ? `<span class="badge b-red">TTL: ${escapeHtml(String(m.expires_at).slice(0, 10))}</span>` : "";
+        const absText = m.primary_abstraction || m.metadata?.primary_abstraction || "";
+        const absHtml = absText ? `<div style="margin-top:6px;font-size:12px;"><strong>Primary Abstraction:</strong> <span class="badge b-blue">${escapeHtml(absText)}</span></div>` : "";
+        const cues = (m.cue_anchors || m.metadata?.cue_anchors || []).map(cu => `<span class="badge b-green">${escapeHtml(cu)}</span>`).join(" ");
+        const cuesHtml = cues ? `<div style="margin-top:4px;font-size:12px;"><strong>Cue Anchors:</strong> ${cues}</div>` : "";
         return `<div class="card">
           <div class="row">
             <div style="flex:1;">
-              <div>${pinned} ${markers} ${status} ${exp} <span class="muted">${m.author} · ${m.created_at}</span></div>
+              <div>${pinned} ${markers} ${status} ${exp} <span class="muted">${escapeHtml(m.author)} · ${escapeHtml(m.created_at)}</span></div>
               ${absHtml}
               ${cuesHtml}
               <p style="margin:8px 0;">${escapeHtml(m.content_text)}</p>
-              <div class="muted">ID: ${m.episode_id}</div>
+              <div class="muted">ID: ${escapeHtml(epId)}</div>
             </div>
             <div class="controls">
-              <button class="sec" onclick="editMemory('${m.episode_id}', ${JSON.stringify(m.content_text)})">Edit</button>
-              <button class="danger" onclick="deleteMemory('${m.episode_id}')">Delete</button>
+              <button type="button" class="sec" data-action="edit-memory" data-id="${escapeHtml(epId)}">Edit</button>
+              <button type="button" class="danger" data-action="delete-memory" data-id="${escapeHtml(epId)}">Delete</button>
             </div>
           </div>
         </div>`;
       }).join("");
     }
-    async function editMemory(id, prev) {
+    async function editMemory(id) {
+      const prev = memoryById.get(id) ?? "";
       const updated = prompt("Edit memory content:", prev);
       if (!updated || updated === prev) return;
       const c = ctx();
-      await fetch(`/v1/memory/items/${id}`, {
+      await fetch(`/v1/memory/items/${encodeURIComponent(id)}`, {
         method: "PUT", headers: headers(),
         body: JSON.stringify({ app_name: c.rawApp, user_id: c.rawUser, new_content: updated, actor: "console_ui" })
       });
@@ -264,7 +285,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
     async function deleteMemory(id) {
       if (!confirm("Delete this memory record?")) return;
       const c = ctx();
-      await fetch(`/v1/memory/items/${id}?app_name=${c.app}&user_id=${c.user}`, { method: "DELETE", headers: headers() });
+      await fetch(`/v1/memory/items/${encodeURIComponent(id)}?app_name=${c.app}&user_id=${c.user}`, { method: "DELETE", headers: headers() });
       loadMemories(); loadRevisions();
     }
     async function loadBlocks() {
@@ -273,7 +294,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
       const data = await res.json();
       const blocks = data.blocks || [];
       document.getElementById("blocksList").innerHTML = blocks.length
-        ? blocks.map(b => `<div class="card"><div><span class="badge b-blue">${escapeHtml(b.label)}</span> <span class="muted">updated ${b.updated_at} by ${b.updated_by}</span></div><pre>${escapeHtml(b.value)}</pre></div>`).join("")
+        ? blocks.map(b => `<div class="card"><div><span class="badge b-blue">${escapeHtml(b.label)}</span> <span class="muted">updated ${escapeHtml(b.updated_at)} by ${escapeHtml(b.updated_by)}</span></div><pre>${escapeHtml(b.value)}</pre></div>`).join("")
         : '<div class="card muted">No working memory blocks defined yet.</div>';
     }
     async function saveBlock() {
@@ -296,7 +317,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
       const data = await res.json();
       const revs = data.revisions || [];
       document.getElementById("revisionsList").innerHTML = revs.length
-        ? revs.map(r => `<div class="card"><div><span class="badge b-amber">${r.action}</span> <strong>${r.memory_id}</strong> <span class="muted">by ${r.actor} · ${r.timestamp}</span></div><div class="muted">${escapeHtml(r.reason || "")}</div>${r.previous_content ? `<div class="muted">Before: ${escapeHtml(r.previous_content)}</div>` : ""}${r.new_content ? `<div>After: ${escapeHtml(r.new_content)}</div>` : ""}</div>`).join("")
+        ? revs.map(r => `<div class="card"><div><span class="badge b-amber">${escapeHtml(r.action)}</span> <strong>${escapeHtml(r.memory_id)}</strong> <span class="muted">by ${escapeHtml(r.actor)} · ${escapeHtml(r.timestamp)}</span></div><div class="muted">${escapeHtml(r.reason || "")}</div>${r.previous_content ? `<div class="muted">Before: ${escapeHtml(r.previous_content)}</div>` : ""}${r.new_content ? `<div>After: ${escapeHtml(r.new_content)}</div>` : ""}</div>`).join("")
         : '<div class="card muted">No memory revisions recorded yet.</div>';
     }
     async function loadOntology() {
@@ -312,7 +333,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
       const packs = Object.values(pData.packs || {});
       document.getElementById("overflowQueue").textContent = JSON.stringify(oData, null, 2);
       document.getElementById("packsList").innerHTML = packs.length
-        ? packs.map(p => `<div class="card row"><div><strong>${escapeHtml(p.pack_id)}</strong> ${p.certified ? '<span class="badge b-green">CERTIFIED</span>' : '<span class="badge b-amber">DRAFT</span>'}<div class="muted">Classes: ${Object.keys(p.classes||{}).length} · Relations: ${Object.keys(p.relations||{}).length}</div></div>${!p.certified ? `<button onclick="certifyPack('${p.pack_id}')">Certify Pack</button>` : ''}</div>`).join("")
+        ? packs.map(p => `<div class="card row"><div><strong>${escapeHtml(p.pack_id)}</strong> ${p.certified ? '<span class="badge b-green">CERTIFIED</span>' : '<span class="badge b-amber">DRAFT</span>'}<div class="muted">Classes: ${Object.keys(p.classes||{}).length} · Relations: ${Object.keys(p.relations||{}).length}</div></div>${!p.certified ? `<button type="button" data-action="certify-pack" data-pack-id="${escapeHtml(p.pack_id)}">Certify Pack</button>` : ""}</div>`).join("")
         : '<div class="card muted">No Domain Packs registered.</div>';
       document.getElementById("auditLog").textContent = JSON.stringify(aData.entries || [], null, 2);
     }
@@ -328,29 +349,36 @@ CONSOLE_HTML = """<!DOCTYPE html>
       const pbData = await pbRes.json();
       const appData = await appRes.json();
       const facts = gData.facts || [];
+      factByIdx.clear();
       document.getElementById("graphFactsList").innerHTML = facts.length
-        ? facts.map(f => `<div class="card row"><div><span class="badge b-blue">${escapeHtml(f.source_class)}</span> <strong>${escapeHtml(f.source_name)}</strong> &rarr; <span class="badge b-purple">${escapeHtml(f.predicate)}</span> &rarr; <strong>${escapeHtml(f.target_name)}</strong> <span class="badge b-green">${escapeHtml(f.t_invalid)}</span><div class="muted">${escapeHtml(f.fact_summary)} · valid_from=${f.t_valid} · ns=${f.namespace}</div></div>${f.t_invalid === 'ACTIVE' ? `<button class="danger" onclick="invalidateFact(${JSON.stringify(f.source_name)}, ${JSON.stringify(f.predicate)}, ${JSON.stringify(f.target_name)})">Invalidate Fact</button>` : ''}</div>`).join("")
+        ? facts.map((f, idx) => {
+            const key = String(idx);
+            factByIdx.set(key, { src: String(f.source_name || ""), pred: String(f.predicate || ""), tgt: String(f.target_name || "") });
+            return `<div class="card row"><div><span class="badge b-blue">${escapeHtml(f.source_class)}</span> <strong>${escapeHtml(f.source_name)}</strong> &rarr; <span class="badge b-purple">${escapeHtml(f.predicate)}</span> &rarr; <strong>${escapeHtml(f.target_name)}</strong> <span class="badge b-green">${escapeHtml(f.t_invalid)}</span><div class="muted">${escapeHtml(f.fact_summary)} · valid_from=${escapeHtml(f.t_valid)} · ns=${escapeHtml(f.namespace)}</div></div>${f.t_invalid === "ACTIVE" ? `<button type="button" class="danger" data-action="invalidate-fact" data-fact-idx="${escapeHtml(key)}">Invalidate Fact</button>` : ""}</div>`;
+          }).join("")
         : '<div class="card muted">No active graph facts found for this app.</div>';
       const pbs = pbData.playbooks || [];
       document.getElementById("playbooksList").innerHTML = pbs.length
-        ? pbs.map(pb => `<div class="card row"><div><strong>${escapeHtml(pb.trigger_intent)}</strong> <span class="badge b-green">uses: ${pb.success_count}</span><div class="muted">${escapeHtml(pb.resolution_summary)} · ns=${pb.namespace}</div></div><button class="danger" onclick="retirePlaybook('${pb.playbook_id}')">Retire SOP</button></div>`).join("")
+        ? pbs.map(pb => `<div class="card row"><div><strong>${escapeHtml(pb.trigger_intent)}</strong> <span class="badge b-green">uses: ${escapeHtml(pb.success_count)}</span><div class="muted">${escapeHtml(pb.resolution_summary)} · ns=${escapeHtml(pb.namespace)}</div></div><button type="button" class="danger" data-action="retire-playbook" data-pb-id="${escapeHtml(pb.playbook_id)}">Retire SOP</button></div>`).join("")
         : '<div class="card muted">No procedural playbooks registered for this app.</div>';
       document.getElementById("appsList").textContent = JSON.stringify(appData.apps || [], null, 2);
     }
-    async function invalidateFact(src, pred, tgt) {
-      const reason = prompt(`Invalidate active graph fact (${src})-[:${pred}]->(${tgt})? Reason:`, "Manual human steward correction");
+    async function invalidateFact(factIdx) {
+      const entry = factByIdx.get(factIdx);
+      if (!entry) return;
+      const reason = prompt(`Invalidate active graph fact (${entry.src})-[:${entry.pred}]->(${entry.tgt})? Reason:`, "Manual human steward correction");
       if (!reason) return;
       const c = ctx();
       await fetch("/v1/graph/facts/invalidate", {
         method: "POST", headers: headers(),
-        body: JSON.stringify({ app_name: c.rawApp, user_id: c.rawUser, source_name: src, predicate: pred, target_name: tgt, actor: "console_steward", reason })
+        body: JSON.stringify({ app_name: c.rawApp, user_id: c.rawUser, source_name: entry.src, predicate: entry.pred, target_name: entry.tgt, actor: "console_steward", reason })
       });
       loadGraphAndPlaybooks(); loadRevisions();
     }
     async function retirePlaybook(pbId) {
       if (!confirm("Retire/delete this procedural playbook?")) return;
       const c = ctx();
-      await fetch(`/v1/playbooks/${pbId}?app_name=${c.app}&user_id=${c.user}&actor=console_steward`, { method: "DELETE", headers: headers() });
+      await fetch(`/v1/playbooks/${encodeURIComponent(pbId)}?app_name=${c.app}&user_id=${c.user}&actor=console_steward`, { method: "DELETE", headers: headers() });
       loadGraphAndPlaybooks(); loadRevisions();
     }
     async function certifyPack(packId) {
@@ -377,7 +405,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
       const topo = await tRes.json();
       const counters = data.counters || {};
       document.getElementById("metricsCards").innerHTML = Object.entries(counters).map(([k, v]) =>
-        `<div class="card"><div class="muted">${k}</div><div class="kpi">${v}</div></div>`
+        `<div class="card"><div class="muted">${escapeHtml(k)}</div><div class="kpi">${escapeHtml(v)}</div></div>`
       ).join("") || '<div class="card muted">No metrics recorded yet.</div>';
       document.getElementById("topologyRaw").textContent = JSON.stringify(topo, null, 2);
       document.getElementById("metricsRaw").textContent = JSON.stringify(data, null, 2);
@@ -417,10 +445,30 @@ CONSOLE_HTML = """<!DOCTYPE html>
       await res.json();
       loadTasks(); loadGraphAndPlaybooks(); loadMemories();
     }
-    function escapeHtml(str) {
-      return String(str).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-    }
     function refreshAll() { loadMemories(); loadGraphAndPlaybooks(); loadBlocks(); loadRevisions(); loadOntology(); loadTasks(); loadMetrics(); }
+
+    document.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-action]");
+      if (!btn) return;
+      const act = btn.getAttribute("data-action");
+      if (act === "refresh-all") refreshAll();
+      else if (act === "show-tab") showTab(btn.getAttribute("data-tab") || "memories", btn);
+      else if (act === "load-memories") loadMemories();
+      else if (act === "edit-memory") editMemory(btn.getAttribute("data-id") || "");
+      else if (act === "delete-memory") deleteMemory(btn.getAttribute("data-id") || "");
+      else if (act === "save-block") saveBlock();
+      else if (act === "load-revisions") loadRevisions();
+      else if (act === "load-graph") loadGraphAndPlaybooks();
+      else if (act === "invalidate-fact") invalidateFact(btn.getAttribute("data-fact-idx") || "");
+      else if (act === "retire-playbook") retirePlaybook(btn.getAttribute("data-pb-id") || "");
+      else if (act === "load-ontology") loadOntology();
+      else if (act === "evolve-ontology") evolveOntology();
+      else if (act === "certify-pack") certifyPack(btn.getAttribute("data-pack-id") || "");
+      else if (act === "ingest-doc") ingestDoc();
+      else if (act === "load-tasks") loadTasks();
+      else if (act === "trigger-dream") triggerDream(btn.getAttribute("data-wait") === "true");
+    });
+
     refreshAll();
   </script>
 </body>

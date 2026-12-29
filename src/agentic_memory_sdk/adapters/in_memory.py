@@ -7,11 +7,13 @@ from typing import Any, Sequence
 from ..governance import EntityResolutionGuard
 from ..models import (
     CompiledTBox,
+    DomainPackSpec,
     EpisodicRecord,
     GraphEdgeMutation,
     GraphFactReadResult,
     GraphVertexUpsert,
     HarmonicCueAnchorRecord,
+    OntologyAuditLogEntry,
     OutboxOperation,
     PlatformTenantContext,
     PlaybookRecord,
@@ -46,6 +48,8 @@ class InMemoryUnifiedAdapter(
         self.outbox: dict[str, OutboxOperation] = {}
         self.playbooks: dict[tuple[str, str], PlaybookRecord] = {}
         self.cue_anchors: dict[tuple[str, str, str, str], HarmonicCueAnchorRecord] = {}
+        self.domain_packs: dict[tuple[str, str], DomainPackSpec] = {}
+        self.ontology_audits: list[OntologyAuditLogEntry] = []
 
     @staticmethod
     def _cosine(a: list[float], b: list[float], nb: float | None = None) -> float:
@@ -69,6 +73,60 @@ class InMemoryUnifiedAdapter(
             write_namespace,
             tbox,
         )
+
+    async def list_registered_apps(
+        self, tenant_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        apps_out: list[dict[str, Any]] = []
+        for (t_id, a_name), (read_ns, write_ns, tbox) in sorted(self.registry.items()):
+            if tenant_id and t_id != tenant_id:
+                continue
+            apps_out.append(
+                {
+                    "tenant_id": t_id,
+                    "app_name": a_name,
+                    "read_namespaces": list(read_ns),
+                    "write_namespace": write_ns,
+                    "tbox_version": tbox.version,
+                    "classes_count": len(tbox.classes),
+                    "relations_count": len(tbox.relations),
+                    "extraction_mode": tbox.extraction_mode.value,
+                }
+            )
+        return apps_out
+
+    async def upsert_domain_pack(
+        self, tenant_id: str, pack: DomainPackSpec
+    ) -> None:
+        eff_tenant = tenant_id or "*"
+        self.domain_packs[(eff_tenant, pack.pack_id)] = pack.model_copy(deep=True)
+
+    async def list_domain_packs(
+        self, tenant_id: str = "*"
+    ) -> list[DomainPackSpec]:
+        eff_tenant = tenant_id or "*"
+        out: list[DomainPackSpec] = []
+        for (t_id, _pid), pack in self.domain_packs.items():
+            if eff_tenant == "*" or t_id in (eff_tenant, "*", "platform"):
+                out.append(pack.model_copy(deep=True))
+        return out
+
+    async def append_ontology_audit(
+        self, entry: OntologyAuditLogEntry
+    ) -> None:
+        if not any(e.audit_id == entry.audit_id for e in self.ontology_audits):
+            self.ontology_audits.append(entry.model_copy(deep=True))
+
+    async def list_ontology_audits(
+        self, tenant_id: str = "*", limit: int = 200
+    ) -> list[OntologyAuditLogEntry]:
+        eff_tenant = tenant_id or "*"
+        filtered = [
+            e.model_copy(deep=True)
+            for e in self.ontology_audits
+            if eff_tenant == "*" or e.tenant_id in (eff_tenant, "*", "platform")
+        ]
+        return filtered[-limit:]
 
     async def resolve_context(
         self, tenant_id: str, app_name: str, user_id: str
@@ -427,15 +485,46 @@ class InMemoryUnifiedAdapter(
                     del self.cue_anchors[key]
 
     async def fetch_pending_outbox(self, batch_size: int = 25) -> list[OutboxOperation]:
-        pending = [op for op in self.outbox.values() if op.attempts < 5]
+        pending = [
+            op
+            for op in self.outbox.values()
+            if op.status in ("PENDING", "RETRY") and op.attempts < 5
+        ]
         return pending[:batch_size]
+
+    async def peek_pending_outbox(
+        self, batch_size: int = 50, tenant_id: str = "*"
+    ) -> list[OutboxOperation]:
+        items = [
+            op
+            for op in self.outbox.values()
+            if (tenant_id == "*" or op.tenant_id == tenant_id)
+            and op.status in ("PENDING", "RETRY", "PROCESSING", "DEAD_LETTER")
+        ]
+        return items[:batch_size]
 
     async def mark_outbox_processed(self, outbox_id: str) -> None:
         self.outbox.pop(outbox_id, None)
 
     async def mark_outbox_failed(self, outbox_id: str, error_msg: str) -> None:
         if outbox_id in self.outbox:
-            self.outbox[outbox_id].attempts += 1
+            op = self.outbox[outbox_id]
+            op.attempts += 1
+            op.last_error = error_msg[:500]
+            op.status = "DEAD_LETTER" if op.attempts >= 5 else "RETRY"
+
+    async def replay_dead_letter_outbox(
+        self, tenant_id: str = "*", limit: int = 100
+    ) -> int:
+        replayed = 0
+        for op in self.outbox.values():
+            if replayed >= limit:
+                break
+            if op.status == "DEAD_LETTER" and (tenant_id == "*" or op.tenant_id == tenant_id):
+                op.status = "PENDING"
+                op.attempts = 0
+                replayed += 1
+        return replayed
 
     async def upsert_vertices_and_bitemporal_edges(
         self,
@@ -587,10 +676,36 @@ class InMemoryUnifiedAdapter(
         self.traces[(ctx.tenant_id, run_id)] = {
             "tenant_id": ctx.tenant_id,
             "app_name": ctx.app_name,
+            "user_id": ctx.user_id,
             "session_id": session_id,
             "namespace": ctx.app_private_namespace,
             "steps": [s.model_dump() for s in steps],
         }
+
+    async def purge_user_outbox(
+        self,
+        tenant_id: str,
+        user_id: str,
+        episode_ids: Sequence[str] = (),
+    ) -> int:
+        ep_set = set(episode_ids)
+        removed = 0
+        for oid, op in list(self.outbox.items()):
+            if op.tenant_id != tenant_id:
+                continue
+            edges = (op.payload or {}).get("edges") or []
+            matches_user = any(
+                isinstance(ed, dict)
+                and (
+                    ed.get("user_id") == user_id
+                    or (ed.get("source_episode_id") and ed.get("source_episode_id") in ep_set)
+                )
+                for ed in edges
+            )
+            if matches_user or (op.payload or {}).get("user_id") == user_id:
+                del self.outbox[oid]
+                removed += 1
+        return removed
 
     async def purge_user_data(self, ctx: PlatformTenantContext) -> list[str]:
         purged = [
@@ -697,6 +812,9 @@ class InMemoryUnifiedAdapter(
                 and (r["source_episode_id"] in ep_set or r["user_id"] == user_id)
             )
         ]
+        for t_key, tr in list(self.traces.items()):
+            if t_key[0] == tenant_id and tr.get("user_id") == user_id:
+                del self.traces[t_key]
 
     async def upsert_playbook(self, playbook: PlaybookRecord) -> PlaybookRecord:
         for (t_id, pb_id), existing in list(self.playbooks.items()):

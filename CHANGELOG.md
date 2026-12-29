@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-29
+
+### Added
+- **Pluggable Enterprise `PlatformAdapterRegistry` (`ADAPTER_REGISTRY`, `adapter_registry.py`, `ports.py`)**:
+  - Formalized `@runtime_checkable` Hexagonal `Protocol` contracts across **10 adapter kinds** (`registry`, `episodic`, `semantic`, `graph`, `playbook`, `session`, `embedding`, `extractor`, `auth_verifier`, `request_authenticator`, `db_iam_auth`, and `dlp`) with runtime protocol validation and zero-code `importlib.metadata.entry_points(group="agentic_composite_memory.adapters")` third-party plugin auto-discovery.
+  - Added `DomainCatalogStoreAdapter` (durable multi-pod `DomainPackSpec` & `OntologyAuditLogEntry` persistence), `MaintenanceCapableEpisodicAdapter` (Sleep-Time & TTL sweeps on Redis/OpenSearch/custom backends), `TokenVerifierAdapter`, `RequestAuthenticatorAdapter`, and `DlpScrubberAdapter`.
+- **Enterprise OIDC / JWKS Asymmetric Federation (`RS256`/`RS384`/`RS512`/`ES256`), `jti` Revocation & Pre-Hashed API Keys (`security.py`)**:
+  - Added `JwksOidcTokenVerifier` supporting OpenID Connect discovery (`/.well-known/openid-configuration`), cached JWKS keysets, zero-downtime `kid`-miss rotation with a 30-second anti-DoS refresh cooldown, `https://` issuer enforcement, configurable `tenant_id` & `roles` claim mapping, and local + Redis-shared `jti` token revocation (`revoke_jti` / `async_revoke_jti`).
+  - Added `hash_api_key(...)` (`sha256:<hex>` constant-time `hmac.compare_digest` verification) for `MEMORY_API_KEYS_JSON` so raw API keys never need to sit in plaintext config.
+- **PostgreSQL 12-Table Fail-Closed RLS, Durable Multi-Pod Ontology Catalog & Fenced Outbox Lease Migration `004` (`sql/migrations/004_control_plane_outbox_unified_rls_and_domain_packs.sql`)**:
+  - Enforced `ENABLE` + `FORCE ROW LEVEL SECURITY` across all **12** data-plane, control-plane, outbox, and unified tables (`platform_app_registry`, `platform_domain_packs`, `platform_ontology_audit_log`, `graph_transactional_outbox`, `platform_playbooks`, `platform_graph_vertices`, `platform_graph_edges`, `platform_reasoning_traces`, `episodic_memories`, `graph_seed_index`, `memory_revisions`, `working_memory_blocks`), splitting `FOR SELECT` shared-catalog policies from strict `FOR INSERT`/`FOR UPDATE`/`FOR DELETE` policies and revoking `UPDATE, DELETE, TRUNCATE` on immutable `platform_ontology_audit_log` from `platform_app_user`.
+  - Upgraded `graph_transactional_outbox` (and `OpenSearchSeedAdapter` outbox) with multi-pod `PROCESSING` leases (`locked_until`, `locked_by` worker-ID fencing), exponential retry backoff (`next_retry_at`), read-only `GET /v1/outbox/status` previews, and Dead-Letter Queue replay (`POST /v1/outbox/replay-dlq`).
+  - Added partition-count DoS guardrails (`app.max_tenant_partitions`, clamped `<= 10,000`) to `provision_tenant_memory_partitions(TEXT)`.
+- **Remote HTTP Optimistic Session CAS (`409 Conflict` -> `StaleSessionRevisionError`), Durable Multi-Pod ADK Cursor & Additive Retrieval Presets**:
+  - Added `expected_revision` Compare-And-Swap enforcement across `PUT /v1/sessions/{session_id:path}/checkpoint`, `RemoteCompositeMemoryService.upsert_session_checkpoint`, and `CompositeLangGraphCheckpointer`, plus URL-safe encoding for slash/query-bearing `session_id` / `thread_id` values and durable cross-pod `CompositeMemoryAdkPlugin` ingestion cursors.
+  - Added additive `preset` modes (`fast`, `balanced`, `deep_multihop`) across `search_memory`, `POST /v1/memory/search`, and MCP `recall_context` while preserving 100% of explicit retrieval knobs.
+- **Enterprise DLP Scrubbing, Cascading GDPR Tombstones, OpenTelemetry Spans & Production Container/Kubernetes Artifacts**:
+  - Expanded `PIIScrubber` (`scrub_value` across `custom_metadata`, reasoning traces, working blocks, session state, and `JsonStructuredLogFormatter` logs) with Luhn-validated payment card redaction (preserving non-Luhn 16-digit order/SKU IDs), PEM private keys, AWS/GitHub/Slack/Bearer tokens, and custom `MEMORY_DLP_PROVIDER` plugins.
+  - Completed cascading GDPR `purge_user_lineage` across episodes, orphan cue anchors, outbox mutations, sessions, background tasks, working blocks, semantic cache, and PII-bearing revisions (replacing purged user revisions with a single HMAC-SHA256 salted PII-free `GDPR_PURGE` compliance tombstone), plus OpenSearch `search_after` pagination beyond 10,000 documents.
+  - Added OpenTelemetry spans (`MemoryObservability.observe_span`), cumulative Prometheus `_histogram_bucket` metrics, W3C `traceparent` / `X-Request-ID` correlation, Starlette LIFO-ordered CORS + `413` payload-size + security-header middleware, zero-inline-JS XSS-hardened `/ui` (`Content-Security-Policy: script-src-attr 'none'`), multi-stage non-root `Dockerfile` (`UID 10001`, `--read-only` compatible), and Kubernetes manifests (`deploy/kubernetes/*`).
+
+### Fixed
+- **Live Cloud IAM/STS Token Rotation, Redis TLS 1.3 Enum Handling & PgBouncer-Safe Auto-Dream Locking**:
+  - Added live `CloudAuthProvider` credential rotation with graceful 5-second background connection draining across `OpenSearchSeedAdapter`, `Neo4jGraphAdapter`, `RedisPlaybookAndWorkingAdapter`, and `RedisSessionStoreAdapter`, fixed `EnterpriseTlsConfig(min_tls_version=ssl.TLSVersion.TLSv1_3)` enum handling on Redis TLS connections, and preferred atomic Redis Lua `SET NX PX` + lease-renewal + compare-and-delete locking for Auto-Dreaming so runtime pods are 100% compatible with transaction-mode PgBouncer.
+- **Direct In-Handler RBAC Across All 27 MCP Tools & `ADK_MCP_TOOL_PROFILE` `/v1/mcp/tools` Discovery Parity**:
+  - Added `_enforce_mcp_tool_rbac(...)` inside all 27 `MemoryMcpServerTools` methods (protecting `/mcp/sse`, `/mcp/http`, `/v1/mcp/call`, and in-process callers alike) and aligned `GET /v1/mcp/tools` with `ADK_MCP_TOOL_PROFILE` (`full`, `data_plane`, `compact`).
+
 ## [0.9.0] - 2026-12-27
 
 ### Added

@@ -180,7 +180,16 @@ class AwsIamDatabaseAuthProvider(CachedTokenAuthProviderBase):
         self.host = host
         self.port = port
         self.region = region
-        self.service = service.lower()
+        norm_svc = service.strip().lower()
+        if norm_svc == "rds-db":
+            norm_svc = "rds"
+        allowed_svcs = {"rds", "elasticache", "memorydb", "neptune-db", "es", "aoss"}
+        if norm_svc not in allowed_svcs:
+            raise ValueError(
+                f"Unsupported AwsIamDatabaseAuthProvider service '{service}'. "
+                f"Expected one of: {', '.join(sorted(allowed_svcs))} (or 'rds-db')."
+            )
+        self.service = norm_svc
         self.cluster_name = cluster_name or host
         self.assume_role_arn = assume_role_arn
         self.external_id = external_id
@@ -215,7 +224,7 @@ class AwsIamDatabaseAuthProvider(CachedTokenAuthProviderBase):
             return rds.generate_db_auth_token(
                 DBHostname=self.host,
                 Port=self.port,
-                DBUsername=self. _username,
+                DBUsername=self._username,
                 Region=self.region,
             )
         # ElastiCache / MemoryDB IAM auth uses a SigV4 presigned URL token

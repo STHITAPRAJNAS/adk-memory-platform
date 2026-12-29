@@ -307,6 +307,7 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
             actor=actor,
         )
         await self._persist_revision(rev)
+        await self.semantic_cache.bump_mutation_watermark(tenant_id, user_id=user_id)
         self.observability.inc("manual_edits")
         return {"status": "updated", "episode_id": episode_id, "revision": rev.model_dump()}
 
@@ -488,6 +489,8 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
                 actor=actor,
             )
         )
+        if len(self.memory_revisions) > 2000:
+            self.memory_revisions = self.memory_revisions[-2000:]
         self.observability.inc("working_blocks_updated")
         return blk
 
@@ -597,8 +600,10 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
                 )
 
     async def _persist_revision(self, rev: MemoryRevisionRecord) -> None:
-        """Appends a MemoryRevisionRecord in memory AND persists it to PostgreSQL when available."""
+        """Appends a MemoryRevisionRecord in memory (bounded ring buffer) AND persists it to PostgreSQL when available."""
         self.memory_revisions.append(rev)
+        if len(self.memory_revisions) > 2000:
+            self.memory_revisions = self.memory_revisions[-2000:]
         await self._persist_pg_revision_only(rev)
 
     async def async_get_memory_revisions(
@@ -730,7 +735,7 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
     ) -> WorkingMemoryBlock:
         """Persists a Letta-style Core Working Memory Block atomically in PostgreSQL (when available) and in memory."""
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
-        clean_val = PIIScrubber.scrub(value)
+        clean_val = self._scrub_text(value)
         blk_key = (tenant_id, clean_app, user_id, label)
         existing = self.working_memory_blocks.get(blk_key)
         prev_val = existing.value if existing else None
@@ -815,6 +820,8 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
 
         self.working_memory_blocks[blk_key] = blk
         self.memory_revisions.append(rev)
+        if len(self.memory_revisions) > 2000:
+            self.memory_revisions = self.memory_revisions[-2000:]
         self.observability.inc("working_blocks_updated")
         await self.semantic_cache.bump_mutation_watermark(blk.tenant_id, user_id=user_id)
         return blk
@@ -838,8 +845,11 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         merged_state: dict[str, Any] = {
             f"user:{k}": v for k, v in persisted_user_state.items()
         }
+        scrubbed_init_state: dict[str, Any] = (
+            self._scrub_value(dict(state)) if state else {}
+        )
         user_patch: dict[str, Any] = {}
-        for k, v in (state or {}).items():
+        for k, v in scrubbed_init_state.items():
             merged_state[k] = v
             if k.startswith("user:"):
                 user_patch[k[5:]] = v
@@ -860,6 +870,80 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         )
         return await self.session_store.upsert_session(
             tenant_id, rec, ttl_seconds=ttl_seconds
+        )
+
+    async def upsert_managed_session_checkpoint(
+        self,
+        *,
+        app_name: str,
+        user_id: str,
+        session_id: str,
+        checkpoint_blob_b64: str,
+        expected_revision: int | None = None,
+        events: Sequence[ActiveSessionTurn] | None = None,
+        rolling_summary: str | None = None,
+        compacted_event_count: int | None = None,
+        consolidated_event_count: int | None = None,
+        state: dict[str, Any] | None = None,
+        ttl_seconds: int | None = None,
+    ) -> ManagedSessionRecord:
+        """
+        Atomically updates a LangGraph/agent session checkpoint using optimistic Compare-And-Swap
+        (`expected_revision`). Raises `StaleSessionRevisionError` if another pod committed first.
+        """
+        tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        existing = await self.session_store.get_session(
+            tenant_id, clean_app, user_id, session_id
+        )
+        now = time.time()
+        if existing is None:
+            if expected_revision not in (None, 0):
+                raise StaleSessionRevisionError(
+                    session_id, int(expected_revision), None
+                )
+            rec = ManagedSessionRecord(
+                session_id=session_id,
+                tenant_id=tenant_id,
+                app_name=clean_app,
+                user_id=user_id,
+                state=self._scrub_value(dict(state)) if state else {},
+                events=[
+                    t.model_copy(update={"text": self._scrub_text(t.text)})
+                    for t in (events or [])
+                ],
+                rolling_summary=self._scrub_text(rolling_summary or ""),
+                compacted_event_count=int(compacted_event_count or 0),
+                consolidated_event_count=int(consolidated_event_count or 0),
+                checkpoint_blob_b64=checkpoint_blob_b64,
+                revision=0,
+                created_at=now,
+                last_update_time=now,
+            )
+            eff_expected = 0 if expected_revision == 0 else None
+        else:
+            rec = existing.model_copy(deep=True)
+            rec.checkpoint_blob_b64 = checkpoint_blob_b64
+            rec.last_update_time = now
+            if state is not None:
+                rec.state = self._scrub_value(dict(state))
+            if events is not None:
+                rec.events = [
+                    t.model_copy(update={"text": self._scrub_text(t.text)})
+                    for t in events
+                ]
+            if rolling_summary is not None:
+                rec.rolling_summary = self._scrub_text(rolling_summary)
+            if compacted_event_count is not None:
+                rec.compacted_event_count = int(compacted_event_count)
+            if consolidated_event_count is not None:
+                rec.consolidated_event_count = int(consolidated_event_count)
+            eff_expected = expected_revision
+
+        return await self.session_store.upsert_session(
+            tenant_id,
+            rec,
+            ttl_seconds=ttl_seconds,
+            expected_revision=eff_expected,
         )
 
     async def get_managed_session(
@@ -899,8 +983,9 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         self, *, app_name: str, user_id: str, state_patch: dict[str, Any]
     ) -> dict[str, Any]:
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        scrubbed_patch: dict[str, Any] = self._scrub_value(dict(state_patch))
         return await self.session_store.upsert_user_state(
-            tenant_id, clean_app, user_id, state_patch
+            tenant_id, clean_app, user_id, scrubbed_patch
         )
 
     @staticmethod
@@ -943,8 +1028,19 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
                 self._session_write_locks.pop(lk_key, None)
         in_proc_lock = self._session_write_locks.setdefault(scope_lock_key, asyncio.Lock())
 
-        clean_turn = turn.model_copy(update={"text": PIIScrubber.scrub(turn.text)})
-        combined_delta = {**clean_turn.state_delta, **(state_update or {})}
+        clean_turn_delta: dict[str, Any] = (
+            self._scrub_value(dict(turn.state_delta)) if turn.state_delta else {}
+        )
+        clean_state_upd: dict[str, Any] = (
+            self._scrub_value(dict(state_update)) if state_update else {}
+        )
+        clean_turn = turn.model_copy(
+            update={
+                "text": self._scrub_text(turn.text),
+                "state_delta": clean_turn_delta,
+            }
+        )
+        combined_delta = {**clean_turn.state_delta, **clean_state_upd}
         user_patch: dict[str, Any] = {
             k[5:]: v
             for k, v in combined_delta.items()
@@ -1090,6 +1186,10 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
 
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
         scope_lock_key = (tenant_id, clean_app, user_id, session_id)
+        if len(self._session_write_locks) > 4096 and scope_lock_key not in self._session_write_locks:
+            unlocked = [lk_key for lk_key, lk in self._session_write_locks.items() if not lk.locked()]
+            for lk_key in unlocked[:2048]:
+                self._session_write_locks.pop(lk_key, None)
         in_proc_lock = self._session_write_locks.setdefault(scope_lock_key, asyncio.Lock())
 
         delta_turns: list[ActiveSessionTurn] = []

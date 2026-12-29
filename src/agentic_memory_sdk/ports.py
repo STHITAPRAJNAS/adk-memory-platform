@@ -1,15 +1,17 @@
 from __future__ import annotations
 
-from typing import Any, Protocol, Sequence, runtime_checkable
+from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 from .models import (
     CompiledTBox,
+    DomainPackSpec,
     EpisodicRecord,
     ExtractionPayload,
     GraphEdgeMutation,
     GraphFactReadResult,
     GraphVertexUpsert,
     ManagedSessionRecord,
+    OntologyAuditLogEntry,
     OutboxOperation,
     PlatformTenantContext,
     PlaybookRecord,
@@ -284,6 +286,84 @@ class SessionStoreAdapter(Protocol):
     ) -> int: ...
 
 
+@runtime_checkable
+class DomainCatalogStoreAdapter(Protocol):
+    """
+    Hexagonal Port for Durable Multi-Pod Layer-1 Domain Pack Catalog & Ontology Audit Log.
+    Implemented by `PostgresPgVectorAdapter`, `RedisRegistryAdapter`, `InMemoryUnifiedAdapter`,
+    or any custom `RegistryStoreAdapter` registered via `PlatformAdapterRegistry`.
+    """
+
+    async def upsert_domain_pack(
+        self, tenant_id: str, pack: DomainPackSpec
+    ) -> None: ...
+
+    async def list_domain_packs(
+        self, tenant_id: str = "*"
+    ) -> list[DomainPackSpec]: ...
+
+    async def append_ontology_audit(
+        self, entry: OntologyAuditLogEntry
+    ) -> None: ...
+
+    async def list_ontology_audits(
+        self, tenant_id: str = "*", limit: int = 200
+    ) -> list[OntologyAuditLogEntry]: ...
+
+
+@runtime_checkable
+class MaintenanceCapableEpisodicAdapter(Protocol):
+    """
+    Optional extension port enabling behind-the-scenes Sleep-Time batch extraction,
+    ephemeral chitchat pruning, TTL expiration sweeps, and session compaction on
+    any custom or non-SQL `EpisodicStoreAdapter` (e.g., Redis, OpenSearch, Qdrant, MongoDB).
+    """
+
+    async def list_episodes_for_maintenance(
+        self, tenant_id: str | None = None
+    ) -> list[EpisodicRecord]: ...
+
+    async def delete_episodes_by_ids(
+        self, tenant_id: str, episode_ids: Sequence[str]
+    ) -> int: ...
+
+    async def clear_extraction_pending_flag(
+        self, tenant_id: str, episode_ids: Sequence[str]
+    ) -> int: ...
+
+
+@runtime_checkable
+class TokenVerifierAdapter(Protocol):
+    """
+    Hexagonal Auth Port for pluggable Bearer Token Verification (OIDC/JWKS, SAML assertions,
+    SPIFFE/SPIRE JWT-SVIDs, or internal IAM tokens).
+    """
+
+    async def verify_token(
+        self, token: str, *, revoked_jtis: set[str] | None = None
+    ) -> Any: ...
+
+
+@runtime_checkable
+class RequestAuthenticatorAdapter(Protocol):
+    """
+    Hexagonal Auth Port for pluggable HTTP/MCP Request Authentication (Envoy/Istio mTLS headers,
+    AWS ALB OIDC headers, Google IAP assertions, or custom API gateways).
+    """
+
+    async def authenticate_request(self, headers: Mapping[str, str]) -> Any: ...
+
+
+@runtime_checkable
+class DlpScrubberAdapter(Protocol):
+    """
+    Hexagonal Governance Port for pluggable Enterprise DLP redaction (e.g., Microsoft Presidio,
+    Google Cloud Sensitive Data Protection, AWS Macie, or custom regex/NER pipelines).
+    """
+
+    def __call__(self, text: str) -> str: ...
+
+
 __all__ = [
     "RegistryStoreAdapter",
     "EpisodicStoreAdapter",
@@ -294,5 +374,10 @@ __all__ = [
     "EmbeddingAdapter",
     "OntologyExtractorAdapter",
     "SessionStoreAdapter",
+    "DomainCatalogStoreAdapter",
+    "MaintenanceCapableEpisodicAdapter",
+    "TokenVerifierAdapter",
+    "RequestAuthenticatorAdapter",
+    "DlpScrubberAdapter",
     "Any",
 ]

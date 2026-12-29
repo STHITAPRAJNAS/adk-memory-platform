@@ -1,0 +1,31 @@
+# Git, IDE & OS metadata
+.git
+.github
+.vscode
+.idea
+.agents
+.SynologyWorkingDirectory
+SynologyDrive
+*.DS_Store
+Thumbs.db
+
+# Virtual environments & caches
+.venv*
+venv*
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Build outputs & local artifacts
+build/
+dist/
+*.egg-info/
+benchmarks/
+tests/
+docs/
+HANDOFF.md
+*.log

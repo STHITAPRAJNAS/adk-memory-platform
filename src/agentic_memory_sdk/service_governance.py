@@ -447,7 +447,7 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
             source_episode_ids=sorted(source_ep_ids),
         )
         if registrar is not None:
-            registrar.audit_log.append(audit_entry)
+            await registrar.async_record_audit(audit_entry)
         return audit_entry
 
     async def induce_domain_pack(
@@ -472,7 +472,12 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
         """
         ont_registrar = registrar or PlatformOntologyRegistrar(self.registry)
         corpus: list[str] = list(transcripts or [])
-        tenant_id = "platform"
+        principal = get_current_principal()
+        tenant_id = (
+            principal.tenant_id
+            if (principal is not None and principal.tenant_id != "*")
+            else "platform"
+        )
 
         if not corpus and app_name:
             tenant_id, clean_app = self._split_tenant_app(app_name)
@@ -483,16 +488,32 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
             elif hasattr(self.seed_store, "_get_pool"):
                 pool = await getattr(self.seed_store, "_get_pool")()
                 async with pool.acquire() as conn:
-                    rows = await conn.fetch(
-                        """
-                        SELECT content_text FROM episodic_memories
-                        WHERE tenant_id = $1 AND app_name = $2
-                        ORDER BY created_at DESC LIMIT 100
-                        """,
-                        tenant_id,
-                        clean_app,
-                    )
+                    async with conn.transaction():
+                        await conn.execute(
+                            "SELECT set_config('app.tenant_id', $1, true)", tenant_id
+                        )
+                        await conn.execute(
+                            "SELECT set_config('app.maintenance_sweep', 'true', true)"
+                        )
+                        rows = await conn.fetch(
+                            """
+                            SELECT content_text FROM episodic_memories
+                            WHERE tenant_id = $1 AND app_name = $2
+                            ORDER BY created_at DESC LIMIT 100
+                            """,
+                            tenant_id,
+                            clean_app,
+                        )
                     corpus.extend(r["content_text"] for r in rows)
+            elif hasattr(self.episodic_store, "list_episodes_for_maintenance"):
+                maint_eps = await getattr(
+                    self.episodic_store, "list_episodes_for_maintenance"
+                )(tenant_id)
+                corpus.extend(
+                    ep.content_text
+                    for ep in maint_eps
+                    if ep.tenant_id == tenant_id and ep.app_name == clean_app
+                )
 
         discovery_tbox = CompiledTBox(allow_emergent_overflow=True)
         payloads: list[ExtractionPayload] = []
@@ -504,7 +525,7 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
                 )
             payloads.append(extracted)
 
-        return ont_registrar.induce_domain_pack_from_payloads(
+        pack, audit, stats = ont_registrar.induce_domain_pack_from_payloads(
             domain_name=domain_name,
             payloads=payloads,
             version=version,
@@ -513,6 +534,13 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
             tenant_id=tenant_id,
             auto_register=auto_register,
         )
+        await ont_registrar.async_persist_pack_and_audit(
+            pack,
+            audit,
+            tenant_id=tenant_id,
+            persist_pack=auto_register,
+        )
+        return pack, audit, stats
 
     async def check_answerable(
         self,
@@ -1058,6 +1086,16 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
                 effective_tenant = principal.tenant_id
                 if principal.allowed_apps is not None:
                     allowed_apps = {a.split(":", 1)[-1] for a in principal.allowed_apps}
+
+        if hasattr(self.registry, "list_registered_apps"):
+            raw_apps = await getattr(self.registry, "list_registered_apps")(
+                effective_tenant
+            )
+            if allowed_apps is not None:
+                return [
+                    a for a in raw_apps if str(a.get("app_name", "")) in allowed_apps
+                ]
+            return list(raw_apps)
 
         apps_out: list[dict[str, Any]] = []
         if hasattr(self.registry, "registry") and isinstance(
@@ -1774,18 +1812,22 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
         elif hasattr(self.playbook_adapter, "_get_pool"):
             pool = await getattr(self.playbook_adapter, "_get_pool")()
             async with pool.acquire() as conn:
-                row = await conn.fetchrow(
-                    """
-                    DELETE FROM platform_playbooks
-                    WHERE tenant_id = $1 AND playbook_id = $2 AND namespace = ANY($3::text[])
-                    RETURNING trigger_intent
-                    """,
-                    tenant_id,
-                    playbook_id,
-                    ctx.read_namespaces,
-                )
-                if row:
-                    prev_intent = str(row["trigger_intent"])
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", tenant_id
+                    )
+                    row = await conn.fetchrow(
+                        """
+                        DELETE FROM platform_playbooks
+                        WHERE tenant_id = $1 AND playbook_id = $2 AND namespace = ANY($3::text[])
+                        RETURNING trigger_intent
+                        """,
+                        tenant_id,
+                        playbook_id,
+                        ctx.read_namespaces,
+                    )
+                    if row:
+                        prev_intent = str(row["trigger_intent"])
 
         if prev_intent is None:
             raise ValueError(
@@ -1815,18 +1857,31 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
                 "Forbidden: global transactional outbox status requires PLATFORM_ADMIN with tenant_id='*'"
             )
 
-        pending_ops = await self.episodic_store.fetch_pending_outbox(batch_size=batch_size)
-        counts_by_status: dict[str, int] = {"PENDING_OR_RETRY": len(pending_ops)}
+        if hasattr(self.episodic_store, "peek_pending_outbox"):
+            pending_ops = await getattr(self.episodic_store, "peek_pending_outbox")(
+                batch_size=batch_size
+            )
+        else:
+            pending_ops = await self.episodic_store.fetch_pending_outbox(
+                batch_size=batch_size
+            )
+        from collections import Counter
+
+        status_counter = Counter(op.status for op in pending_ops)
+        counts_by_status: dict[str, int] = dict(status_counter)
+        counts_by_status["PENDING_OR_RETRY"] = status_counter.get("PENDING", 0) + status_counter.get("RETRY", 0)
         if hasattr(self.episodic_store, "_get_pool"):
             pool = await getattr(self.episodic_store, "_get_pool")()
             async with pool.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT status, COUNT(*)::int AS cnt
-                    FROM graph_transactional_outbox
-                    GROUP BY status
-                    """
-                )
+                async with conn.transaction():
+                    await conn.execute("SELECT set_config('app.tenant_id', '*', true)")
+                    rows = await conn.fetch(
+                        """
+                        SELECT status, COUNT(*)::int AS cnt
+                        FROM graph_transactional_outbox
+                        GROUP BY status
+                        """
+                    )
             counts_by_status = {str(r["status"]): int(r["cnt"]) for r in rows}
 
         return {
@@ -1837,8 +1892,47 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
                     "outbox_id": op.outbox_id,
                     "tenant_id": op.tenant_id,
                     "operation_type": op.operation_type,
+                    "status": op.status,
                     "attempts": op.attempts,
+                    "last_error": op.last_error,
                 }
                 for op in pending_ops
             ],
         }
+
+    async def replay_dead_letter_outbox(
+        self, tenant_id: str = "*", limit: int = 100
+    ) -> dict[str, Any]:
+        """Re-queues DEAD_LETTER graph outbox operations back to PENDING (requires PLATFORM_ADMIN)."""
+        principal = get_current_principal()
+        if principal is not None:
+            if not principal.has_role(MemoryRole.PLATFORM_ADMIN):
+                raise PermissionError(
+                    "Forbidden: replaying dead-letter outbox items requires PLATFORM_ADMIN."
+                )
+            if principal.tenant_id != "*":
+                if tenant_id not in ("*", principal.tenant_id):
+                    raise PermissionError(
+                        f"Tenant isolation violation: principal '{principal.subject}' cannot replay DLQ for '{tenant_id}'."
+                    )
+                tenant_id = principal.tenant_id
+
+        replayed = 0
+        if hasattr(self.episodic_store, "replay_dead_letter_outbox"):
+            replayed = await getattr(self.episodic_store, "replay_dead_letter_outbox")(
+                tenant_id=tenant_id, limit=limit
+            )
+        elif hasattr(self.episodic_store, "outbox"):
+            raw_ob = getattr(self.episodic_store, "outbox")
+            ob_iter = raw_ob.values() if isinstance(raw_ob, dict) else raw_ob
+            for op in ob_iter:
+                if replayed >= limit:
+                    break
+                if op.status == "DEAD_LETTER" and (tenant_id == "*" or op.tenant_id == tenant_id):
+                    op.status = "PENDING"
+                    op.attempts = 0
+                    replayed += 1
+        if replayed > 0:
+            self.observability.inc("outbox_dlq_replayed", replayed)
+            self.background_tasks.notify_outbox()
+        return {"status": "replayed", "tenant_id": tenant_id, "replayed_count": replayed}

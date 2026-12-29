@@ -1,5 +1,11 @@
 from typing import Any
 
+from .adapter_registry import (
+    ADAPTER_KINDS,
+    ADAPTER_REGISTRY,
+    AdapterFactory,
+    PlatformAdapterRegistry,
+)
 from .adapters import (
     InMemoryEpisodicAdapter,
     InMemoryGraphAdapter,
@@ -148,28 +154,41 @@ from .models import (
 )
 from .ontology_loader import DomainPackLoader
 from .ports import (
+    DlpScrubberAdapter,
+    DomainCatalogStoreAdapter,
     EmbeddingAdapter,
     EpisodicAndSeedStoreAdapter,
     EpisodicStoreAdapter,
     GraphStoreAdapter,
+    MaintenanceCapableEpisodicAdapter,
     OntologyExtractorAdapter,
     PlaybookStoreAdapter,
     RegistryStoreAdapter,
+    RequestAuthenticatorAdapter,
     SemanticStoreAdapter,
     SessionStoreAdapter,
+    TokenVerifierAdapter,
 )
 from .semantic_cache import FactAwareSemanticCache, SemanticIntentRouter
 from .security import (
     ApiRateLimiter,
     AuthPolicyConfig,
     AuthPrincipal,
+    JsonStructuredLogFormatter,
+    JwksOidcTokenVerifier,
     MemoryObservability,
     MemoryRole,
+    configure_platform_logging,
     get_current_principal,
+    get_current_request_id,
+    hash_api_key,
     mint_hs256_jwt,
     reset_current_principal,
+    reset_current_request_id,
     set_current_principal,
+    set_current_request_id,
     verify_hs256_jwt,
+    verify_jwk_asymmetric_signature,
 )
 from .server import MemoryMcpServerTools, create_mcp_server, create_memory_platform_app
 from .service import CompositeMemoryService, Event, types
@@ -273,13 +292,21 @@ __all__ = [
     "MemoryRole",
     "AuthPrincipal",
     "AuthPolicyConfig",
+    "JwksOidcTokenVerifier",
     "ApiRateLimiter",
     "MemoryObservability",
+    "JsonStructuredLogFormatter",
+    "configure_platform_logging",
     "get_current_principal",
     "set_current_principal",
     "reset_current_principal",
+    "get_current_request_id",
+    "set_current_request_id",
+    "reset_current_request_id",
+    "hash_api_key",
     "mint_hs256_jwt",
     "verify_hs256_jwt",
+    "verify_jwk_asymmetric_signature",
     "CloudAuthProvider",
     "EnterpriseTlsConfig",
     "CachedTokenAuthProviderBase",
@@ -297,6 +324,10 @@ __all__ = [
     "TenantRateLimiter",
     "TokenBudgetSerializer",
     "DomainPackLoader",
+    "ADAPTER_KINDS",
+    "ADAPTER_REGISTRY",
+    "AdapterFactory",
+    "PlatformAdapterRegistry",
     "RegistryStoreAdapter",
     "EpisodicStoreAdapter",
     "SemanticStoreAdapter",
@@ -305,6 +336,11 @@ __all__ = [
     "PlaybookStoreAdapter",
     "EmbeddingAdapter",
     "OntologyExtractorAdapter",
+    "DomainCatalogStoreAdapter",
+    "MaintenanceCapableEpisodicAdapter",
+    "TokenVerifierAdapter",
+    "RequestAuthenticatorAdapter",
+    "DlpScrubberAdapter",
     "InMemoryUnifiedAdapter",
     "InMemoryEpisodicAdapter",
     "InMemorySemanticAdapter",

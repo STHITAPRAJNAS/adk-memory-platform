@@ -35,25 +35,62 @@ class RedisPlaybookAndWorkingAdapter(PlaybookStoreAdapter):
         self.tls_config = tls_config
         self._redis: Any = None
         self._init_lock = asyncio.Lock()
+        self._active_auth_creds: tuple[str, str] | None = None
         self._local_playbooks: dict[tuple[str, str], PlaybookRecord] = {}
+        self._bg_close_tasks: set[asyncio.Task[None]] = set()
+
+    async def close(self) -> None:
+        async with self._init_lock:
+            if self._redis is not None and hasattr(self._redis, "aclose"):
+                await self._redis.aclose()
+            elif self._redis is not None and hasattr(self._redis, "close"):
+                res = self._redis.close()
+                if asyncio.iscoroutine(res):
+                    await res
+            self._redis = None
+            self._active_auth_creds = None
 
     async def _get_redis(self):
         if not self.redis_url:
             return self._redis
-        if self._redis is not None:
+        latest_creds: tuple[str, str] | None = None
+        if self.auth_provider is not None:
+            latest_creds = await self.auth_provider.get_credentials()
+        if self._redis is not None and (
+            latest_creds is None or latest_creds == self._active_auth_creds
+        ):
             return self._redis
         async with self._init_lock:
-            if self._redis is None:
+            if self.auth_provider is not None:
+                latest_creds = await self.auth_provider.get_credentials()
+            if self._redis is None or (
+                latest_creds is not None and latest_creds != self._active_auth_creds
+            ):
                 import redis.asyncio as aioredis  # type: ignore
 
+                old_client = self._redis
                 conn_kwargs: dict[str, Any] = {"decode_responses": True}
-                if self.auth_provider is not None:
-                    user, pwd = await self.auth_provider.get_credentials()
+                if latest_creds is not None:
+                    user, pwd = latest_creds
                     if user and user != "default":
                         conn_kwargs["username"] = user
                     conn_kwargs["password"] = pwd
                 if self.tls_config is not None and self.tls_config.enabled:
+                    import ssl as _ssl
+
                     conn_kwargs["ssl"] = True
+                    conn_kwargs["ssl_cert_reqs"] = (
+                        "required" if self.tls_config.verify_hostname else "none"
+                    )
+                    conn_kwargs["ssl_check_hostname"] = bool(self.tls_config.verify_hostname)
+                    min_ver = getattr(self.tls_config, "min_tls_version", _ssl.TLSVersion.TLSv1_2)
+                    if hasattr(_ssl, "TLSVersion"):
+                        if isinstance(min_ver, _ssl.TLSVersion):
+                            conn_kwargs["ssl_min_version"] = min_ver
+                        elif min_ver in ("TLSv1.3", "1.3", int(_ssl.TLSVersion.TLSv1_3)):
+                            conn_kwargs["ssl_min_version"] = _ssl.TLSVersion.TLSv1_3
+                        else:
+                            conn_kwargs["ssl_min_version"] = _ssl.TLSVersion.TLSv1_2
                     if self.tls_config.ca_file:
                         conn_kwargs["ssl_ca_certs"] = self.tls_config.ca_file
                     if self.tls_config.client_cert_file:
@@ -62,6 +99,19 @@ class RedisPlaybookAndWorkingAdapter(PlaybookStoreAdapter):
                         conn_kwargs["ssl_keyfile"] = self.tls_config.client_key_file
 
                 self._redis = aioredis.from_url(self.redis_url, **conn_kwargs)
+                self._active_auth_creds = latest_creds
+                if old_client is not None:
+                    async def _graceful_close_redis(cli: Any) -> None:
+                        try:
+                            await asyncio.sleep(5.0)
+                            if hasattr(cli, "aclose"):
+                                await cli.aclose()
+                        except Exception:
+                            pass
+
+                    bg_task = asyncio.create_task(_graceful_close_redis(old_client))
+                    self._bg_close_tasks.add(bg_task)
+                    bg_task.add_done_callback(self._bg_close_tasks.discard)
         return self._redis
 
     @staticmethod
@@ -168,11 +218,3 @@ class RedisPlaybookAndWorkingAdapter(PlaybookStoreAdapter):
 
         scored.sort(key=lambda item: (item[0], item[1].success_count), reverse=True)
         return [pb for _, pb in scored[:limit]]
-
-    async def close(self) -> None:
-        if self._redis is not None:
-            if hasattr(self._redis, "aclose"):
-                await self._redis.aclose()
-            else:
-                await self._redis.close()
-            self._redis = None

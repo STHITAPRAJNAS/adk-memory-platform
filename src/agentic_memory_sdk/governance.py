@@ -28,35 +28,136 @@ from .models import (
 
 
 class PIIScrubber:
-    """Deterministic pre-embedding and pre-extraction DLP sanitizer."""
+    """
+    Deterministic pre-embedding and pre-extraction Enterprise DLP sanitizer,
+    with Luhn-validated payment-card redaction, cloud/VCS credential detection,
+    PEM private-key scrubbing, and pluggable custom DLP hooks (e.g., Microsoft Presidio,
+    Google Cloud DLP, or AWS Macie).
+    """
 
-    _PATTERNS = [
+    _PATTERNS: list[tuple[re.Pattern[str], str]] = [
+        (
+            re.compile(
+                r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+            ),
+            "[REDACTED_PRIVATE_KEY]",
+        ),
         (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
-        (re.compile(r"\b(?:\d[ -]*?){13,16}\b"), "[REDACTED_PAN]"),
         (
-            re.compile(
-                r"(?i)\bBearer\s+[A-Za-z0-9_\-\.=]{12,}"
-            ),
-            "[REDACTED_SECRET]",
+            re.compile(r"(?i)\bssn\s*[:=#]?\s*\d{3}[\s\-]?\d{2}[\s\-]?\d{4}\b"),
+            "[REDACTED_SSN]",
+        ),
+        (
+            re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+            "[REDACTED_AWS_KEY]",
         ),
         (
             re.compile(
-                r"(?i)(?:api[_-]?key|secret|token|password|Bearer)\s*[:=]\s*['\"]?[A-Za-z0-9_\-\.]{12,}['\"]?"
+                r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{24,}\b"
             ),
-            "[REDACTED_SECRET]",
-        ),
-        (
-            re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"),
             "[REDACTED_API_KEY]",
         ),
+        (
+            re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{16,}\b"),
+            "[REDACTED_API_KEY]",
+        ),
+        (
+            re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b"),
+            "[REDACTED_API_KEY]",
+        ),
+        (
+            re.compile(r"(?i)\bBearer\s+[A-Za-z0-9_\-\./+=]{12,}"),
+            "[REDACTED_SECRET]",
+        ),
+        (
+            re.compile(
+                r"(?i)(?:api[_-]?key|secret|token|password|passwd|pwd)\s*[:=]\s*['\"]?[A-Za-z0-9_\-\./+=!@#$%^&*]{8,}['\"]?"
+            ),
+            "[REDACTED_SECRET]",
+        ),
+        (
+            re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_\-]{16,}\b"),
+            "[REDACTED_API_KEY]",
+        ),
+        (
+            re.compile(
+                r"(?<![A-Za-z0-9._%+\-/])(?!(?:platform_app_user|platform_admin)@)[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,15}\b"
+            ),
+            "[REDACTED_EMAIL]",
+        ),
+        (
+            re.compile(
+                r"(?:(?:\+\d{1,3}[\s.\-])?\(\d{3}\)[\s.\-]?\d{3}[\s.\-]\d{4}|\+\d{1,3}[\s.\-]\d{3}[\s.\-]\d{3}[\s.\-]\d{4}|(?<![0-9A-Za-z\-])\d{3}-\d{3}-\d{4}(?![0-9A-Za-z\-]))\b"
+            ),
+            "[REDACTED_PHONE]",
+        ),
     ]
+    _PAN_CANDIDATE_RE = re.compile(r"\b(?:\d[ \-]*?){13,19}\b")
+    _CUSTOM_SCRUBBERS: list[ Any ] = []
+
+    @staticmethod
+    def _is_valid_luhn(digits: str) -> bool:
+        if not (13 <= len(digits) <= 19) or not digits.isdigit():
+            return False
+        if len(set(digits)) == 1:
+            return False
+        total = 0
+        reverse_digits = digits[::-1]
+        for idx, ch in enumerate(reverse_digits):
+            n = ord(ch) - 48
+            if idx % 2 == 1:
+                n *= 2
+                if n > 9:
+                    n -= 9
+            total += n
+        return total % 10 == 0
 
     @classmethod
-    def scrub(cls, text: str) -> str:
+    def register_custom_scrubber(cls, fn: Any) -> None:
+        """Registers an organization-wide custom DLP scrubber `fn(text: str) -> str` (e.g., Presidio)."""
+        if fn not in cls._CUSTOM_SCRUBBERS:
+            cls._CUSTOM_SCRUBBERS.append(fn)
+
+    @classmethod
+    def clear_custom_scrubbers(cls) -> None:
+        cls._CUSTOM_SCRUBBERS.clear()
+
+    @classmethod
+    def scrub(cls, text: str, *, extra_scrubber: Any = None) -> str:
+        if not text:
+            return text
         scrubbed = text
         for pattern, replacement in cls._PATTERNS:
             scrubbed = pattern.sub(replacement, scrubbed)
+
+        def _replace_pan(match: re.Match[str]) -> str:
+            raw = match.group(0)
+            digits = re.sub(r"\D", "", raw)
+            is_grouped_card = bool(re.fullmatch(r"(?:\d{4}[\s\-]){3}\d{4}", raw.strip()))
+            if cls._is_valid_luhn(digits) or is_grouped_card:
+                return "[REDACTED_PAN]"
+            return raw
+
+        scrubbed = cls._PAN_CANDIDATE_RE.sub(_replace_pan, scrubbed)
+        for custom_fn in cls._CUSTOM_SCRUBBERS:
+            scrubbed = custom_fn(scrubbed)
+        if extra_scrubber is not None:
+            scrubbed = extra_scrubber(scrubbed)
         return scrubbed
+
+    @classmethod
+    def scrub_value(cls, value: Any, *, extra_scrubber: Any = None) -> Any:
+        """Recursively scrubs string values inside metadata/state dicts & lists."""
+        if isinstance(value, str):
+            return cls.scrub(value, extra_scrubber=extra_scrubber)
+        if isinstance(value, dict):
+            return {
+                k: cls.scrub_value(v, extra_scrubber=extra_scrubber)
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [cls.scrub_value(v, extra_scrubber=extra_scrubber) for v in value]
+        return value
 
 
 class EntityResolutionGuard:
@@ -1161,27 +1262,154 @@ class PlatformOntologyRegistrar:
         return refined, audit_entry
 
     def register_domain_pack(
-        self, pack: DomainPackSpec, record_audit: bool = True
-    ) -> None:
-        """Registers a Layer 1 Federated Domain Pack (e.g. 'payments@v2.1') in the platform catalog."""
+        self,
+        pack: DomainPackSpec,
+        record_audit: bool = True,
+        *,
+        tenant_id: str = "platform",
+    ) -> OntologyAuditLogEntry | None:
+        """Registers a Layer 1 Federated Domain Pack (e.g. 'retail@v2.1') in the platform catalog."""
         self._domain_packs[pack.pack_id] = pack
         self._domain_packs[pack.domain_name] = pack
+        audit_entry: OntologyAuditLogEntry | None = None
         if record_audit:
-            self.audit_log.append(
-                OntologyAuditLogEntry(
-                    tenant_id="platform",
-                    target_id=pack.pack_id,
-                    action="REGISTER_DOMAIN_PACK",
-                    previous_version="0.0.0",
-                    new_version=pack.version,
-                    added_or_modified_classes=dict(pack.classes),
-                    added_or_modified_relations={
-                        k: v.model_dump() for k, v in pack.relations.items()
-                    },
-                    modifications_summary=[f"Registered domain pack '{pack.pack_id}'"],
-                    triggered_by="domain_steward",
-                )
+            audit_entry = OntologyAuditLogEntry(
+                tenant_id=tenant_id,
+                target_id=pack.pack_id,
+                action="REGISTER_DOMAIN_PACK",
+                previous_version="0.0.0",
+                new_version=pack.version,
+                added_or_modified_classes=dict(pack.classes),
+                added_or_modified_relations={
+                    k: v.model_dump() for k, v in pack.relations.items()
+                },
+                modifications_summary=[f"Registered domain pack '{pack.pack_id}'"],
+                triggered_by="domain_steward",
             )
+            self.audit_log.append(audit_entry)
+        return audit_entry
+
+    async def async_persist_pack_and_audit(
+        self,
+        pack: DomainPackSpec | None,
+        audit_entry: OntologyAuditLogEntry | None,
+        *,
+        tenant_id: str = "*",
+        persist_pack: bool = True,
+    ) -> None:
+        """Persists a Domain Pack and/or OntologyAuditLogEntry to any `DomainCatalogStoreAdapter` registry."""
+        eff_t = "*" if tenant_id in ("*", "platform", "") else tenant_id
+        if persist_pack and pack is not None and hasattr(self.registry, "upsert_domain_pack"):
+            await getattr(self.registry, "upsert_domain_pack")(eff_t, pack)
+        if audit_entry is not None and hasattr(self.registry, "append_ontology_audit"):
+            await getattr(self.registry, "append_ontology_audit")(audit_entry)
+
+    async def async_record_audit(self, audit_entry: OntologyAuditLogEntry) -> None:
+        if not any(e.audit_id == audit_entry.audit_id for e in self.audit_log):
+            self.audit_log.append(audit_entry)
+        if hasattr(self.registry, "append_ontology_audit"):
+            await getattr(self.registry, "append_ontology_audit")(audit_entry)
+
+    async def async_register_domain_pack(
+        self,
+        pack: DomainPackSpec,
+        record_audit: bool = True,
+        *,
+        tenant_id: str = "*",
+    ) -> OntologyAuditLogEntry | None:
+        audit_entry = self.register_domain_pack(
+            pack, record_audit=record_audit, tenant_id=tenant_id
+        )
+        await self.async_persist_pack_and_audit(
+            pack, audit_entry, tenant_id=tenant_id, persist_pack=True
+        )
+        return audit_entry
+
+    async def async_review_and_refine_domain_pack(
+        self,
+        pack: DomainPackSpec,
+        tenant_id: str = "*",
+        auto_register: bool = True,
+    ) -> tuple[DomainPackSpec, OntologyAuditLogEntry]:
+        refined, audit = self.review_and_refine_domain_pack(
+            pack, tenant_id=tenant_id, auto_register=auto_register
+        )
+        await self.async_persist_pack_and_audit(
+            refined, audit, tenant_id=tenant_id, persist_pack=auto_register
+        )
+        return refined, audit
+
+    async def async_certify_domain_pack(
+        self,
+        pack_id: str,
+        certified_by: str = "domain_steward",
+        tenant_id: str = "*",
+    ) -> tuple[DomainPackSpec, OntologyAuditLogEntry]:
+        await self.async_sync_from_store(tenant_id=tenant_id)
+        pack, audit = self.certify_domain_pack(
+            pack_id=pack_id, certified_by=certified_by, tenant_id=tenant_id
+        )
+        await self.async_persist_pack_and_audit(
+            pack, audit, tenant_id=tenant_id, persist_pack=True
+        )
+        return pack, audit
+
+    async def async_sync_from_store(self, tenant_id: str = "*") -> None:
+        """Hydrates in-memory catalog & audit cache from the durable `DomainCatalogStoreAdapter` across pods."""
+        eff_t = "*" if tenant_id in ("*", "platform", "") else tenant_id
+        if hasattr(self.registry, "list_domain_packs"):
+            stored_packs: list[DomainPackSpec] = await getattr(
+                self.registry, "list_domain_packs"
+            )(eff_t)
+            for p in stored_packs:
+                self._domain_packs[p.pack_id] = p
+                self._domain_packs[p.domain_name] = p
+        if hasattr(self.registry, "list_ontology_audits"):
+            stored_audits: list[OntologyAuditLogEntry] = await getattr(
+                self.registry, "list_ontology_audits"
+            )(eff_t)
+            seen_ids = {e.audit_id for e in self.audit_log}
+            for entry in stored_audits:
+                if entry.audit_id not in seen_ids:
+                    self.audit_log.append(entry)
+                    seen_ids.add(entry.audit_id)
+
+    async def async_list_domain_packs(
+        self, tenant_id: str = "*"
+    ) -> dict[str, DomainPackSpec]:
+        eff_t = "*" if tenant_id in ("*", "platform", "") else tenant_id
+        if hasattr(self.registry, "list_domain_packs"):
+            stored_packs: list[DomainPackSpec] = await getattr(
+                self.registry, "list_domain_packs"
+            )(eff_t)
+            for p in stored_packs:
+                self._domain_packs[p.pack_id] = p
+                self._domain_packs[p.domain_name] = p
+            if eff_t != "*":
+                return {p.pack_id: p for p in stored_packs}
+        return {p.pack_id: p for p in self._domain_packs.values()}
+
+    async def async_get_audit_log(
+        self, tenant_id: str = "*", limit: int = 200
+    ) -> list[OntologyAuditLogEntry]:
+        eff_t = "*" if tenant_id in ("*", "platform", "") else tenant_id
+        if hasattr(self.registry, "list_ontology_audits"):
+            stored: list[OntologyAuditLogEntry] = await getattr(
+                self.registry, "list_ontology_audits"
+            )(eff_t, limit=limit)
+            seen = {e.audit_id for e in stored}
+            merged = list(stored)
+            for local_e in self.audit_log:
+                if local_e.audit_id not in seen and (
+                    eff_t == "*" or local_e.tenant_id in (eff_t, "*", "platform")
+                ):
+                    merged.append(local_e)
+            return merged[-limit:]
+        return [
+            e
+            for e in self.audit_log
+            if eff_t == "*" or e.tenant_id in (eff_t, "*", "platform")
+        ][-limit:]
 
     def certify_domain_pack(
         self,
@@ -1286,6 +1514,12 @@ class PlatformOntologyRegistrar:
 
     async def register_adk_app(self, manifest: AppMemoryManifest) -> CompiledTBox:
         """Compiles and persists an ADK app's governance policy and TBox in the RegistryStoreAdapter."""
+        missing_pack = any(
+            (pk not in self._domain_packs and pk.split("@")[0] not in self._domain_packs)
+            for pk in manifest.subscribed_domain_packs
+        )
+        if missing_pack:
+            await self.async_sync_from_store(tenant_id=manifest.tenant_id)
         read_namespaces, write_namespace, tbox = self.compile_manifest(manifest)
         await self.registry.register_app(
             tenant_id=manifest.tenant_id,

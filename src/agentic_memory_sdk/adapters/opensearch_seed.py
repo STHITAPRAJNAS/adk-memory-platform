@@ -50,11 +50,42 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         self.aws_region = aws_region
         self.aws_service = aws_service
         self._client: Any = None
+        self._client_expires_at: float = 0.0
+        self._retired_clients: list[Any] = []
+        self._bg_close_tasks: set[Any] = set()
+        import os as _os
+        import uuid as _uuid
+
+        self._worker_id: str = f"os_pod_{_os.getpid()}_{_uuid.uuid4().hex[:8]}"
+
+    @staticmethod
+    async def _delayed_close_client(old_cli: Any, delay_sec: float = 5.0) -> None:
+        import asyncio as _asyncio
+
+        try:
+            await _asyncio.sleep(delay_sec)
+            if hasattr(old_cli, "close"):
+                await old_cli.close()
+        except Exception:
+            pass
 
     def _get_client(self):
-        if self._client is None:
+        import asyncio as _asyncio
+        import time as _time
+
+        now_mono = _time.monotonic()
+        needs_refresh = (
+            self._client is None
+            or (
+                self.aws_auth_provider is not None
+                and self._client_expires_at > 0.0
+                and now_mono >= self._client_expires_at
+            )
+        )
+        if needs_refresh:
             from opensearchpy import AsyncOpenSearch
 
+            old_client = self._client
             resolved_auth = self.http_auth
             if resolved_auth is None and self.aws_auth_provider is not None:
                 from opensearchpy import AWSV4SignerAsyncAuth
@@ -68,13 +99,30 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                 resolved_auth = AWSV4SignerAsyncAuth(
                     creds, self.aws_region, self.aws_service
                 )
+                ttl = max(
+                    60,
+                    int(getattr(self.aws_auth_provider, "token_ttl_sec", 900))
+                    - int(getattr(self.aws_auth_provider, "refresh_margin_sec", 120)),
+                )
+                self._client_expires_at = now_mono + ttl
 
             self._client = AsyncOpenSearch(
                 hosts=self.hosts,
                 http_auth=resolved_auth,
                 use_ssl=self.use_ssl,
                 verify_certs=self.use_ssl,
+                timeout=15,
+                max_retries=2,
+                retry_on_timeout=True,
             )
+            if old_client is not None:
+                try:
+                    loop = _asyncio.get_running_loop()
+                    bg_task = loop.create_task(self._delayed_close_client(old_client))
+                    self._bg_close_tasks.add(bg_task)
+                    bg_task.add_done_callback(self._bg_close_tasks.discard)
+                except RuntimeError:
+                    self._retired_clients.append(old_client)
         return self._client
 
     async def ensure_indices(self, embedding_dim: int = 1536) -> None:
@@ -169,11 +217,6 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
     def _assert_bulk_succeeded(resp: dict[str, Any] | None, context: str) -> None:
         if isinstance(resp, dict) and resp.get("errors"):
             raise RuntimeError(f"OpenSearch bulk write reported item errors during {context}: {resp}")
-
-    async def close(self) -> None:
-        if self._client is not None:
-            await self._client.close()
-            self._client = None
 
     async def resolve_existing_vertex_id(
         self,
@@ -723,15 +766,23 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                     refresh="wait_for",
                 )
 
-    async def fetch_pending_outbox(self, batch_size: int = 25) -> list[OutboxOperation]:
+    async def fetch_pending_outbox(
+        self, batch_size: int = 25, lease_sec: int = 60
+    ) -> list[OutboxOperation]:
+        from datetime import timedelta
+
         client = self._get_client()
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        lease_iso = (now_dt + timedelta(seconds=max(5, int(lease_sec)))).isoformat()
         body = {
-            "size": batch_size,
+            "seq_no_primary_term": True,
+            "size": batch_size * 2,
             "sort": [{"created_at": {"order": "asc"}}],
             "query": {
                 "bool": {
                     "filter": [
-                        {"terms": {"status": ["PENDING", "RETRY"]}},
+                        {"terms": {"status": ["PENDING", "RETRY", "PROCESSING"]}},
                         {"range": {"attempts": {"lt": 5}}},
                     ]
                 }
@@ -739,16 +790,51 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         }
         resp = await client.search(index=self.outbox_index, body=body)
         hits = resp.get("hits", {}).get("hits", [])
-        return [
-            OutboxOperation(
-                outbox_id=h["_source"]["outbox_id"],
-                tenant_id=h["_source"]["tenant_id"],
-                operation_type=h["_source"]["operation_type"],
-                payload=h["_source"]["payload"],
-                attempts=h["_source"].get("attempts", 0),
+        claimed: list[OutboxOperation] = []
+        for h in hits:
+            if len(claimed) >= batch_size:
+                break
+            src = h.get("_source", {})
+            st = src.get("status", "PENDING")
+            if st == "PROCESSING":
+                lu = src.get("locked_until")
+                if lu and str(lu) > now_iso:
+                    continue
+            else:
+                nra = src.get("next_retry_at")
+                if nra and str(nra) > now_iso:
+                    continue
+            upd_kwargs: dict[str, Any] = {
+                "index": self.outbox_index,
+                "id": h["_id"],
+                "body": {
+                    "doc": {
+                        "status": "PROCESSING",
+                        "locked_until": lease_iso,
+                        "locked_by": self._worker_id,
+                    }
+                },
+                "refresh": "wait_for",
+            }
+            if "_seq_no" in h and "_primary_term" in h:
+                upd_kwargs["if_seq_no"] = h["_seq_no"]
+                upd_kwargs["if_primary_term"] = h["_primary_term"]
+            try:
+                await client.update(**upd_kwargs)
+            except Exception:
+                continue
+            claimed.append(
+                OutboxOperation(
+                    outbox_id=src["outbox_id"],
+                    tenant_id=src["tenant_id"],
+                    operation_type=src["operation_type"],
+                    payload=src["payload"],
+                    status="PROCESSING",
+                    attempts=int(src.get("attempts") or 0),
+                    last_error=src.get("last_error"),
+                )
             )
-            for h in hits
-        ]
+        return claimed
 
     async def mark_outbox_processed(self, outbox_id: str) -> None:
         client = self._get_client()
@@ -756,81 +842,215 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
             index=self.outbox_index,
             id=outbox_id,
             body={
-                "doc": {
-                    "status": "PROCESSED",
-                    "processed_at": datetime.now(timezone.utc).isoformat(),
+                "script": {
+                    "source": """
+                        if (ctx._source.locked_by != null && ctx._source.locked_by != params.worker) { ctx.op = 'noop'; return; }
+                        ctx._source.status = 'PROCESSED';
+                        ctx._source.locked_until = null;
+                        ctx._source.locked_by = null;
+                        ctx._source.next_retry_at = null;
+                        ctx._source.processed_at = params.now;
+                    """,
+                    "lang": "painless",
+                    "params": {
+                        "worker": self._worker_id,
+                        "now": datetime.now(timezone.utc).isoformat(),
+                    },
                 }
             },
             refresh="wait_for",
         )
 
     async def mark_outbox_failed(self, outbox_id: str, error_msg: str) -> None:
+        from datetime import timedelta
+
         client = self._get_client()
+        next_retry_iso = (datetime.now(timezone.utc) + timedelta(seconds=4)).isoformat()
         await client.update(
             index=self.outbox_index,
             id=outbox_id,
             body={
                 "script": {
                     "source": """
-                        ctx._source.attempts += 1;
+                        if (ctx._source.status == 'PROCESSED') { ctx.op = 'noop'; return; }
+                        if (ctx._source.locked_by != null && ctx._source.locked_by != params.worker) { ctx.op = 'noop'; return; }
+                        int att = (ctx._source.attempts == null ? 0 : ctx._source.attempts) + 1;
+                        ctx._source.attempts = att;
                         ctx._source.last_error = params.err;
-                        ctx._source.status = (ctx._source.attempts >= 5) ? 'DEAD_LETTER' : 'RETRY';
+                        ctx._source.locked_until = null;
+                        ctx._source.locked_by = null;
+                        if (att >= 5) {
+                            ctx._source.status = 'DEAD_LETTER';
+                            ctx._source.next_retry_at = null;
+                        } else {
+                            ctx._source.status = 'RETRY';
+                            ctx._source.next_retry_at = params.nra;
+                        }
                     """,
                     "lang": "painless",
-                    "params": {"err": error_msg[:500]},
+                    "params": {
+                        "err": error_msg[:500],
+                        "worker": self._worker_id,
+                        "nra": next_retry_iso,
+                    },
                 }
             },
             refresh="wait_for",
         )
 
-    async def purge_user_data(self, ctx: PlatformTenantContext) -> list[str]:
+    async def peek_pending_outbox(
+        self, batch_size: int = 50, tenant_id: str = "*"
+    ) -> list[OutboxOperation]:
         client = self._get_client()
-        query = {
-            "query": {
-                "bool": {
-                    "filter": [
-                        {"term": {"tenant_id": ctx.tenant_id}},
-                        {"term": {"user_id": ctx.user_id}},
-                    ]
-                }
+        if not await client.indices.exists(index=self.outbox_index):
+            return []
+        filters: list[dict[str, Any]] = [
+            {"terms": {"status": ["PENDING", "RETRY", "PROCESSING", "DEAD_LETTER"]}}
+        ]
+        if tenant_id != "*":
+            filters.append({"term": {"tenant_id": tenant_id}})
+        resp = await client.search(
+            index=self.outbox_index,
+            body={
+                "size": batch_size,
+                "sort": [{"created_at": {"order": "asc"}}],
+                "query": {"bool": {"filter": filters}},
             },
-            "_source": ["episode_id"],
-            "size": 1000,
-        }
-        resp = await client.search(index=self.episodic_index, body=query)
+        )
         hits = resp.get("hits", {}).get("hits", [])
-        episode_ids = [h["_source"]["episode_id"] for h in hits]
-        if episode_ids:
+        return [
+            OutboxOperation(
+                outbox_id=h["_source"]["outbox_id"],
+                tenant_id=h["_source"]["tenant_id"],
+                operation_type=h["_source"]["operation_type"],
+                payload=h["_source"]["payload"],
+                status=h["_source"].get("status", "PENDING"),
+                attempts=h["_source"].get("attempts", 0),
+                last_error=h["_source"].get("last_error"),
+            )
+            for h in hits
+        ]
+
+    async def replay_dead_letter_outbox(
+        self, tenant_id: str = "*", limit: int = 100
+    ) -> int:
+        client = self._get_client()
+        if not await client.indices.exists(index=self.outbox_index):
+            return 0
+        filters: list[dict[str, Any]] = [{"term": {"status": "DEAD_LETTER"}}]
+        if tenant_id != "*":
+            filters.append({"term": {"tenant_id": tenant_id}})
+        resp = await client.search(
+            index=self.outbox_index,
+            body={"size": limit, "query": {"bool": {"filter": filters}}},
+        )
+        hits = resp.get("hits", {}).get("hits", [])
+        for h in hits:
+            await client.update(
+                index=self.outbox_index,
+                id=h["_id"],
+                body={"doc": {"status": "PENDING", "attempts": 0}},
+                refresh="wait_for",
+            )
+        return len(hits)
+
+    async def purge_user_data(self, ctx: PlatformTenantContext) -> list[str]:
+        """
+        Paginates without any 1,000-document cap to collect all `episode_id`s for
+        lineage cascading, then performs unconditional `delete_by_query` across
+        `episodic_index`, `cue_index`, and pending `outbox_index`.
+        """
+        client = self._get_client()
+        episode_ids: list[str] = []
+        user_filter: list[dict[str, Any]] = [
+            {"term": {"tenant_id": ctx.tenant_id}},
+            {"term": {"user_id": ctx.user_id}},
+        ]
+        if await client.indices.exists(index=self.episodic_index):
+            search_after: list[Any] | None = None
+            while True:
+                body: dict[str, Any] = {
+                    "query": {"bool": {"filter": user_filter}},
+                    "_source": ["episode_id"],
+                    "sort": [{"episode_id": "asc"}],
+                    "size": 1000,
+                }
+                if search_after is not None:
+                    body["search_after"] = search_after
+                resp = await client.search(index=self.episodic_index, body=body)
+                hits = resp.get("hits", {}).get("hits", [])
+                if not hits:
+                    break
+                for h in hits:
+                    episode_ids.append(str(h["_source"]["episode_id"]))
+                if len(hits) < 1000:
+                    break
+                next_cursor = hits[-1].get("sort")
+                if not next_cursor or next_cursor == search_after:
+                    break
+                search_after = next_cursor
+
             await client.delete_by_query(
                 index=self.episodic_index,
-                body={
-                    "query": {
-                        "bool": {
-                            "filter": [
-                                {"term": {"tenant_id": ctx.tenant_id}},
-                                {"term": {"user_id": ctx.user_id}},
-                                {"terms": {"episode_id": episode_ids}},
-                            ]
-                        }
-                    }
-                },
+                body={"query": {"bool": {"filter": user_filter}}},
                 refresh=True,
             )
+
         if await client.indices.exists(index=self.cue_index):
             await client.delete_by_query(
                 index=self.cue_index,
-                body={
+                body={"query": {"bool": {"filter": user_filter}}},
+                refresh=True,
+            )
+
+        if await client.indices.exists(index=self.outbox_index):
+            ep_set = set(episode_ids)
+            user_ns = f"user:{ctx.tenant_id}:{ctx.user_id}"
+            ob_search_after: list[Any] | None = None
+            to_del_ob_ids: list[str] = []
+            while True:
+                ob_body: dict[str, Any] = {
+                    "size": 500,
+                    "sort": [{"outbox_id": "asc"}],
                     "query": {
                         "bool": {
                             "filter": [
                                 {"term": {"tenant_id": ctx.tenant_id}},
-                                {"term": {"user_id": ctx.user_id}},
+                                {"terms": {"status": ["PENDING", "RETRY", "PROCESSING", "DEAD_LETTER"]}},
                             ]
                         }
-                    }
-                },
-                refresh=True,
-            )
+                    },
+                }
+                if ob_search_after is not None:
+                    ob_body["search_after"] = ob_search_after
+                out_resp = await client.search(index=self.outbox_index, body=ob_body)
+                ob_hits = out_resp.get("hits", {}).get("hits", [])
+                if not ob_hits:
+                    break
+                for h in ob_hits:
+                    pl = h.get("_source", {}).get("payload") or {}
+                    edges = pl.get("edges") or []
+                    verts = pl.get("vertices") or []
+                    if (
+                        pl.get("user_id") == ctx.user_id
+                        or any(
+                            e.get("user_id") == ctx.user_id or e.get("source_episode_id") in ep_set
+                            for e in edges
+                        )
+                        or any(v.get("namespace") == user_ns for v in verts)
+                    ):
+                        to_del_ob_ids.append(str(h["_id"]))
+                if len(ob_hits) < 500:
+                    break
+                next_ob_cur = ob_hits[-1].get("sort")
+                if not next_ob_cur or next_ob_cur == ob_search_after:
+                    break
+                ob_search_after = next_ob_cur
+            for ob_doc_id in to_del_ob_ids:
+                if await client.exists(index=self.outbox_index, id=ob_doc_id):
+                    await client.delete(
+                        index=self.outbox_index, id=ob_doc_id, refresh="wait_for"
+                    )
         return episode_ids
 
     async def upsert_semantic_seeds(
@@ -929,3 +1149,112 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
             refresh=True,
         )
         return int((resp or {}).get("deleted", 0))
+
+    async def list_episodes_for_maintenance(
+        self, tenant_id: str | None = None
+    ) -> list[EpisodicRecord]:
+        client = self._get_client()
+        if not await client.indices.exists(index=self.episodic_index):
+            return []
+        query_obj: dict[str, Any] = (
+            {"bool": {"filter": [{"term": {"tenant_id": tenant_id}}]}}
+            if tenant_id and tenant_id != "*"
+            else {"match_all": {}}
+        )
+        out: list[EpisodicRecord] = []
+        search_after: list[Any] | None = None
+        while True:
+            body: dict[str, Any] = {
+                "size": 500,
+                "sort": [{"created_at": {"order": "asc"}}, {"episode_id": {"order": "asc"}}],
+                "query": query_obj,
+                "_source": {"excludes": ["embedding"]},
+            }
+            if search_after is not None:
+                body["search_after"] = search_after
+            resp = await client.search(index=self.episodic_index, body=body)
+            hits = resp.get("hits", {}).get("hits", [])
+            if not hits:
+                break
+            for h in hits:
+                src = dict(h["_source"])
+                meta = dict(src.get("metadata") or {})
+                out.append(
+                    EpisodicRecord(
+                        **{
+                            **src,
+                            "embedding": [],
+                            "expires_at": src.get("expires_at") or meta.get("expires_at"),
+                            "metadata": meta,
+                        }
+                    )
+                )
+            if len(hits) < 500:
+                break
+            next_cursor = hits[-1].get("sort")
+            if not next_cursor or next_cursor == search_after:
+                break
+            search_after = next_cursor
+        return out
+
+    async def delete_episodes_by_ids(
+        self, tenant_id: str, episode_ids: Sequence[str]
+    ) -> int:
+        if not episode_ids:
+            return 0
+        client = self._get_client()
+        if not await client.indices.exists(index=self.episodic_index):
+            return 0
+        resp = await client.delete_by_query(
+            index=self.episodic_index,
+            body={
+                "query": {
+                    "bool": {
+                        "filter": [
+                            {"term": {"tenant_id": tenant_id}},
+                            {"terms": {"episode_id": list(episode_ids)}},
+                        ]
+                    }
+                }
+            },
+            refresh=True,
+        )
+        return int((resp or {}).get("deleted", 0))
+
+    async def clear_extraction_pending_flag(
+        self, tenant_id: str, episode_ids: Sequence[str]
+    ) -> int:
+        if not episode_ids:
+            return 0
+        client = self._get_client()
+        updated = 0
+        for eid in episode_ids:
+            if not await client.exists(index=self.episodic_index, id=eid):
+                continue
+            existing = await client.get(index=self.episodic_index, id=eid)
+            src = existing.get("_source", {})
+            if src.get("tenant_id") != tenant_id:
+                continue
+            meta = dict(src.get("metadata") or {})
+            if meta.pop("extraction_pending", None) is not None:
+                await client.update(
+                    index=self.episodic_index,
+                    id=eid,
+                    body={"doc": {"metadata": meta}},
+                    refresh="wait_for",
+                )
+                updated += 1
+        return updated
+
+    async def close(self) -> None:
+        clients_to_close = [*self._retired_clients]
+        self._retired_clients.clear()
+        if self._client is not None:
+            clients_to_close.append(self._client)
+            self._client = None
+        for cli in clients_to_close:
+            if hasattr(cli, "close"):
+                try:
+                    await cli.close()
+                except Exception:
+                    pass

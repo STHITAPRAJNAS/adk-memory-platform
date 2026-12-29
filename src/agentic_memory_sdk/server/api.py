@@ -5,10 +5,13 @@ from importlib.metadata import PackageNotFoundError, version as _pkg_version
 import inspect
 import json
 import os
+import re
 from typing import Any
+import uuid
 
 try:
     from fastapi import FastAPI, HTTPException, Request
+    from fastapi.middleware.cors import CORSMiddleware
     from fastapi.openapi.utils import get_openapi
     from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
@@ -16,6 +19,7 @@ try:
 except ImportError:
     HAS_FASTAPI = False
     FastAPI = Any  # type: ignore[misc,assignment]
+    CORSMiddleware = Any  # type: ignore[misc,assignment]
     HTTPException = Exception  # type: ignore[misc,assignment]
     Request = Any  # type: ignore[misc,assignment]
     get_openapi = Any  # type: ignore[misc,assignment]
@@ -23,6 +27,7 @@ except ImportError:
     JSONResponse = Any  # type: ignore[misc,assignment]
     PlainTextResponse = Any  # type: ignore[misc,assignment]
 
+from ..adapters.session_stores import StaleSessionRevisionError
 from ..governance import PlatformOntologyRegistrar
 from ..models import (
     AppMemoryManifest,
@@ -35,8 +40,11 @@ from ..security import (
     ApiRateLimiter,
     AuthPolicyConfig,
     MemoryRole,
+    configure_platform_logging,
     reset_current_principal,
+    reset_current_request_id,
     set_current_principal,
+    set_current_request_id,
 )
 from ..service import CompositeMemoryService, Event, types
 from .mcp_server import MemoryMcpServerTools, create_mcp_server
@@ -81,12 +89,14 @@ from .schemas import (
     RegisterIntentRouteRequest,
     RegisterPlaybookRequest,
     RegisteredAppsListResponse,
+    ReplayOutboxDlqRequest,
     SearchMemoryRequest,
     SearchMemoryRestResponse,
     SqlDdlDomainPackRequest,
     StoreSemanticCacheRequest,
     TriggerAutoDreamRequest,
     TurtleDomainPackRequest,
+    UpsertSessionCheckpointRequest,
     UpsertUserSessionStateRequest,
     UpsertWorkingBlockRequest,
     WorkingBlocksListResponse,
@@ -112,6 +122,8 @@ def create_memory_platform_app(
     mcp_enable_dns_rebinding_protection: bool | None = None,
     mcp_allowed_hosts: list[str] | None = None,
     mcp_allowed_origins: list[str] | None = None,
+    max_request_body_bytes: int | None = None,
+    cors_allowed_origins: list[str] | None = None,
 ) -> FastAPI:
     """
     Creates the Unified Multi-Tenant Memory-as-a-Service FastAPI + MCP application.
@@ -230,12 +242,14 @@ def create_memory_platform_app(
             else:
                 yield
         finally:
-            await service.stop_background_workers(drain=True)
+            await service.close()
+
+    configure_platform_logging()
 
     try:
         _api_version = _pkg_version("agentic-composite-memory")
     except PackageNotFoundError:
-        _api_version = "0.9.0"
+        _api_version = "1.0.0"
 
     app = FastAPI(
         title="ADK Enterprise Composite Memory Platform API",
@@ -289,6 +303,33 @@ def create_memory_platform_app(
         return app.openapi_schema
 
     app.openapi = _custom_openapi  # type: ignore[method-assign]
+
+    eff_max_body = (
+        int(max_request_body_bytes)
+        if max_request_body_bytes is not None
+        else int(os.getenv("MEMORY_MAX_REQUEST_BODY_BYTES", str(10 * 1024 * 1024)))
+    )
+    eff_cors_origins = (
+        list(cors_allowed_origins)
+        if cors_allowed_origins is not None
+        else [
+            o.strip()
+            for o in (os.getenv("MEMORY_CORS_ALLOWED_ORIGINS") or "").split(",")
+            if o.strip()
+        ]
+    )
+    _REQ_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9._\-]{1,128}$")
+    _UI_CSP = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "script-src-attr 'none'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "object-src 'none'"
+    )
 
     @app.get(
         "/health",
@@ -349,9 +390,12 @@ def create_memory_platform_app(
     )
     async def list_domain_packs() -> dict[str, Any]:
         """Lists all registered Layer 1 Federated Domain Packs in the catalog."""
-        unique_packs = {
-            p.pack_id: p.model_dump() for p in ont_registrar._domain_packs.values()
-        }
+        from ..security import get_current_principal as _get_cp
+
+        cp = _get_cp()
+        eff_t = cp.tenant_id if cp is not None else "*"
+        packs_map = await ont_registrar.async_list_domain_packs(tenant_id=eff_t)
+        unique_packs = {pid: p.model_dump() for pid, p in packs_map.items()}
         return {"count": len(unique_packs), "packs": unique_packs}
 
     @app.post(
@@ -362,7 +406,11 @@ def create_memory_platform_app(
     @app.post("/v1/domains/register", include_in_schema=False)
     async def register_domain_pack(pack: DomainPackSpec) -> dict[str, Any]:
         """Registers a plug-and-play Layer 1 Federated Domain Pack (JSON/Pydantic)."""
-        ont_registrar.register_domain_pack(pack)
+        from ..security import get_current_principal as _get_cp
+
+        cp = _get_cp()
+        eff_t = cp.tenant_id if cp is not None else "*"
+        await ont_registrar.async_register_domain_pack(pack, tenant_id=eff_t)
         return {
             "status": "registered",
             "pack_id": pack.pack_id,
@@ -384,8 +432,12 @@ def create_memory_platform_app(
         roots unanchored classes under Layer 0, normalizes predicates, infers functional/transitive
         flags, and records an immutable OntologyAuditLogEntry.
         """
-        refined, audit = ont_registrar.review_and_refine_domain_pack(
-            pack, auto_register=auto_register
+        from ..security import get_current_principal as _get_cp
+
+        cp = _get_cp()
+        eff_t = cp.tenant_id if cp is not None else "*"
+        refined, audit = await ont_registrar.async_review_and_refine_domain_pack(
+            pack, tenant_id=eff_t, auto_register=auto_register
         )
         return {
             "status": "reviewed_and_registered" if auto_register else "reviewed",
@@ -450,9 +502,14 @@ def create_memory_platform_app(
     )
     async def get_ontology_audit_log() -> dict[str, Any]:
         """Returns the immutable schema provenance audit log."""
+        from ..security import get_current_principal as _get_cp
+
+        cp = _get_cp()
+        eff_t = cp.tenant_id if cp is not None else "*"
+        entries = await ont_registrar.async_get_audit_log(tenant_id=eff_t)
         return {
-            "audit_count": len(ont_registrar.audit_log),
-            "entries": [e.model_dump() for e in ont_registrar.audit_log],
+            "audit_count": len(entries),
+            "entries": [e.model_dump() for e in entries],
         }
 
     @app.post(
@@ -464,8 +521,12 @@ def create_memory_platform_app(
         req: TurtleDomainPackRequest,
     ) -> dict[str, Any]:
         """Compiles and registers a W3C OWL/RDFS Turtle (.ttl) ontology as a Domain Pack."""
+        from ..security import get_current_principal as _get_cp
+
+        cp = _get_cp()
+        eff_t = cp.tenant_id if cp is not None else "*"
         pack = DomainPackLoader.from_turtle(req.pack_id, req.turtle_content)
-        ont_registrar.register_domain_pack(pack)
+        await ont_registrar.async_register_domain_pack(pack, tenant_id=eff_t)
         return {
             "status": "registered",
             "pack_id": pack.pack_id,
@@ -483,10 +544,14 @@ def create_memory_platform_app(
         req: SqlDdlDomainPackRequest,
     ) -> dict[str, Any]:
         """Compiles and registers a relational SQL DDL schema (`CREATE TABLE ...`) as a Layer-1 Domain Pack."""
+        from ..security import get_current_principal as _get_cp
+
+        cp = _get_cp()
+        eff_t = cp.tenant_id if cp is not None else "*"
         pack = DomainPackLoader.from_sql_ddl(req.pack_id, req.sql_ddl)
         if req.review_with_steward:
-            pack, audit = ont_registrar.review_and_refine_domain_pack(
-                pack, auto_register=True
+            pack, audit = await ont_registrar.async_review_and_refine_domain_pack(
+                pack, tenant_id=eff_t, auto_register=True
             )
             return {
                 "status": "reviewed_and_registered",
@@ -497,7 +562,7 @@ def create_memory_platform_app(
                 "synonyms": pack.synonyms,
                 "audit_entry": audit.model_dump(),
             }
-        ont_registrar.register_domain_pack(pack)
+        await ont_registrar.async_register_domain_pack(pack, tenant_id=eff_t)
         return {
             "status": "registered",
             "pack_id": pack.pack_id,
@@ -516,10 +581,14 @@ def create_memory_platform_app(
         req: OssieDomainPackRequest,
     ) -> dict[str, Any]:
         """Compiles and registers an Apache Ossie / BI Semantic Model (YAML or JSON) as a Layer-1 Domain Pack."""
+        from ..security import get_current_principal as _get_cp
+
+        cp = _get_cp()
+        eff_t = cp.tenant_id if cp is not None else "*"
         pack = DomainPackLoader.from_ossie_yaml(req.pack_id, req.ossie_content)
         if req.review_with_steward:
-            pack, audit = ont_registrar.review_and_refine_domain_pack(
-                pack, auto_register=True
+            pack, audit = await ont_registrar.async_review_and_refine_domain_pack(
+                pack, tenant_id=eff_t, auto_register=True
             )
             return {
                 "status": "reviewed_and_registered",
@@ -531,7 +600,7 @@ def create_memory_platform_app(
                 "certified": pack.certified,
                 "audit_entry": audit.model_dump(),
             }
-        ont_registrar.register_domain_pack(pack)
+        await ont_registrar.async_register_domain_pack(pack, tenant_id=eff_t)
         return {
             "status": "registered",
             "pack_id": pack.pack_id,
@@ -551,9 +620,15 @@ def create_memory_platform_app(
         req: CertifyDomainPackRequest,
     ) -> dict[str, Any]:
         """Marks a registered or auto-induced Domain Pack as steward-certified (`certified=True`)."""
+        from ..security import get_current_principal as _get_cp
+
+        cp = _get_cp()
+        eff_t = cp.tenant_id if cp is not None else "*"
         try:
-            pack, audit = ont_registrar.certify_domain_pack(
-                pack_id=req.pack_id, certified_by=req.certified_by
+            pack, audit = await ont_registrar.async_certify_domain_pack(
+                pack_id=req.pack_id,
+                certified_by=req.certified_by,
+                tenant_id=eff_t,
             )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -704,8 +779,10 @@ def create_memory_platform_app(
                     custom_metadata=req.custom_metadata,
                     defer_extraction=req.defer_extraction,
                     extraction_mode=req.extraction_mode,
+                    extraction_profile=req.extraction_profile,
                     segment_topically=req.segment_topically,
                     extract_atomic_facts=req.extract_atomic_facts,
+                    consolidate_concepts=req.consolidate_concepts,
                 )
                 return {
                     "status": "queued",
@@ -811,6 +888,7 @@ def create_memory_platform_app(
             session_id=req.session_id,
             recency_weight=req.recency_weight,
             recency_half_life_days=req.recency_half_life_days,
+            preset=req.preset,
         )
         serialized = []
         for m in resp.memories:
@@ -829,10 +907,29 @@ def create_memory_platform_app(
                     "text": text_val,
                 }
             )
+        (
+            _eff_hops,
+            eff_q_mode,
+            eff_strategy,
+            *_preset_rest,
+        ) = service._apply_retrieval_preset(
+            req.preset,
+            max_hops=req.max_hops,
+            query_mode=req.query_mode,
+            retrieval_strategy=req.retrieval_strategy,
+            max_policy_steps=req.max_policy_steps,
+            decompose_query=req.decompose_query,
+            enable_relevance_filter=req.enable_relevance_filter,
+            hydrate_parent_segments=req.hydrate_parent_segments,
+            max_hydration_tokens=req.max_hydration_tokens,
+            hydrate_session_window=False,
+        )
         return {
             "memories": serialized,
-            "query_mode": req.query_mode,
-            "retrieval_strategy": req.retrieval_strategy,
+            "query_mode": eff_q_mode.value if hasattr(eff_q_mode, "value") else str(eff_q_mode),
+            "retrieval_strategy": (
+                eff_strategy.value if hasattr(eff_strategy, "value") else str(eff_strategy)
+            ),
             "retrieval_trace": [s.model_dump() for s in trace],
         }
 
@@ -934,23 +1031,8 @@ def create_memory_platform_app(
         )
         return {"status": "updated", "user_state": st}
 
-    @app.get(
-        "/v1/sessions/{session_id}",
-        tags=["Active Sessions & Rolling Window"],
-        summary="Retrieve an active session including rolling window summary and events",
-    )
-    async def get_session_endpoint(
-        session_id: str, app_name: str, user_id: str
-    ) -> dict[str, Any]:
-        rec = await service.get_managed_session(
-            app_name=app_name, user_id=user_id, session_id=session_id
-        )
-        if rec is None:
-            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
-        return {"session": rec.model_dump()}
-
     @app.post(
-        "/v1/sessions/{session_id}/events",
+        "/v1/sessions/{session_id:path}/events",
         tags=["Active Sessions & Rolling Window"],
         summary="Append an event to an active session with rolling compaction and auto-consolidation",
     )
@@ -971,8 +1053,34 @@ def create_memory_platform_app(
         )
         return {"status": "appended", "session": rec.model_dump()}
 
+    @app.put(
+        "/v1/sessions/{session_id:path}/checkpoint",
+        tags=["Active Sessions & Rolling Window"],
+        summary="Atomically update an agent/LangGraph session checkpoint using optimistic Compare-And-Swap (CAS)",
+    )
+    async def upsert_session_checkpoint_endpoint(
+        session_id: str, req: UpsertSessionCheckpointRequest
+    ) -> dict[str, Any]:
+        try:
+            rec = await service.upsert_managed_session_checkpoint(
+                app_name=req.app_name,
+                user_id=req.user_id,
+                session_id=session_id,
+                checkpoint_blob_b64=req.checkpoint_blob_b64,
+                expected_revision=req.expected_revision,
+                events=req.events,
+                rolling_summary=req.rolling_summary,
+                compacted_event_count=req.compacted_event_count,
+                consolidated_event_count=req.consolidated_event_count,
+                state=req.state,
+                ttl_seconds=req.ttl_seconds,
+            )
+            return {"status": "checkpoint_saved", "session": rec.model_dump()}
+        except StaleSessionRevisionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post(
-        "/v1/sessions/{session_id}/consolidate",
+        "/v1/sessions/{session_id:path}/consolidate",
         tags=["Active Sessions & Rolling Window"],
         summary="Flush unconsolidated session delta turns into 4-Tier Long-Term Memory",
     )
@@ -989,8 +1097,23 @@ def create_memory_platform_app(
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.get(
+        "/v1/sessions/{session_id:path}",
+        tags=["Active Sessions & Rolling Window"],
+        summary="Retrieve an active session including rolling window summary and events",
+    )
+    async def get_session_endpoint(
+        session_id: str, app_name: str, user_id: str
+    ) -> dict[str, Any]:
+        rec = await service.get_managed_session(
+            app_name=app_name, user_id=user_id, session_id=session_id
+        )
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+        return {"session": rec.model_dump()}
+
     @app.delete(
-        "/v1/sessions/{session_id}",
+        "/v1/sessions/{session_id:path}",
         tags=["Active Sessions & Rolling Window"],
         summary="Delete an active session (optionally flushing remaining delta turns to long-term memory)",
     )
@@ -1216,6 +1339,25 @@ def create_memory_platform_app(
         return {"status": "flushed", "processed_count": processed}
 
     @app.post(
+        "/v1/outbox/replay-dlq",
+        tags=["Graph Outbox, Maintenance & GDPR Compliance"],
+        summary="Re-queue DEAD_LETTER graph outbox mutations back to PENDING for replay (Global Admin)",
+    )
+    async def replay_outbox_dlq(
+        req: ReplayOutboxDlqRequest | None = None,
+    ) -> dict[str, Any]:
+        eff_req = req or ReplayOutboxDlqRequest()
+        res = await service.replay_dead_letter_outbox(
+            tenant_id=eff_req.tenant_id, limit=eff_req.limit
+        )
+        cnt = int(res["replayed_count"]) if isinstance(res, dict) else int(res)
+        return {
+            "status": "requeued",
+            "tenant_id": eff_req.tenant_id,
+            "replayed_count": cnt,
+        }
+
+    @app.post(
         "/v1/lineage/purge",
         response_model=PurgeLineageResponse,
         tags=["Graph Outbox, Maintenance & GDPR Compliance"],
@@ -1369,6 +1511,10 @@ def create_memory_platform_app(
             if _has_url and hasattr(_candidate_adp, "_get_redis"):
                 _redis_rl_getter = getattr(_candidate_adp, "_get_redis")
                 break
+        if auth_policy.redis_client is None and _redis_rl_client is not None:
+            auth_policy.redis_client = _redis_rl_client
+        if auth_policy.redis_client_getter is None and _redis_rl_getter is not None:
+            auth_policy.redis_client_getter = _redis_rl_getter
         api_rate_limiter = (
             ApiRateLimiter(
                 default_rpm=auth_policy.api_rate_limit_rpm,
@@ -1450,6 +1596,9 @@ def create_memory_platform_app(
                         )
                 elif rpc_method == "resources/read":
                     mcp_resource_uri = str(rpc_params.get("uri", "") or "")
+                elif rpc_method == "prompts/get":
+                    if isinstance(rpc_params.get("arguments"), dict):
+                        mcp_args = rpc_params["arguments"]
 
             if not principal.has_role(required_role):
                 service.observability.inc("rbac_denied")
@@ -1565,6 +1714,85 @@ def create_memory_platform_app(
                 return await call_next(request)
             finally:
                 reset_current_principal(ctx_token)
+
+    # Starlette LIFO middleware ordering:
+    # Register `security_headers_correlation_and_size_middleware` AFTER `auth_and_rbac_middleware`
+    # and `CORSMiddleware` LAST so on incoming requests:
+    #   1) CORSMiddleware handles preflight OPTIONS and stamps CORS headers on all responses
+    #   2) security_headers_correlation_and_size_middleware assigns X-Request-ID, rejects >eff_max_body (413)
+    #      BEFORE auth buffers/parses JSON, and stamps security headers onto 200/401/403/413/429 responses
+    #   3) auth_and_rbac_middleware authenticates and enforces RBAC + tenant isolation
+    @app.middleware("http")
+    async def security_headers_correlation_and_size_middleware(
+        request: Request, call_next: Any
+    ):
+        incoming_req_id = (request.headers.get("x-request-id") or "").strip()
+        if not incoming_req_id or not _REQ_ID_SAFE_RE.match(incoming_req_id):
+            tp = (request.headers.get("traceparent") or "").strip().split("-")
+            if len(tp) >= 2 and len(tp[1]) == 32 and tp[1].isalnum():
+                incoming_req_id = tp[1]
+            else:
+                incoming_req_id = uuid.uuid4().hex
+        req_token = set_current_request_id(incoming_req_id)
+        try:
+            if eff_max_body > 0 and request.method in ("POST", "PUT", "PATCH"):
+                cl_raw = request.headers.get("content-length")
+                if cl_raw and cl_raw.isdigit() and int(cl_raw) > eff_max_body:
+                    resp_413 = JSONResponse(
+                        status_code=413,
+                        content={
+                            "detail": f"Request payload exceeds maximum allowed size ({eff_max_body} bytes)"
+                        },
+                    )
+                    resp_413.headers["X-Request-ID"] = incoming_req_id
+                    resp_413.headers["X-Content-Type-Options"] = "nosniff"
+                    resp_413.headers["X-Frame-Options"] = "DENY"
+                    resp_413.headers["Referrer-Policy"] = "no-referrer"
+                    resp_413.headers["Permissions-Policy"] = (
+                        "geolocation=(), microphone=(), camera=()"
+                    )
+                    return resp_413
+                body_data = await request.body()
+                if len(body_data) > eff_max_body:
+                    resp_413b = JSONResponse(
+                        status_code=413,
+                        content={
+                            "detail": f"Request payload exceeds maximum allowed size ({eff_max_body} bytes)"
+                        },
+                    )
+                    resp_413b.headers["X-Request-ID"] = incoming_req_id
+                    resp_413b.headers["X-Content-Type-Options"] = "nosniff"
+                    resp_413b.headers["X-Frame-Options"] = "DENY"
+                    resp_413b.headers["Referrer-Policy"] = "no-referrer"
+                    resp_413b.headers["Permissions-Policy"] = (
+                        "geolocation=(), microphone=(), camera=()"
+                    )
+                    return resp_413b
+
+            response = await call_next(request)
+            response.headers["X-Request-ID"] = incoming_req_id
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["X-Frame-Options"] = "DENY"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["Permissions-Policy"] = (
+                "geolocation=(), microphone=(), camera=()"
+            )
+            if request.url.path.rstrip("/") == "/ui":
+                response.headers["Content-Security-Policy"] = _UI_CSP
+            return response
+        finally:
+            reset_current_request_id(req_token)
+
+    if eff_cors_origins:
+        allow_creds = "*" not in eff_cors_origins
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=eff_cors_origins,
+            allow_credentials=allow_creds,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "X-API-Key", "Content-Type", "X-Request-ID", "traceparent"],
+            expose_headers=["X-Request-ID"],
+        )
 
     # ------------------------------------------------------------------------
     # MEMORY INSPECTOR, REVISIONS, WORKING BLOCKS, OBSERVABILITY & CONSOLE UI
@@ -1716,7 +1944,20 @@ def create_memory_platform_app(
             summary="Discover co-hosted MCP protocol versions, tools, resources, and prompts",
         )
         async def list_mcp_tools() -> dict[str, Any]:
-            """Lists all MCP tools, resources, prompts, and protocol versions exposed by this pod."""
+            """Lists MCP tools (respecting `ADK_MCP_TOOL_PROFILE`), resources, prompts, and protocol versions exposed by this pod."""
+            eff_profile = os.getenv("ADK_MCP_TOOL_PROFILE", "full").strip().lower() or "full"
+            if eff_profile == "compact":
+                exposed_tools = [
+                    t for t in MemoryMcpServerTools.TOOL_NAMES
+                    if t in MemoryMcpServerTools.COMPACT_PROFILE_TOOLS
+                ]
+            elif eff_profile == "data_plane":
+                exposed_tools = [
+                    t for t in MemoryMcpServerTools.TOOL_NAMES
+                    if t in MemoryMcpServerTools.DATA_PLANE_PROFILE_TOOLS
+                ]
+            else:
+                exposed_tools = list(MemoryMcpServerTools.TOOL_NAMES)
             return {
                 "server_name": "adk-composite-memory",
                 "protocol_version": "2026-07-28",
@@ -1726,12 +1967,13 @@ def create_memory_platform_app(
                     "2025-06-18",
                     "2025-03-26",
                 ],
+                "tool_profile": eff_profile,
                 "transports": {
                     "sse": "/mcp/sse",
                     "streamable_http": "/mcp/http",
                     "stateless_rpc": "/v1/mcp/call",
                 },
-                "tools": MemoryMcpServerTools.TOOL_NAMES,
+                "tools": exposed_tools,
                 "resources": MemoryMcpServerTools.RESOURCE_URIS,
                 "prompts": MemoryMcpServerTools.PROMPT_NAMES,
             }

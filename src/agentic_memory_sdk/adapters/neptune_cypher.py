@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import datetime, timezone
 from typing import Any, Sequence
 
@@ -48,6 +49,8 @@ class NeptuneOpenCypherAdapter(GraphStoreAdapter):
         self.region = region
         self.aws_auth_provider = aws_auth_provider
         self._clients: dict[str, Any] = {}
+        self._client_expires_at: dict[str, float] = {}
+        self._client_ttl_sec: float = 600.0
 
     def _client(self, tenant_id: str):
         import boto3
@@ -57,7 +60,15 @@ class NeptuneOpenCypherAdapter(GraphStoreAdapter):
             raise ValueError(
                 f"No Amazon Neptune endpoint configured for tenant '{tenant_id}' (and no 'default' endpoint set)."
             )
-        if ep not in self._clients:
+        now_mono = time.monotonic()
+        needs_refresh = (
+            ep not in self._clients
+            or (
+                self.aws_auth_provider is not None
+                and now_mono >= self._client_expires_at.get(ep, 0.0)
+            )
+        )
+        if needs_refresh:
             endpoint_url = ep if ep.startswith("http") else f"https://{ep}:8182"
             session = (
                 self.aws_auth_provider.get_boto3_session()
@@ -76,6 +87,7 @@ class NeptuneOpenCypherAdapter(GraphStoreAdapter):
                     retries={"max_attempts": 1},
                 ),
             )
+            self._client_expires_at[ep] = now_mono + self._client_ttl_sec
         return self._clients[ep]
 
     async def _run_cypher(
@@ -283,9 +295,11 @@ class NeptuneOpenCypherAdapter(GraphStoreAdapter):
             """
             MERGE (run:AgentRun {`~id`: $run_id, tenant_id: $tenant_id})
             ON CREATE SET run.app_name = $app,
+                          run.user_id = $uid,
                           run.session_id = $session_id,
                           run.namespace = $ns,
                           run.created_at = $now
+            SET run.user_id = coalesce(run.user_id, $uid)
             WITH run
             UNWIND $steps AS st
             MERGE (tc:ToolCall {`~id`: $run_id + '_' + toString(st.step_index), tenant_id: $tenant_id})
@@ -304,6 +318,7 @@ class NeptuneOpenCypherAdapter(GraphStoreAdapter):
                 "run_id": run_id,
                 "tenant_id": ctx.tenant_id,
                 "app": ctx.app_name,
+                "uid": ctx.user_id,
                 "session_id": session_id,
                 "ns": ctx.app_private_namespace,
                 "now": datetime.now(timezone.utc).isoformat(),
@@ -322,6 +337,15 @@ class NeptuneOpenCypherAdapter(GraphStoreAdapter):
             DELETE r
             """,
             {"tenant_id": tenant_id, "ep_ids": list(episode_ids), "uid": user_id},
+        )
+        await self._run_cypher(
+            tenant_id,
+            """
+            MATCH (run:AgentRun {tenant_id: $tenant_id, user_id: $uid})
+            OPTIONAL MATCH (run)-[:EXECUTED_STEP]->(tc:ToolCall {tenant_id: $tenant_id})
+            DETACH DELETE tc, run
+            """,
+            {"tenant_id": tenant_id, "uid": user_id},
         )
         await self._run_cypher(
             tenant_id,
