@@ -1,15 +1,24 @@
 # Open-Source Competitor Benchmark: `agentic-composite-memory` vs. Microsoft Memora vs. Zep Graphiti vs. Mem0 vs. LangMem
 
-This report documents a **frozen-hash, apples-to-apples 7-system evaluation** comparing **`agentic-composite-memory v0.7.0–v0.8.0`** against four leading open-source agent memory systems—**Microsoft Memora (`microsoft/Memora@dec3f8f2444e`)**, **Zep Graphiti (`graphiti-core==1.0.1`)**, **Mem0 (`mem0ai==2.2.1`)**, and **LangMem (`langmem==0.0.30`)**—plus an independent **`flat_rag`** cosine baseline across **four public and enterprise evaluation suites**.
+This report documents **frozen-hash, apples-to-apples 7-system evaluations** comparing **`agentic-composite-memory v0.7.0–v1.0.0`** against four leading open-source agent memory systems—**Microsoft Memora (`microsoft/Memora@dec3f8f2444e`)**, **Zep Graphiti (`graphiti-core==1.0.1`)**, **Mem0 (`mem0ai==2.2.1`)**, and **LangMem (`langmem==0.0.30`)**—plus an independent **`flat_rag`** cosine baseline across **public academic and enterprise evaluation suites**, spanning both:
+- **`v1.0.0` Flagship 27B Open-Weights Tier**: **`qwen3.8:27b`** (`think=false`, `temperature=0.0`, `num_ctx=32768`) as extractor/answerer graded by an **independent cross-family 27B judge (`gemma3:27b`, Google Gemma 3 27B)** ([`fama_v100_27b_gemma3/`](../benchmarks/results/fama_v100_27b_gemma3/report.md), [`longmemeval_s_v100_27b_70/`](../benchmarks/results/longmemeval_s_v100_27b_70/report.md), [`locomo_v100_27b_all8_cat1_4/`](../benchmarks/results/locomo_v100_27b_all8_cat1_4/report.md), and [`multi_agent_platform_v100_27b/`](./benchmarks_multi_agent_platform.md)).
+- **8B Edge-GPU Tier**: **`qwen3:8b`** (`think=false`, `temperature=0.0`) graded by **`qwen2.5:14b`** across full `n = 193` `LoCoMo` and `n = 100` `MemoryAgentBench` runs.
 
-Every system was executed on the **exact same local Docker database stack, neural embedding model (`nomic-embed-text`), reader LLM (`qwen3:8b`, `think=false`, `temperature=0.0`), answer prompt template, token/character budget, and independent judge model (`qwen2.5:14b`)**. Per our empirical engineering standards, **every win, loss, token budget sensitivity, query-time LLM call, ingestion cost, Wilson 95% confidence interval, and exact two-sided McNemar $p$-value is reported symmetrically**.
+Every system within each run was executed on the **exact same local Docker database stack, neural embedding model (`nomic-embed-text`), reader LLM, answer prompt template, token/character budget, and independent judge model**. Per our empirical engineering standards, **every win, loss, token budget sensitivity, query-time LLM call, ingestion cost, Wilson 95% confidence interval, and exact two-sided McNemar $p$-value is reported symmetrically**.
 
 ---
 
-## 1. Executive Summary Across All Four Suites
+## 1. Executive Summary Across All Suites (`v1.0.0` 27B Flagship + 8B Edge Baselines)
 
 > [!TIP]
-> **Headline Results — `agentic-composite-memory` Ranks `#1` Across All Four Benchmark Suites:**
+> **Headline `v1.0.0` 27B Results (`qwen3.8:27b` + Independent Cross-Family Google `gemma3:27b` Judge):**
+> - **Unmodified `MemoryAgentBench` `Conflict_Resolution` & `FAMA` (`n = 38`, `455` counterfactual updates, 7-System Shootout, [`fama_v100_27b_gemma3/`](../benchmarks/results/fama_v100_27b_gemma3/report.md)):** Both **`acm_zero_llm` (`3.5 s` ingest, `0` LLM calls)** and **`acm_grpo_dual`** tie for **`#1` at `89.47%` Judge Acc. / `89.47%` Substring EM / `100.00%` (`17/17`) Overwritten `FAMA` / `0.00%` Stale Leakage / `#1` `69.23%` Multi-Hop**, ahead of `Mem0 v2` (`78.95%` overall, `100.00%` SH FAMA, `38.46%` Multi-Hop), `Zep Graphiti` (`78.95%` overall, `94.12%` FAMA, `46.15%` Multi-Hop, `2.88 h` ingest), `Flat RAG` (`78.95%`), `Microsoft Memora` (`42.11%`, `35.29%` FAMA; see §4A caveat on duplicate-key stale leakage & 25-fact batch timeouts), and `LangMem` (`7.89%`).
+> - **Unmodified `LongMemEval-S` (~`122,042`-Token / 50-Session Haystacks, `n = 70` across all 7 ICLR 2025 capabilities, [`docs/benchmarks_longmemeval.md`](./benchmarks_longmemeval.md)):** Single-pass **`harmonic_rrf` reaches `88.57%` (`[79.04%, 94.09%]`)**, beating `flat_rag` (`81.43%`) by **`+7.14 pp` (`5` wins / `0` losses, $p = 0.0625$)** at **`98.05%` prompt compression** in **`164.3 ms`** (`0` LLM calls).
+> - **Unmodified Held-Out `LoCoMo` Across ALL 8 Unseen Conversations (`Conversations 2–9`, `5,094` turns, `n = 64` balanced Cat 1–4, [`docs/benchmarks_locomo.md`](./benchmarks_locomo.md)):** Zero-LLM **`iterative_policy` reaches `78.12%` (`+9.38 pp` over `flat_rag` `68.75%`, `100.00%` Single-Hop, `81.25%` Multi-Hop [`+18.75 pp`])**, and zero-shot **`grpo_policy` reaches `75.00%` (`81.25%` Multi-Hop)** at **`-30.3%` fewer prompt tokens**.
+> - **Live HTTP Platform-as-a-Service + 5 Connected Google ADK Agent Apps ([`docs/benchmarks_multi_agent_platform.md`](./benchmarks_multi_agent_platform.md)):** **`73.33%` Cross-Agent `FAMA`** (`100.00%` on bi-temporal failovers, `0.00%` stale leakage) vs. **`23.33%`** un-reconciled shared RAG (**`+50.00 pp`, $p = 0.000729$**) and **`0.00%`** single-app isolated memory (**$p = 4.77 \times 10^{-7}$**), with **`0 / 20` cross-tenant or Tier-1 private leaks** and **`20 / 20` linearizable HTTP ADK session CAS writes (`254.9 ms`)**.
+
+> [!NOTE]
+> **Full-Scale 7-System `qwen3:8b` + `qwen2.5:14b` Summary Across All Four Suites (`v0.7.0–v0.8.0`):**
 >
 > | Benchmark Suite | #1 System Overall | `agentic-composite-memory` Score | Best External Competitor | Margin & Statistical / Efficiency Advantage |
 > | :--- | :--- | :--- | :--- | :--- |
@@ -108,13 +117,45 @@ Evaluated on unseen held-out **Conversation 2** (`32` multi-month sessions, `663
 
 Evaluated on the unmodified, SHA-256-verified public **`MemoryAgentBench`** (`ai-hyz/MemoryAgentBench`, ICLR 2026, `Conflict_Resolution_0.parquet`, SHA-256 `24d5c3f09ce0ce15...`) `6k` stream (`455` sequential counterfactual facts across `19` chronological daily sessions `2025-01-01` .. `2025-01-19`). Counterfactual overwrites (e.g., *"goaltender is associated with ice hockey"* $\rightarrow$ *"pesäpallo"*; *"official language of Japan is Japanese"* $\rightarrow$ *"Swedish"*) eliminate parametric pretraining shortcuts and allow exact extraction of ground-truth superseded values $V_{\text{stale}}$.
 
-We evaluate **`n = 100` unmodified questions** (`700` paired responses):
-- **`sh_conflict_update` (`n = 55`)**: Single-hop facts overwritten $\ge 1$ time in the stream, scored on **FAMA (*Forgetting-Aware Memory Accuracy*)**:
+We evaluate both a **`v1.0.0` Flagship 27B (`qwen3.8:27b` + independent cross-family Google `gemma3:27b` judge, `n = 38` = `266` paired evaluations)** run and a **full `n = 100` (`700` paired evaluations) `qwen3:8b` + `qwen2.5:14b`** run across three competency buckets:
+- **`sh_conflict_update`**: Single-hop facts overwritten $\ge 1$ time in the stream, scored on **FAMA (*Forgetting-Aware Memory Accuracy*)**:
   $$\text{FAMA}(q) = \mathbb{I}\big[\text{JudgeCorrect}(q, V_{\text{current}}) = 1 \;\land\; \text{AnswerStaleLeakage}(q, V_{\text{stale}}) = 0\big]$$
-- **`sh_retention_control` (`n = 15`)**: Non-overwritten control facts testing non-destructive retention stability.
-- **`mh_compositional_conflict` (`n = 30`)**: 2- to 3-hop compositional reasoning over sequentially overwritten facts where intermediate hop entities are unnamed in the question.
+- **`sh_retention_control`**: Non-overwritten control facts testing non-destructive retention stability.
+- **`mh_compositional_conflict`**: 2- to 3-hop compositional reasoning over sequentially overwritten facts where intermediate hop entities are unnamed in the question.
 
-### Overall Conflict-Resolution & Forgetting-Aware (`FAMA`) Leaderboard (`top-K = 15`, `max_hydration_tokens = 2,800`, [`fama_gen_v070`](../benchmarks/results/fama_gen_v070/report.md))
+### 4A. `v1.0.0` Flagship 27B Leaderboard (`qwen3.8:27b` + Cross-Family `gemma3:27b` Judge, `top-K = 15`, `max_hydration_tokens = "auto"`, [`fama_v100_27b_gemma3`](../benchmarks/results/fama_v100_27b_gemma3/report.md))
+
+All 7 systems ingested the full `455`-fact (`19`-session) unmodified `6k` stream (`0` ingest errors on `acm_zero_llm`, `acm_grpo_dual`, `mem0_v2`, `langmem`, `zep_graphiti`, and `flat_rag`; see caveat below on `microsoft_memora`) and were evaluated on `n = 38` contiguous unmodified questions (`25` Single-Hop [`17` overwritten + `8` retention] + `13` Multi-Hop = `266` paired 27B evaluations):
+
+| System (`agentic-composite-memory==1.0.0`) | All-38 `gemma3:27b` Acc. | Wilson 95% CI | Official Substring EM | Token F1 | Overwritten `FAMA` (`n=17`) | Stale Leakage (`↓`) | Query LLM Calls | Retrieval ms | Ingest LLM Calls | Ingest Time |
+| :--- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Naive Flat Vector RAG` | 78.95% | [63.65%, 88.93%] | 81.58% | 0.7900 | 94.12% | 5.88% | **0.00** | 70.58 | 0 | **0.1 s** |
+| `Mem0 v2` (`mem0ai==2.2.1` + PG `pgvector`) | 78.95% | [63.65%, 88.93%] | 81.58% | 0.7816 | **100.00%** | **0.00%** | **0.00** | 279.84 | 19 | 1,585.2 s |
+| `LangMem` (`langmem==0.0.30` + `BaseStore`) | 7.89% | [2.72%, 20.80%] | 5.26% | 0.0702 | 0.00% | 52.94% | **0.00** | **41.75** | 19 | 1,101.6 s |
+| `Zep Graphiti` (`graphiti-core==1.0.1` + Neo4j 5) | 78.95% | [63.65%, 88.93%] | 78.95% | 0.7895 | 94.12% | 5.88% | **0.00** | 122.60 | 489 | 10,383.4 s |
+| `Microsoft Memora` (`microsoft/Memora` Prompted Policy)* | 42.11% | [27.85%, 57.81%] | 42.11% | 0.3954 | 35.29% | 41.18% | 1.66 | 47,748.91 | 135 | 2,741.2 s |
+| **`agentic-composite-memory` (Zero-LLM Iterative)** | **89.47%** | **[75.87%, 95.83%]** | **89.47%** | **0.8947** | **100.00%** | **0.00%** | **0.00** | 389.11 | **0** | **3.5 s** |
+| **`agentic-composite-memory` (Dual-Layer + PyTorch GRPO)** | **89.47%** | **[75.87%, 95.83%]** | **89.47%** | **0.8947** | **100.00%** | **0.00%** | **0.00** | 827.15 | 210 | 2,105.1 s |
+
+| Conflict Competency Bucket (`n = 38`, `gemma3:27b` Judge) | $n$ | `flat_rag` | `mem0_v2` | `langmem` | `zep_graphiti` | `microsoft_memora`* | `acm_zero_llm` | `acm_grpo_dual` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`mh_compositional_conflict` (2–3 Hop Blind Conflict Chains)** | 13 | 46.15% | 38.46% | 0.00% | 46.15% | 23.08% | **69.23%** | **69.23%** |
+| **`sh_conflict_update` (Overwritten Single-Hop `FAMA`)** | 17 | 94.12% | **100.00%** | 0.00% | 94.12% | 41.18% | **100.00%** | **100.00%** |
+| **`sh_retention_control` (Un-Overwritten Stability)** | 8 | **100.00%** | **100.00%** | 37.50% | **100.00%** | 75.00% | **100.00%** | **100.00%** |
+
+| Paired Comparison (`n = 38`, Exact Two-Sided McNemar — Symmetric) | Δ Judge Acc. (pp) | ACM-Only Wins | Competitor-Only Wins | Exact McNemar $p$ |
+| :--- | ---: | ---: | ---: | ---: |
+| `acm_grpo_dual` vs. `mem0_v2` | **+10.52 pp** | **4** | **0** | `0.1250` *(`+30.77 pp` on Multi-Hop; tied `100.0%` on SH `FAMA`)* |
+| `acm_grpo_dual` vs. `flat_rag` | **+10.52 pp** | **4** | **0** | `0.1250` *(`+23.08 pp` on Multi-Hop)* |
+| `acm_grpo_dual` vs. `zep_graphiti` | **+10.52 pp** | **5** | 1 | `0.2188` *(`+23.08 pp` on Multi-Hop; `4.9×` faster ingest)* |
+| **`acm_grpo_dual` vs. `microsoft_memora`*** | **+47.36 pp** | **18** | **0** | **`8.0e-6`** *(significant; see fairness note below)* |
+| **`acm_grpo_dual` vs. `langmem`** | **+81.58 pp** | **31** | **0** | **`< 1e-9`** *(significant)* |
+| `acm_zero_llm` vs. `mem0_v2` | **+10.52 pp** | **5** | 1 | `0.2188` *(`453×` faster ingest, `0` LLM calls)* |
+| `acm_zero_llm` vs. `zep_graphiti` | **+10.52 pp** | **6** | 2 | `0.2891` *(`2,967×` faster ingest: `3.5 s` vs. `10,383.4 s`)* |
+
+*\*Candid Fairness Note on `microsoft_memora` in the 27B Run (`42.11%` vs. `78.00%` in §4B):* Two factors degraded `microsoft_memora` under 27B 25-fact sessions: (1) `qwen3.8:27b` extracted more consistent canonical `MemIndex` keys across sessions (e.g., `'Chanel founder'`, `'Origin of Cricket'`, `'Official Language of Australia'`), triggering Memora's upstream duplicate-key early-`return` bug (`src/memora/builder/memory_builder.py:383-404`) more frequently (`41.18%` stale leakage), and (2) `9 / 19` synchronous `mc.add` 25-fact batches hit per-call `180s` Ollama HTTP read timeouts (`716` items stored, `ingest_errors = 9`) and `47.7 s`/query retrieval latency. For a **zero-timeout (`ingest_errors = 0`) comparison against `microsoft_memora` across all `n = 100` questions**, see **§4B (`78.00%` Memora vs. `87.00%` ACM, $p = 0.0490$)** below. Also note that on Single-Hop overwrites (`n = 17`), **`Mem0 v2` with `qwen3.8:27b` tied ACM at `100.00%` `FAMA` (`0.00%` stale leakage)**—ACM's `+10.52 pp` lead over `Mem0 v2` and `Zep Graphiti` on 27B comes specifically from **2–3 hop compositional conflict chains (`69.23%` vs. `38.46%` Mem0 and `46.15%` Graphiti)**.
+
+### 4B. Full 100-Question 8B/14B Leaderboard (`qwen3:8b` + `qwen2.5:14b` Judge, `top-K = 15`, `max_hydration_tokens = 2,800`, [`fama_gen_v070`](../benchmarks/results/fama_gen_v070/report.md))
 
 | System | All-100 Judge Acc. | Wilson 95% CI | Official Substring EM | Token F1 | Overwritten `FAMA` (`n=55`) | Stale Leakage (`↓`) | Mean Prompt Tokens | Query LLM Calls | Retrieval ms | Ingest LLM Calls | Ingest Time |
 | :--- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -44,7 +44,7 @@ from typing import Any
 
 os.environ["MEM0_TELEMETRY"] = "false"
 os.environ["GRAPHITI_TELEMETRY_ENABLED"] = "false"
-os.environ.setdefault("ADK_FACT_DISTILL_CONCURRENCY", "1")
+os.environ.setdefault("ADK_FACT_DISTILL_CONCURRENCY", "2")
 
 import httpx  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
@@ -71,6 +71,7 @@ from competitor_shootout import (  # noqa: E402
     _installed_version,
     _load_records_jsonl,
     _ollama_chat,
+    _redact_lan_url,
     _unload_ollama_model,
 )
 from locomo_ablation import (  # noqa: E402
@@ -423,21 +424,46 @@ async def run_conflict_fama_benchmark(
     uid = f"mab_cr_{args.scale}_{run_tag}"
     ext_uid = f"mab_cr_{args.scale}_{ext_tag}"
 
+    eff_emb_url = getattr(args, "embed_ollama_url", "") or args.ollama_url
+    eff_ext_model = getattr(args, "extractor_model", "") or args.answer_model
+    eff_nctx = int(getattr(args, "num_ctx", 12288) or 12288)
+
     if needed_arms:
-        mem0_comp = Mem0PgVectorCompetitor(args.ollama_url, f"mem0_cr_{ext_tag}")
-        langmem_comp = LangMemCompetitor(args.ollama_url)
-        graphiti_comp = ZepGraphitiCompetitor(args.ollama_url)
+        mem0_comp = Mem0PgVectorCompetitor(
+            args.ollama_url,
+            f"mem0_cr_{ext_tag}",
+            embed_ollama_url=eff_emb_url,
+            extractor_model=eff_ext_model,
+            num_ctx=eff_nctx,
+        )
+        langmem_comp = LangMemCompetitor(
+            args.ollama_url,
+            embed_ollama_url=eff_emb_url,
+            extractor_model=eff_ext_model,
+            num_ctx=eff_nctx,
+        )
+        graphiti_comp = ZepGraphitiCompetitor(
+            args.ollama_url,
+            embed_ollama_url=eff_emb_url,
+            extractor_model=eff_ext_model,
+            num_ctx=eff_nctx,
+        )
         await graphiti_comp.init_indices()
         memora_comp = MicrosoftMemoraCompetitor(
             ollama_url=args.ollama_url,
             memora_repo=Path(args.memora_repo).resolve(),
             persist_dir=out_dir / "memora_chroma_conflict",
+            embed_ollama_url=eff_emb_url,
+            extractor_model=eff_ext_model,
+            num_ctx=eff_nctx,
         )
         acm_zero = AcmPostgresCompetitor(
             embedder=embedder,
             ollama_url=args.ollama_url,
             tenant_id=f"crz_{run_tag}",
             dual_layer=False,
+            extractor_model=eff_ext_model,
+            num_ctx=eff_nctx,
         )
         acm_grpo = AcmPostgresCompetitor(
             embedder=embedder,
@@ -445,6 +471,8 @@ async def run_conflict_fama_benchmark(
             tenant_id=f"crg_{run_tag}",
             dual_layer=True,
             grpo_ctrl=grpo_ctrl,
+            extractor_model=eff_ext_model,
+            num_ctx=eff_nctx,
         )
         await acm_zero.init()
         await acm_grpo.init()
@@ -533,9 +561,9 @@ async def run_conflict_fama_benchmark(
                 if gr_cnt > 0 and "zep_graphiti" in ingest_summary:
                     print(f"[Conflict_Resolution] Reusing live Neo4j zep_graphiti store ({ext_uid}, {gr_cnt} nodes)", flush=True)
                 else:
-                    print(f"[Conflict_Resolution] Ingesting zep_graphiti ({len(sessions)} sessions, window_turns=6)...", flush=True)
+                    print(f"[Conflict_Resolution] Ingesting zep_graphiti ({len(sessions)} sessions, window_turns={args.facts_per_session})...", flush=True)
                     await graphiti_comp.purge_group(ext_uid)
-                    st = await graphiti_comp.ingest_sessions(ext_uid, sessions, window_turns=6)
+                    st = await graphiti_comp.ingest_sessions(ext_uid, sessions, window_turns=args.facts_per_session)
                     ingest_summary["zep_graphiti"] = st.__dict__
                     print(f"  -> zep_graphiti: {st.wall_ms/1000:.1f}s | llm_calls={st.llm_calls} | items={st.stored_items} | errs={st.ingest_errors}", flush=True)
 
@@ -565,11 +593,13 @@ async def run_conflict_fama_benchmark(
                 f"[Conflict_Resolution] Answering {len(q_items)} questions across {len(ALL_ARMS)} arms...",
                 flush=True,
             )
+            ans_sem = asyncio.Semaphore(2)
             async with httpx.AsyncClient(timeout=180.0) as hc:
                 with answers_path.open("a", encoding="utf-8") as af:
                     for q_pos, qi in enumerate(q_items, start=1):
                         qid = qi["qid"]
                         q_txt = qi["question"]
+                        staged_rets: list[tuple[str, RetrievalOutput]] = []
                         for arm in ALL_ARMS:
                             if (qid, arm) in existing_answers:
                                 continue
@@ -625,31 +655,33 @@ async def run_conflict_fama_benchmark(
                                 )
                             else:
                                 raise ValueError(f"Unknown arm: {arm}")
+                            staged_rets.append((arm, ret_out))
 
+                        async def _ans_cr_arm(arm_name: str, r_out: RetrievalOutput) -> dict[str, Any]:
                             full_prompt = CONFLICT_ANSWER_PROMPT.format(
-                                memories=ret_out.context_text or "(No relevant memories retrieved)",
+                                memories=r_out.context_text or "(No relevant memories retrieved)",
                                 question=q_txt,
                             )
-                            raw_ans = await _ollama_chat(
-                                hc,
-                                args.ollama_url,
-                                args.answer_model,
-                                full_prompt,
-                                json_mode=False,
-                                num_ctx=12288,
-                                num_predict=240,
-                            )
+                            async with ans_sem:
+                                raw_ans = await _ollama_chat(
+                                    hc,
+                                    args.ollama_url,
+                                    args.answer_model,
+                                    full_prompt,
+                                    json_mode=False,
+                                    num_ctx=eff_nctx,
+                                    num_predict=240,
+                                )
                             pred = parse_final_answer(raw_ans) if raw_ans else ""
                             stale_list = list(qi["stale_list"])
                             gold_list = list(qi["gold_list"])
-                            ctx_has_stale = contains_value_phrase(ret_out.context_text, stale_list)
-                            ctx_has_current = contains_value_phrase(ret_out.context_text, gold_list)
+                            ctx_has_stale = contains_value_phrase(r_out.context_text, stale_list)
+                            ctx_has_current = contains_value_phrase(r_out.context_text, gold_list)
                             ans_stale_leak = contains_value_phrase(pred, stale_list)
                             ans_exact_sub = contains_value_phrase(pred, gold_list)
-
-                            rec = {
+                            return {
                                 "qid": qid,
-                                "arm": arm,
+                                "arm": arm_name,
                                 "split": qi["split"],
                                 "bucket": qi["bucket"],
                                 "question": q_txt,
@@ -659,19 +691,25 @@ async def run_conflict_fama_benchmark(
                                 "prediction": pred,
                                 "raw_answer": raw_ans,
                                 "answer_error": not bool(pred.strip()),
-                                "retrieve_error": ret_out.error,
-                                "ctx_items": ret_out.item_count,
+                                "retrieve_error": r_out.error,
+                                "ctx_items": r_out.item_count,
                                 "prompt_tokens": max(1, len(full_prompt) // 4),
-                                "retrieval_ms": round(ret_out.retrieval_ms, 3),
-                                "retrieval_llm_calls": ret_out.retrieval_llm_calls,
+                                "retrieval_ms": round(r_out.retrieval_ms, 3),
+                                "retrieval_llm_calls": r_out.retrieval_llm_calls,
                                 "ctx_has_current": ctx_has_current,
                                 "ctx_has_stale": ctx_has_stale,
                                 "answer_stale_leakage": ans_stale_leak,
                                 "substring_match": ans_exact_sub,
                             }
-                            af.write(json.dumps(rec) + "\n")
+
+                        if staged_rets:
+                            ans_recs = await asyncio.gather(
+                                *[_ans_cr_arm(a_n, r_o) for a_n, r_o in staged_rets]
+                            )
+                            for rec in ans_recs:
+                                af.write(json.dumps(rec) + "\n")
+                                existing_answers[(qid, rec["arm"])] = rec
                             af.flush()
-                            existing_answers[(qid, arm)] = rec
                         if q_pos % 25 == 0 or q_pos == len(q_items):
                             print(f"  -> Conflict_Resolution answered {q_pos}/{len(q_items)}", flush=True)
         finally:
@@ -689,7 +727,8 @@ async def run_conflict_fama_benchmark(
             flush=True,
         )
         await _unload_ollama_model(args.ollama_url, args.answer_model)
-        await _unload_ollama_model(args.ollama_url, "nomic-embed-text")
+        if eff_emb_url == args.ollama_url:
+            await _unload_ollama_model(args.ollama_url, "nomic-embed-text")
         async with httpx.AsyncClient(timeout=180.0) as hc:
             sem = asyncio.Semaphore(2)
             jf_lock = asyncio.Lock()
@@ -728,7 +767,7 @@ async def run_conflict_fama_benchmark(
                                     args.judge_model,
                                     jp,
                                     json_mode=True,
-                                    num_ctx=4096,
+                                    num_ctx=eff_nctx,
                                     num_predict=160,
                                 )
                             parsed = parse_judge_label(j_raw)
@@ -960,10 +999,11 @@ def render_fama_markdown(report: dict[str, Any]) -> str:
             f"{o['ingest_llm_calls']} | {o['ingest_total_sec']:.1f} |"
         )
 
+    judge_lbl = report["manifest"]["config"].get("judge_model", "qwen2.5:14b")
     lines.extend(
         [
             "",
-            "## 2. Breakdown by Conflict Competency Bucket (`qwen2.5:14b` Judge Accuracy)",
+            f"## 2. Breakdown by Conflict Competency Bucket (`{judge_lbl}` Judge Accuracy)",
             "",
             "| Bucket | n | `flat_rag` | `mem0_v2` | `langmem` | `zep_graphiti` | `microsoft_memora` | `acm_zero_llm` | `acm_grpo_dual` |",
             "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -1018,6 +1058,8 @@ async def async_main(args: argparse.Namespace) -> None:
     grpo_ctrl = GRPORetrievalController.load_checkpoint(grpo_path)
     memora_repo_path = Path(args.memora_repo).resolve()
 
+    eff_emb_url = getattr(args, "embed_ollama_url", "") or args.ollama_url
+    eff_ext_model = getattr(args, "extractor_model", "") or args.answer_model
     manifest = {
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "package_versions": {
@@ -1041,9 +1083,11 @@ async def async_main(args: argparse.Namespace) -> None:
             "top_k": args.top_k,
             "max_chars": args.max_chars,
             "max_hydration_tokens": args.max_hydration_tokens,
+            "extractor_model": eff_ext_model,
             "answer_model": args.answer_model,
             "judge_model": args.judge_model,
-            "ollama_url": args.ollama_url,
+            "ollama_url": _redact_lan_url(args.ollama_url),
+            "embed_ollama_url": _redact_lan_url(eff_emb_url),
         },
     }
     manifest_path = out_dir / "manifest.json"
@@ -1057,10 +1101,10 @@ async def async_main(args: argparse.Namespace) -> None:
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     cache_db = REPO_ROOT / "benchmarks" / "results" / "shared_nomic_emb_cache.sqlite"
-    async with httpx.AsyncClient(timeout=120.0) as embed_http:
+    async with httpx.AsyncClient(timeout=180.0) as embed_http:
         embedder = CachedOllamaEmbedder(
             model="nomic-embed-text",
-            base_url=args.ollama_url,
+            base_url=eff_emb_url,
             cache_path=cache_db,
             http=embed_http,
             target_dim=1536,
@@ -1099,9 +1143,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-chars", type=int, default=12800)
     p.add_argument("--max-hydration-tokens", type=_parse_hydration_budget, default="auto")
     p.add_argument("--grpo-checkpoint", default="benchmarks/models/grpo_locomo_c0_c1.pt")
+    p.add_argument("--extractor-model", default="")
     p.add_argument("--answer-model", default="qwen3:8b")
     p.add_argument("--judge-model", default="qwen2.5:14b")
+    p.add_argument("--num-ctx", type=int, default=12288)
     p.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    p.add_argument("--embed-ollama-url", default="")
     p.add_argument(
         "--memora-repo",
         default=os.environ.get("MEMORA_REPO_PATH", "../Memora"),

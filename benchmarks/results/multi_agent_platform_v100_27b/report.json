@@ -1,0 +1,165 @@
+{
+  "manifest": {
+    "created_at_utc": "2026-12-30T05:13:00.757167+00:00",
+    "package_version": "1.0.0",
+    "source_sha256": {
+      "src/agentic_memory_sdk/service.py": "f16957c5ca5d061c529b4b44954f99b6f1cf618cf0a1fc70c2bed53fea3a53a3",
+      "src/agentic_memory_sdk/service_governance.py": "0e68f3e3fac3558470df35ecb5390891d784e714dd2bc1fe03bb39f74fc740d9",
+      "src/agentic_memory_sdk/service_sessions.py": "00688b75659eb3ba2d56302953990109186a155eaabbdadb50db79faf80664fb",
+      "src/agentic_memory_sdk/adk_integration.py": "4969b23a724b52bf483b5b6978392e6b52d8a008559c1522f93ac3a7e853b3e9",
+      "src/agentic_memory_sdk/security.py": "092e81d1445e6a6368d83ecc52119779c60225d342a866951c90464cab740045",
+      "src/agentic_memory_sdk/server/api.py": "33b36337a12e417c7876ab28c5a0963a711f96f615a3523427d1f823428c7913",
+      "src/agentic_memory_sdk/adapters/postgres_pgvector.py": "d60289743a192beca1bb3819e559799d44ae77a71b3145c198052db5195f00a6",
+      "src/agentic_memory_sdk/adapters/neo4j_cypher.py": "1388f45b14cedd826a8de083b8fe977602a2afe6c612079074cb72d13aad8df1",
+      "src/agentic_memory_sdk/adapters/redis_playbook.py": "50f32578a60808085a251e9e231aaa284234dee285e1203f0b9cd4d720dcfd3d",
+      "benchmarks/multi_agent_platform_benchmark.py": "1091924b3ccd488c9e2c39f6e444b4f8ff7993e1c3691197a9f532a2cca88348",
+      "benchmarks/stats.py": "dc29b651c50445fd104bb10196ad5402094dc6b9e9b0941d8f3a68c6383b7bde"
+    },
+    "config": {
+      "answer_model": "qwen3.8:27b",
+      "judge_model": "gemma3:27b",
+      "embed_model": "nomic-embed-text",
+      "num_ctx": 32768,
+      "ollama_url": "http://<lan-ollama-host>:11434",
+      "embed_ollama_url": "http://127.0.0.1:11434",
+      "topology": "FastAPI HTTP Platform Service + Docker Postgres 16 NOBYPASSRLS + Neo4j 5 + Redis 7 + 5 Remote ADK Agent Apps (RS256 OIDC + SHA-256 API Keys)"
+    }
+  },
+  "overall": {
+    "app_isolated_baseline": {
+      "label": "Single-App Isolated Memory (`app_id`-scoped baseline)",
+      "n": 30,
+      "judge_correct": 0,
+      "judge_accuracy": 0.0,
+      "wilson_95_ci": [
+        0.0,
+        0.1135
+      ],
+      "fama_accuracy": 0.0,
+      "stale_leakage_rate": 0.0,
+      "token_f1": 0.0,
+      "mean_retrieval_ms": 0.42,
+      "mean_prompt_tokens": 281.3
+    },
+    "unreconciled_shared_rag": {
+      "label": "Un-Reconciled Shared Multi-Agent Vector Pool",
+      "n": 30,
+      "judge_correct": 7,
+      "judge_accuracy": 0.2333,
+      "wilson_95_ci": [
+        0.1179,
+        0.4093
+      ],
+      "fama_accuracy": 0.2333,
+      "stale_leakage_rate": 0.0769,
+      "token_f1": 0.1357,
+      "mean_retrieval_ms": 4.5,
+      "mean_prompt_tokens": 393.6
+    },
+    "acm_platform_service_adk": {
+      "label": "`agentic-composite-memory` HTTP Platform + ADK Plugin (3-Tier Federated)",
+      "n": 30,
+      "judge_correct": 22,
+      "judge_accuracy": 0.7333,
+      "wilson_95_ci": [
+        0.5555,
+        0.8582
+      ],
+      "fama_accuracy": 0.7333,
+      "stale_leakage_rate": 0.0,
+      "token_f1": 0.6055,
+      "mean_retrieval_ms": 1871.72,
+      "mean_prompt_tokens": 1174.6
+    }
+  },
+  "by_bucket": {
+    "cross_agent_bitemporal_failover": {
+      "app_isolated_baseline": {
+        "n": 10,
+        "judge_accuracy": 0.0,
+        "fama_accuracy": 0.0
+      },
+      "unreconciled_shared_rag": {
+        "n": 10,
+        "judge_accuracy": 0.0,
+        "fama_accuracy": 0.0
+      },
+      "acm_platform_service_adk": {
+        "n": 10,
+        "judge_accuracy": 1.0,
+        "fama_accuracy": 1.0
+      }
+    },
+    "cross_agent_multidomain_synthesis": {
+      "app_isolated_baseline": {
+        "n": 10,
+        "judge_accuracy": 0.0,
+        "fama_accuracy": 0.0
+      },
+      "unreconciled_shared_rag": {
+        "n": 10,
+        "judge_accuracy": 0.5,
+        "fama_accuracy": 0.5
+      },
+      "acm_platform_service_adk": {
+        "n": 10,
+        "judge_accuracy": 0.5,
+        "fama_accuracy": 0.5
+      }
+    },
+    "cross_agent_sop_and_historical": {
+      "app_isolated_baseline": {
+        "n": 10,
+        "judge_accuracy": 0.0,
+        "fama_accuracy": 0.0
+      },
+      "unreconciled_shared_rag": {
+        "n": 10,
+        "judge_accuracy": 0.2,
+        "fama_accuracy": 0.2
+      },
+      "acm_platform_service_adk": {
+        "n": 10,
+        "judge_accuracy": 0.7,
+        "fama_accuracy": 0.7
+      }
+    }
+  },
+  "pairwise_mcnemar_fama": {
+    "acm_platform_service_adk_vs_app_isolated_baseline": {
+      "delta_fama_pp": 73.33,
+      "acm_only_wins": 22,
+      "baseline_only_wins": 0,
+      "mcnemar_p": 0.0
+    },
+    "acm_platform_service_adk_vs_unreconciled_shared_rag": {
+      "delta_fama_pp": 50.0,
+      "acm_only_wins": 17,
+      "baseline_only_wins": 2,
+      "mcnemar_p": 0.000729
+    }
+  },
+  "http_service_performance": {
+    "hot_path_http_ingest_count": 20,
+    "hot_path_http_ingest_p50_ms": 757.17,
+    "hot_path_http_ingest_p95_ms": 805.85,
+    "hot_path_http_ingest_mean_ms": 748.34,
+    "http_adk_plugin_recall_count": 30,
+    "http_adk_plugin_recall_p50_ms": 1887.57,
+    "http_adk_plugin_recall_p95_ms": 2164.76,
+    "http_adk_plugin_recall_mean_ms": 1871.72,
+    "http_20_writer_adk_session_cas_events": 20,
+    "http_20_writer_adk_session_cas_linearizable": true,
+    "http_20_writer_adk_session_cas_wall_ms": 254.91
+  },
+  "security_and_isolation_audit": {
+    "tier1_private_hr_probes": 10,
+    "tier1_private_hr_leaks": 0,
+    "cross_tenant_same_domain_probes": 10,
+    "cross_tenant_same_domain_leaks": 0,
+    "http_403_cross_tenant_spoof_blocked": true,
+    "http_403_cross_app_spoof_blocked": true,
+    "postgres_nobypassrls_fail_closed": true,
+    "all_isolation_guarantees_passed": true
+  }
+}

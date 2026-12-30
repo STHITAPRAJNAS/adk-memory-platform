@@ -64,7 +64,7 @@ import uuid
 
 os.environ["MEM0_TELEMETRY"] = "false"
 os.environ["GRAPHITI_TELEMETRY_ENABLED"] = "false"
-os.environ.setdefault("ADK_FACT_DISTILL_CONCURRENCY", "1")
+os.environ.setdefault("ADK_FACT_DISTILL_CONCURRENCY", "2")
 logging.getLogger("neo4j.notifications").setLevel(logging.ERROR)
 
 import httpx  # noqa: E402
@@ -173,6 +173,15 @@ def _git_head_sha(repo_path: Path) -> str:
         timeout=10.0,
     ).strip()
     return out or "unknown"
+
+
+def _redact_lan_url(url: str) -> str:
+    """Redacts RFC-1918 private LAN IPs from persisted manifest metadata."""
+    return re.sub(
+        r"(https?://)(?:192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)",
+        r"\1<lan-ollama-host>",
+        str(url),
+    )
 
 
 def _load_records_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -302,9 +311,19 @@ class RetrievalOutput:
 class Mem0PgVectorCompetitor:
     """Official `mem0ai` (`mem0.Memory`) backed by live Docker PostgreSQL 16 `pgvector`."""
 
-    def __init__(self, ollama_url: str, collection_name: str, pg_port: int = 5433) -> None:
+    def __init__(
+        self,
+        ollama_url: str,
+        collection_name: str,
+        pg_port: int = 5433,
+        *,
+        embed_ollama_url: str = "",
+        extractor_model: str = "qwen3:8b",
+        num_ctx: int = 12288,
+    ) -> None:
         from mem0 import Memory
 
+        eff_emb_url = embed_ollama_url or ollama_url
         cfg = {
             "vector_store": {
                 "provider": "pgvector",
@@ -321,7 +340,7 @@ class Mem0PgVectorCompetitor:
             "llm": {
                 "provider": "ollama",
                 "config": {
-                    "model": "qwen3:8b",
+                    "model": extractor_model,
                     "temperature": 0.0,
                     "max_tokens": 1024,
                     "ollama_base_url": ollama_url,
@@ -332,7 +351,7 @@ class Mem0PgVectorCompetitor:
                 "config": {
                     "model": "nomic-embed-text",
                     "embedding_dims": 768,
-                    "ollama_base_url": ollama_url,
+                    "ollama_base_url": eff_emb_url,
                 },
             },
         }
@@ -342,7 +361,11 @@ class Mem0PgVectorCompetitor:
 
         def _instrumented_chat(**kwargs: Any) -> Any:
             self.llm_calls += 1
-            kwargs["think"] = False
+            if any(t in extractor_model.lower() for t in ("qwen3", "qwq", "deepseek-r1")):
+                kwargs["think"] = False
+            opts = dict(kwargs.get("options") or {})
+            opts["num_ctx"] = num_ctx
+            kwargs["options"] = opts
             return orig_chat(**kwargs)
 
         self.mem.llm.client.chat = _instrumented_chat
@@ -385,7 +408,7 @@ class Mem0PgVectorCompetitor:
                             user_id=user_id,
                             metadata={"session_date": s_date, "session_id": s_id},
                         ),
-                        timeout=75.0,
+                        timeout=900.0,
                     )
                 except Exception:
                     stats.ingest_errors += 1
@@ -453,12 +476,20 @@ class Mem0PgVectorCompetitor:
 class LangMemCompetitor:
     """Official `langmem` (`create_memory_store_manager` + LangGraph vector `InMemoryStore`)."""
 
-    def __init__(self, ollama_url: str) -> None:
+    def __init__(
+        self,
+        ollama_url: str,
+        *,
+        embed_ollama_url: str = "",
+        extractor_model: str = "qwen3:8b",
+        num_ctx: int = 12288,
+    ) -> None:
         from langchain_ollama import ChatOllama, OllamaEmbeddings
         from langgraph.store.memory import InMemoryStore
         from langmem import create_memory_store_manager
 
         self.llm_calls = 0
+        eff_emb_url = embed_ollama_url or ollama_url
 
         class _InstrumentedChatOllama(ChatOllama):
             outer_ref: Any = None
@@ -468,12 +499,12 @@ class LangMemCompetitor:
                     self.outer_ref.llm_calls += 1
                 return await super()._agenerate(*args, **kwargs)
 
-        self.emb = OllamaEmbeddings(model="nomic-embed-text", base_url=ollama_url)
+        self.emb = OllamaEmbeddings(model="nomic-embed-text", base_url=eff_emb_url)
         self.llm = _InstrumentedChatOllama(
-            model="qwen3:8b",
+            model=extractor_model,
             base_url=ollama_url,
             temperature=0.0,
-            num_ctx=8192,
+            num_ctx=num_ctx,
             num_predict=1024,
             reasoning=False,
             outer_ref=self,
@@ -522,7 +553,7 @@ class LangMemCompetitor:
                             {"messages": msgs},
                             config={"configurable": {"user_id": user_id}},
                         ),
-                        timeout=60.0,
+                        timeout=900.0,
                     )
                 except Exception:
                     stats.ingest_errors += 1
@@ -588,7 +619,15 @@ class LangMemCompetitor:
 class ZepGraphitiCompetitor:
     """Official `graphiti-core` (`Graphiti` bi-temporal knowledge graph) on live Docker Neo4j 5."""
 
-    def __init__(self, ollama_url: str, neo4j_uri: str = "bolt://127.0.0.1:7687") -> None:
+    def __init__(
+        self,
+        ollama_url: str,
+        neo4j_uri: str = "bolt://127.0.0.1:7687",
+        *,
+        embed_ollama_url: str = "",
+        extractor_model: str = "qwen3:8b",
+        num_ctx: int = 12288,
+    ) -> None:
         from pydantic import BaseModel
         from graphiti_core import Graphiti
         from graphiti_core.cross_encoder.client import CrossEncoderClient
@@ -600,6 +639,7 @@ class ZepGraphitiCompetitor:
         from graphiti_core.prompts.models import Message
 
         outer = self
+        eff_emb_url = embed_ollama_url or ollama_url
 
         class _OllamaGraphitiLLM(LLMClient):
             async def _generate_response(
@@ -612,7 +652,7 @@ class ZepGraphitiCompetitor:
                 model: str | None,
             ) -> dict[str, Any]:
                 outer.llm_calls += 1
-                model_name = model or self.model or "qwen3:8b"
+                model_name = model or self.model or extractor_model
                 fmt: Any = (
                     response_model.model_json_schema() if response_model is not None else "json"
                 )
@@ -620,23 +660,22 @@ class ZepGraphitiCompetitor:
                     {"role": "system" if m.role == "system" else "user", "content": m.content}
                     for m in messages
                 ]
-                async with httpx.AsyncClient(timeout=150.0) as hc:
-                    resp = await hc.post(
-                        f"{ollama_url}/api/chat",
-                        json={
-                            "model": model_name,
-                            "stream": False,
-                            "think": False,
-                            "format": fmt,
-                            "options": {
-                                "temperature": 0.0,
-                                "seed": 42,
-                                "num_ctx": 8192,
-                                "num_predict": min(max_tokens or 2048, 2048),
-                            },
-                            "messages": o_msgs,
-                        },
-                    )
+                chat_body: dict[str, Any] = {
+                    "model": model_name,
+                    "stream": False,
+                    "format": fmt,
+                    "options": {
+                        "temperature": 0.0,
+                        "seed": 42,
+                        "num_ctx": num_ctx,
+                        "num_predict": min(max_tokens or 4096, 4096),
+                    },
+                    "messages": o_msgs,
+                }
+                if any(t in model_name.lower() for t in ("qwen3", "qwq", "deepseek-r1")):
+                    chat_body["think"] = False
+                async with httpx.AsyncClient(timeout=180.0) as hc:
+                    resp = await hc.post(f"{ollama_url}/api/chat", json=chat_body)
                     resp.raise_for_status()
                     txt = (resp.json().get("message", {}).get("content") or "").strip()
                 txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL).strip()
@@ -662,7 +701,10 @@ class ZepGraphitiCompetitor:
 
         self.llm_calls = 0
         llm_cfg = LLMConfig(
-            api_key="ollama", model="qwen3:8b", small_model="qwen3:8b", temperature=0.0
+            api_key="ollama",
+            model=extractor_model,
+            small_model=extractor_model,
+            temperature=0.0,
         )
         self.llm_client = _OllamaGraphitiLLM(llm_cfg)
         self.embedder = OpenAIEmbedder(
@@ -670,13 +712,15 @@ class ZepGraphitiCompetitor:
                 api_key="ollama",
                 embedding_model="nomic-embed-text",
                 embedding_dim=768,
-                base_url=f"{ollama_url}/v1",
+                base_url=f"{eff_emb_url}/v1",
             )
         )
         self.driver = Neo4jDriver(neo4j_uri, "neo4j", "platform_secret")
         self.graphiti = Graphiti(
             graph_driver=self.driver,
-            llm_runtime=LLMRuntime(model=LLMTransport(self.llm_client).model("qwen3:8b")),
+            llm_runtime=LLMRuntime(
+                model=LLMTransport(self.llm_client).model(extractor_model)
+            ),
             embedder=self.embedder,
             cross_encoder=_EmbedderCosineReranker(self.embedder),
             max_coroutines=2,
@@ -738,7 +782,7 @@ class ZepGraphitiCompetitor:
                             reference_time=ref_dt,
                             group_id=group_id,
                         ),
-                        timeout=75.0,
+                        timeout=900.0,
                     )
                     stats.stored_items += 1
                 except Exception:
@@ -821,6 +865,9 @@ class MicrosoftMemoraCompetitor:
         persist_dir: Path,
         retrieval_strategy: str = "prompt",
         max_policy_steps: int = 3,
+        embed_ollama_url: str = "",
+        extractor_model: str = "qwen3:8b",
+        num_ctx: int = 12288,
     ) -> None:
         src_dir = memora_repo / "src"
         locomo_app_dir = memora_repo / "app" / "locomo"
@@ -845,6 +892,9 @@ class MicrosoftMemoraCompetitor:
         self._PromptedPolicyRetriever = PromptedPolicyRetriever
         self._ConversationSegmenter = ConversationSegmenter
         self.ollama_url = ollama_url
+        self.embed_ollama_url = embed_ollama_url or ollama_url
+        self.extractor_model = extractor_model
+        self.num_ctx = num_ctx
         self.retrieval_strategy = retrieval_strategy
         self.max_policy_steps = max_policy_steps
         self.persist_dir = persist_dir
@@ -853,7 +903,7 @@ class MicrosoftMemoraCompetitor:
         self.llm_calls = 0
         self._lock = threading.Lock()
         self._emb_cache: dict[str, list[float]] = {}
-        self._http = httpx.Client(timeout=150.0)
+        self._http = httpx.Client(timeout=180.0)
         outer = self
 
         def _ollama_llm_init(llm_self: Any, cfg: Any, token_usage_callback: Any = None) -> None:
@@ -896,17 +946,18 @@ class MicrosoftMemoraCompetitor:
 
             max_toks = 384 if source == "PromptedPolicyRetriever" else 1536
             payload: dict[str, Any] = {
-                "model": "qwen3:8b",
+                "model": outer.extractor_model,
                 "stream": False,
-                "think": False,
                 "options": {
                     "temperature": 0.0,
                     "seed": 42,
-                    "num_ctx": 8192,
+                    "num_ctx": outer.num_ctx,
                     "num_predict": max_toks,
                 },
                 "messages": msgs,
             }
+            if any(t in outer.extractor_model.lower() for t in ("qwen3", "qwq", "deepseek-r1")):
+                payload["think"] = False
             if fmt is not None:
                 payload["format"] = fmt
 
@@ -952,7 +1003,7 @@ class MicrosoftMemoraCompetitor:
                 for b_start in range(0, len(missing), 32):
                     batch = missing[b_start : b_start + 32]
                     resp = outer._http.post(
-                        f"{outer.ollama_url}/api/embed",
+                        f"{outer.embed_ollama_url}/api/embed",
                         json={"model": "nomic-embed-text", "input": batch},
                     )
                     resp.raise_for_status()
@@ -970,12 +1021,12 @@ class MicrosoftMemoraCompetitor:
 
         self.cfg = OmegaConf.create(
             {
-                "llm": {"model": "qwen3:8b", "seed": 42},
+                "llm": {"model": self.extractor_model, "seed": 42},
                 "openai": {
                     "api_type": "openai",
                     "api_key": "ollama",
                     "embedding_model": "nomic-embed-text",
-                    "model": "qwen3:8b",
+                    "model": self.extractor_model,
                 },
                 "memory": {
                     "db_type": "chromadb",
@@ -1014,7 +1065,9 @@ class MicrosoftMemoraCompetitor:
         self._clients: dict[str, Any] = {}
 
     def _get_client(self, user_id: str) -> Any:
-        safe_uid = re.sub(r"[^a-zA-Z0-9_-]", "_", user_id)[:42]
+        safe_uid = re.sub(r"[^a-zA-Z0-9_-]", "_", user_id)[:42].strip("_-") or "u0"
+        if not safe_uid[0].isalnum():
+            safe_uid = f"u{safe_uid}"
         if safe_uid not in self._clients:
             self._clients[safe_uid] = self._MemoraClient(cfg=self.cfg, user_id=safe_uid)
         return self._clients[safe_uid]
@@ -1062,7 +1115,7 @@ class MicrosoftMemoraCompetitor:
                 try:
                     segments = await asyncio.wait_for(
                         asyncio.to_thread(self.segmenter.segment_conversation, messages),
-                        timeout=75.0,
+                        timeout=900.0,
                     )
                 except Exception:
                     segments = [
@@ -1095,7 +1148,7 @@ class MicrosoftMemoraCompetitor:
                 try:
                     await asyncio.wait_for(
                         asyncio.to_thread(mc.add, seg_msgs, "chat", meta),
-                        timeout=90.0,
+                        timeout=900.0,
                     )
                 except Exception:
                     stats.ingest_errors += 1
@@ -1143,7 +1196,7 @@ class MicrosoftMemoraCompetitor:
 
             memories, episodic_entries = await asyncio.wait_for(
                 asyncio.to_thread(_sync_retrieve),
-                timeout=90.0,
+                timeout=240.0,
             )
             dt_ms = (time.perf_counter() - t0) * 1000.0
             lines: list[str] = []
@@ -1214,6 +1267,8 @@ class AcmPostgresCompetitor:
         dual_layer: bool,
         grpo_ctrl: GRPORetrievalController | None = None,
         pg_port: int = 5433,
+        extractor_model: str = "qwen3:8b",
+        num_ctx: int = 12288,
     ) -> None:
         self.embedder = embedder
         self.ollama_url = ollama_url
@@ -1221,6 +1276,8 @@ class AcmPostgresCompetitor:
         self.dual_layer = dual_layer
         self.grpo_ctrl = grpo_ctrl
         self.pg_port = pg_port
+        self.extractor_model = extractor_model
+        self.num_ctx = num_ctx
         self.llm_calls = 0
         self.store: PostgresPgVectorAdapter | None = None
         self.service: CompositeMemoryService | None = None
@@ -1239,11 +1296,11 @@ class AcmPostgresCompetitor:
         self.store = PostgresPgVectorAdapter(dsn=app_dsn, min_pool_size=1, max_pool_size=6)
         raw_fact_fn = (
             build_ollama_json_llm_fn(
-                model="qwen3:8b",
+                model=self.extractor_model,
                 base_url=self.ollama_url,
                 think=False,
-                timeout_sec=150.0,
-                num_ctx=12288,
+                timeout_sec=180.0,
+                num_ctx=self.num_ctx,
                 num_predict=1024,
             )
             if self.dual_layer
@@ -1481,14 +1538,36 @@ async def run_locomo_shootout(
         if getattr(args, "reuse_ingested_tag", "")
         else run_tag
     )
-    mem0_comp = Mem0PgVectorCompetitor(args.ollama_url, f"mem0_loc_{ext_tag}")
-    langmem_comp = LangMemCompetitor(args.ollama_url)
-    graphiti_comp = ZepGraphitiCompetitor(args.ollama_url)
+    eff_emb_url = getattr(args, "embed_ollama_url", "") or args.ollama_url
+    eff_ext_model = getattr(args, "extractor_model", "") or args.answer_model
+    eff_nctx = int(getattr(args, "num_ctx", 12288) or 12288)
+    mem0_comp = Mem0PgVectorCompetitor(
+        args.ollama_url,
+        f"mem0_loc_{ext_tag}",
+        embed_ollama_url=eff_emb_url,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
+    )
+    langmem_comp = LangMemCompetitor(
+        args.ollama_url,
+        embed_ollama_url=eff_emb_url,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
+    )
+    graphiti_comp = ZepGraphitiCompetitor(
+        args.ollama_url,
+        embed_ollama_url=eff_emb_url,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
+    )
     await graphiti_comp.init_indices()
     memora_comp = MicrosoftMemoraCompetitor(
         ollama_url=args.ollama_url,
         memora_repo=Path(args.memora_repo).resolve(),
         persist_dir=out_dir / "memora_chroma_locomo",
+        embed_ollama_url=eff_emb_url,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
     )
 
     acm_zero = AcmPostgresCompetitor(
@@ -1496,6 +1575,8 @@ async def run_locomo_shootout(
         ollama_url=args.ollama_url,
         tenant_id=f"sho_z_{run_tag}",
         dual_layer=False,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
     )
     acm_grpo = AcmPostgresCompetitor(
         embedder=embedder,
@@ -1503,6 +1584,8 @@ async def run_locomo_shootout(
         tenant_id=f"sho_g_{run_tag}",
         dual_layer=True,
         grpo_ctrl=grpo_ctrl,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
     )
     await acm_zero.init()
     await acm_grpo.init()
@@ -1656,6 +1739,7 @@ async def run_locomo_shootout(
 
                 # Phase 1b: Retrieve + Answer all questions for Conversation c_idx with `qwen3:8b` pinned
                 print(f"[LoCoMo conv {c_idx}] Answering {len(q_items)} questions across {len(ALL_ARMS)} arms...", flush=True)
+                ans_sem = asyncio.Semaphore(2)
                 with answers_path.open("a", encoding="utf-8") as af:
                     for q_pos, qi in enumerate(q_items, start=1):
                         qid = qi["qid"]
@@ -1663,6 +1747,7 @@ async def run_locomo_shootout(
                         cat = qi["category"]
                         prompt_tpl = COT_ANSWER_PROMPT + ADVERSARIAL_ABSTENTION_NOTE
 
+                        staged_rets: list[tuple[str, RetrievalOutput]] = []
                         for arm in ALL_ARMS:
                             if (qid, arm) in existing_answers:
                                 continue
@@ -1718,24 +1803,27 @@ async def run_locomo_shootout(
                                 )
                             else:
                                 raise ValueError(f"Unknown arm: {arm}")
+                            staged_rets.append((arm, ret_out))
 
+                        async def _ans_arm(arm_name: str, r_out: RetrievalOutput) -> dict[str, Any]:
                             full_prompt = prompt_tpl.format(
-                                memories=ret_out.context_text or "(No relevant memories retrieved)",
+                                memories=r_out.context_text or "(No relevant memories retrieved)",
                                 question=q_txt,
                             )
-                            raw_ans = await _ollama_chat(
-                                hc,
-                                args.ollama_url,
-                                args.answer_model,
-                                full_prompt,
-                                json_mode=False,
-                                num_ctx=12288,
-                                num_predict=260,
-                            )
+                            async with ans_sem:
+                                raw_ans = await _ollama_chat(
+                                    hc,
+                                    args.ollama_url,
+                                    args.answer_model,
+                                    full_prompt,
+                                    json_mode=False,
+                                    num_ctx=eff_nctx,
+                                    num_predict=260,
+                                )
                             pred = parse_final_answer(raw_ans) if raw_ans else ""
-                            rec = {
+                            return {
                                 "qid": qid,
-                                "arm": arm,
+                                "arm": arm_name,
                                 "category": cat,
                                 "category_name": qi["category_name"],
                                 "question": q_txt,
@@ -1743,15 +1831,21 @@ async def run_locomo_shootout(
                                 "prediction": pred,
                                 "raw_answer": raw_ans,
                                 "answer_error": not bool(pred.strip()),
-                                "retrieve_error": ret_out.error,
-                                "ctx_items": ret_out.item_count,
+                                "retrieve_error": r_out.error,
+                                "ctx_items": r_out.item_count,
                                 "prompt_tokens": max(1, len(full_prompt) // 4),
-                                "retrieval_ms": round(ret_out.retrieval_ms, 3),
-                                "retrieval_llm_calls": ret_out.retrieval_llm_calls,
+                                "retrieval_ms": round(r_out.retrieval_ms, 3),
+                                "retrieval_llm_calls": r_out.retrieval_llm_calls,
                             }
-                            af.write(json.dumps(rec) + "\n")
+
+                        if staged_rets:
+                            ans_recs = await asyncio.gather(
+                                *[_ans_arm(a_n, r_o) for a_n, r_o in staged_rets]
+                            )
+                            for rec in ans_recs:
+                                af.write(json.dumps(rec) + "\n")
+                                existing_answers[(qid, rec["arm"])] = rec
                             af.flush()
-                            existing_answers[(qid, arm)] = rec
                         if q_pos % 20 == 0 or q_pos == len(q_items):
                             print(f"  -> LoCoMo answered {q_pos}/{len(q_items)}", flush=True)
     finally:
@@ -1771,7 +1865,8 @@ async def run_locomo_shootout(
             flush=True,
         )
         await _unload_ollama_model(args.ollama_url, args.answer_model)
-        await _unload_ollama_model(args.ollama_url, "nomic-embed-text")
+        if eff_emb_url == args.ollama_url:
+            await _unload_ollama_model(args.ollama_url, "nomic-embed-text")
         async with httpx.AsyncClient(timeout=180.0) as hc:
             sem = asyncio.Semaphore(2)
             jf_lock = asyncio.Lock()
@@ -1804,7 +1899,7 @@ async def run_locomo_shootout(
                                     args.judge_model,
                                     jp,
                                     json_mode=True,
-                                    num_ctx=4096,
+                                    num_ctx=eff_nctx,
                                     num_predict=180,
                                 )
                             parsed = parse_judge_label(j_raw)
@@ -1876,14 +1971,36 @@ async def run_longmemeval_shootout(
                 )
 
     run_tag = re.sub(r"[^a-zA-Z0-9_]", "_", args.run_name)[:16]
-    mem0_comp = Mem0PgVectorCompetitor(args.ollama_url, f"mem0_lme_{run_tag}")
-    langmem_comp = LangMemCompetitor(args.ollama_url)
-    graphiti_comp = ZepGraphitiCompetitor(args.ollama_url)
+    eff_emb_url = getattr(args, "embed_ollama_url", "") or args.ollama_url
+    eff_ext_model = getattr(args, "extractor_model", "") or args.answer_model
+    eff_nctx = int(getattr(args, "num_ctx", 12288) or 12288)
+    mem0_comp = Mem0PgVectorCompetitor(
+        args.ollama_url,
+        f"mem0_lme_{run_tag}",
+        embed_ollama_url=eff_emb_url,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
+    )
+    langmem_comp = LangMemCompetitor(
+        args.ollama_url,
+        embed_ollama_url=eff_emb_url,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
+    )
+    graphiti_comp = ZepGraphitiCompetitor(
+        args.ollama_url,
+        embed_ollama_url=eff_emb_url,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
+    )
     await graphiti_comp.init_indices()
     memora_comp = MicrosoftMemoraCompetitor(
         ollama_url=args.ollama_url,
         memora_repo=Path(args.memora_repo).resolve(),
         persist_dir=out_dir / "memora_chroma_longmemeval",
+        embed_ollama_url=eff_emb_url,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
     )
 
     acm_zero = AcmPostgresCompetitor(
@@ -1891,6 +2008,8 @@ async def run_longmemeval_shootout(
         ollama_url=args.ollama_url,
         tenant_id=f"lmez_{run_tag}",
         dual_layer=False,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
     )
     acm_grpo = AcmPostgresCompetitor(
         embedder=embedder,
@@ -1898,6 +2017,8 @@ async def run_longmemeval_shootout(
         tenant_id=f"lmeg_{run_tag}",
         dual_layer=True,
         grpo_ctrl=grpo_ctrl,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
     )
     await acm_zero.init()
     await acm_grpo.init()
@@ -2047,7 +2168,7 @@ async def run_longmemeval_shootout(
                             args.answer_model,
                             full_prompt,
                             json_mode=False,
-                            num_ctx=12288,
+                            num_ctx=eff_nctx,
                             num_predict=384,
                         )
                         pred = parse_final_answer(raw_ans) if raw_ans else ""
@@ -2094,7 +2215,8 @@ async def run_longmemeval_shootout(
             flush=True,
         )
         await _unload_ollama_model(args.ollama_url, args.answer_model)
-        await _unload_ollama_model(args.ollama_url, "nomic-embed-text")
+        if eff_emb_url == args.ollama_url:
+            await _unload_ollama_model(args.ollama_url, "nomic-embed-text")
         async with httpx.AsyncClient(timeout=180.0) as hc:
             sem = asyncio.Semaphore(2)
             jf_lock = asyncio.Lock()
@@ -2183,14 +2305,36 @@ async def run_enterprise_scorecard(
 
     print("[Enterprise Suite] Running 6-axis production & adversarial verification...", flush=True)
     tag = uuid.uuid4().hex[:6]
-    mem0_c = Mem0PgVectorCompetitor(args.ollama_url, f"mem0_ent_{tag}")
-    langmem_c = LangMemCompetitor(args.ollama_url)
-    graphiti_c = ZepGraphitiCompetitor(args.ollama_url)
+    eff_emb_url = getattr(args, "embed_ollama_url", "") or args.ollama_url
+    eff_ext_model = getattr(args, "extractor_model", "") or args.answer_model
+    eff_nctx = int(getattr(args, "num_ctx", 12288) or 12288)
+    mem0_c = Mem0PgVectorCompetitor(
+        args.ollama_url,
+        f"mem0_ent_{tag}",
+        embed_ollama_url=eff_emb_url,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
+    )
+    langmem_c = LangMemCompetitor(
+        args.ollama_url,
+        embed_ollama_url=eff_emb_url,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
+    )
+    graphiti_c = ZepGraphitiCompetitor(
+        args.ollama_url,
+        embed_ollama_url=eff_emb_url,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
+    )
     await graphiti_c.init_indices()
     memora_c = MicrosoftMemoraCompetitor(
         ollama_url=args.ollama_url,
         memora_repo=Path(args.memora_repo).resolve(),
         persist_dir=out_dir / f"memora_chroma_ent_{tag}",
+        embed_ollama_url=eff_emb_url,
+        extractor_model=eff_ext_model,
+        num_ctx=eff_nctx,
     )
 
     admin_dsn = "postgresql://platform_admin:platform_secret@127.0.0.1:5433/adk_memory_platform"
@@ -2750,6 +2894,8 @@ async def async_main(args: argparse.Namespace) -> None:
     grpo_ctrl = GRPORetrievalController.load_checkpoint(grpo_path)
 
     memora_repo_path = Path(args.memora_repo).resolve()
+    eff_emb_url = getattr(args, "embed_ollama_url", "") or args.ollama_url
+    eff_ext_model = getattr(args, "extractor_model", "") or args.answer_model
     manifest = {
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "package_versions": {
@@ -2775,9 +2921,11 @@ async def async_main(args: argparse.Namespace) -> None:
             "top_k": args.top_k,
             "max_chars": args.max_chars,
             "max_hydration_tokens": args.max_hydration_tokens,
+            "extractor_model": eff_ext_model,
             "answer_model": args.answer_model,
             "judge_model": args.judge_model,
-            "ollama_url": args.ollama_url,
+            "ollama_url": _redact_lan_url(args.ollama_url),
+            "embed_ollama_url": _redact_lan_url(eff_emb_url),
         },
     }
     manifest_path = out_dir / "manifest.json"
@@ -2791,10 +2939,10 @@ async def async_main(args: argparse.Namespace) -> None:
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     cache_db = REPO_ROOT / "benchmarks" / "results" / "shared_nomic_emb_cache.sqlite"
-    async with httpx.AsyncClient(timeout=120.0) as embed_http:
+    async with httpx.AsyncClient(timeout=180.0) as embed_http:
         embedder = CachedOllamaEmbedder(
             model="nomic-embed-text",
-            base_url=args.ollama_url,
+            base_url=eff_emb_url,
             cache_path=cache_db,
             http=embed_http,
             target_dim=1536,
@@ -2864,9 +3012,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--grpo-checkpoint", default="benchmarks/models/grpo_locomo_c0_c1.pt"
     )
+    p.add_argument("--extractor-model", default="")
     p.add_argument("--answer-model", default="qwen3:8b")
     p.add_argument("--judge-model", default="qwen2.5:14b")
+    p.add_argument("--num-ctx", type=int, default=12288)
     p.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    p.add_argument("--embed-ollama-url", default="")
     p.add_argument(
         "--memora-repo",
         default=os.environ.get("MEMORA_REPO_PATH", "../Memora"),

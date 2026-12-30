@@ -1,0 +1,44 @@
+{
+  "created_at_utc": "2026-12-30T17:27:55.770239+00:00",
+  "package_versions": {
+    "agentic-composite-memory": "1.0.0",
+    "mem0ai": "2.2.1",
+    "langmem": "0.0.30",
+    "graphiti-core": "1.0.1",
+    "chromadb": "1.5.9",
+    "microsoft-memora-git": "dec3f8f2444eace7004fc084abe1be9f3d88270e"
+  },
+  "dataset_sha256": {
+    "Conflict_Resolution_0.parquet": "24d5c3f09ce0ce15625cb9f8a98f44f0d864ca6c94d7b4ad04eb697ca3a5ff45",
+    "grpo_checkpoint": "43081d98d085958150c840cf8cc0320a63b80e1006b2ec850b0d7b83cd9ce483"
+  },
+  "source_sha256": {
+    "src/agentic_memory_sdk/harmonic.py": "75488515d04f7eed96c2caa14683e73dce069a4694f0f810315b32699ea46339",
+    "src/agentic_memory_sdk/grpo_policy.py": "ecd085d3a621a9ac05cab0203a45ea44603db0211b89e3d0c645276ade74245a",
+    "src/agentic_memory_sdk/service.py": "f16957c5ca5d061c529b4b44954f99b6f1cf618cf0a1fc70c2bed53fea3a53a3",
+    "src/agentic_memory_sdk/service_maintenance.py": "9a23839d99ca666a08e78c95d9a7f24c16a2ae28f5313aa5f8739ebd32bb80c7",
+    "src/agentic_memory_sdk/service_governance.py": "0e68f3e3fac3558470df35ecb5390891d784e714dd2bc1fe03bb39f74fc740d9",
+    "src/agentic_memory_sdk/service_sessions.py": "00688b75659eb3ba2d56302953990109186a155eaabbdadb50db79faf80664fb",
+    "src/agentic_memory_sdk/governance.py": "44bc9e6758ecb3ba854c1a71bea7114b76b64c783c9bb3ec7915e2ef413b7b56",
+    "src/agentic_memory_sdk/llm_extractors.py": "61548e3f7b4f2fab43f239245da177ca17a8fe64258804642c97633d63dc6cbe",
+    "src/agentic_memory_sdk/semantic_cache.py": "d8faa999530b9cacf779c2c534b6a59838f5d9055c133e9c5b6c1a9026f1cb07",
+    "src/agentic_memory_sdk/adapters/postgres_pgvector.py": "d60289743a192beca1bb3819e559799d44ae77a71b3145c198052db5195f00a6",
+    "benchmarks/competitor_shootout.py": "d7eded96602c36ba32d89a941fbbfc92d885637f373688c84ddad35112cfb58b",
+    "benchmarks/conflict_resolution_fama.py": "9f5221a7b78249e2bb285f0b2f76cc21206b8bccb300f331a052238dea1b3af5",
+    "benchmarks/stats.py": "dc29b651c50445fd104bb10196ad5402094dc6b9e9b0941d8f3a68c6383b7bde"
+  },
+  "config": {
+    "scale": "6k",
+    "facts_per_session": 25,
+    "sh_questions": 25,
+    "mh_questions": 13,
+    "top_k": 15,
+    "max_chars": 12800,
+    "max_hydration_tokens": "auto",
+    "extractor_model": "qwen3.8:27b",
+    "answer_model": "qwen3.8:27b",
+    "judge_model": "gemma3:27b",
+    "ollama_url": "http://<lan-ollama-host>:11434",
+    "embed_ollama_url": "http://127.0.0.1:11434"
+  }
+}

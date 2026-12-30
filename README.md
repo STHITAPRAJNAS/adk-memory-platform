@@ -8,7 +8,7 @@ A lightweight-first, **Dual-Fidelity Conversational & Composite Memory SDK** for
 
 > **Core Center of Gravity — Why Teams Adopt `agentic-composite-memory` (`v1.0.0` Production/Stable):**
 > 1. **Dual-Fidelity Retrieval + Zero-Query-LLM GRPO Policy (`harmonic*.py`, `grpo_policy.py`):** Indexes verbatim conversational segments alongside atomic cue-anchored facts, resolves 2–3 hop chronological bridges and adaptive parent-segment hydration (`max_hydration_tokens="auto"`) with **`0` query-time LLM calls** (`16×–18×` faster retrieval than prompted-LLM memory policies), supports additive `preset` modes (`fast`, `balanced`, `deep_multihop`), and bounds prompt tokens via submodular selection.
-> 2. **Fail-Closed 12-Table Multi-Tenant Durability, OIDC/JWKS & Multi-Pod Session CAS (`postgres_pgvector.py`, `security.py`):** Enforces database-kernel PostgreSQL Row-Level Security (`NOBYPASSRLS`, `FORCE ROW LEVEL SECURITY`) across all 12 data-plane, control-plane, and outbox tables, fenced multi-pod outbox leases + DLQ replay (`POST /v1/outbox/replay-dlq`), OIDC/JWKS `RS256`/`ES256` + hashed API keys + 27-tool MCP RBAC, Luhn-aware DLP + cascading GDPR tombstones, and 50-pod linearizable session CAS (`409` `StaleSessionRevisionError`) across Google ADK, LangGraph, and remote HTTP pods.
+> 2. **Fail-Closed 17-Table Multi-Tenant Durability, OIDC/JWKS & Multi-Pod Session CAS (`postgres_pgvector.py`, `security.py`):** Enforces database-kernel PostgreSQL Row-Level Security (`NOBYPASSRLS`, `FORCE ROW LEVEL SECURITY`) across all tenant-scoped data-plane, control-plane, session, and outbox tables (17 PostgreSQL tables documented column-by-column in [`docs/data_dictionary_and_schema_reference.md`](./docs/data_dictionary_and_schema_reference.md)), fenced multi-pod outbox leases + DLQ replay (`POST /v1/outbox/replay-dlq`), OIDC/JWKS `RS256`/`ES256` + hashed API keys + 27-tool MCP RBAC, Luhn-aware DLP + cascading GDPR tombstones, and 50-pod linearizable session CAS (`409` `StaleSessionRevisionError`) across Google ADK, LangGraph, and remote HTTP pods.
 > 3. **Pluggable `ADAPTER_REGISTRY` & Opt-In Modular Layers (`adapter_registry.py`, `deploy/kubernetes/`):** Base install is **only `pydantic` + `httpx`** (`Typing :: Typed` / PEP 561 `py.typed`). Extend any database, OIDC/SPIFFE auth verifier, cloud DB IAM provider, or DLP scrubber via `ADAPTER_REGISTRY` / Python `entry_points`, and deploy centrally with the bundled non-root `--read-only` `Dockerfile` and Kubernetes (`HPA` / `PDB` / `NetworkPolicy` / pre-upgrade migration `Job`) manifests.
 
 ---
@@ -24,8 +24,10 @@ A lightweight-first, **Dual-Fidelity Conversational & Composite Memory SDK** for
 - **[FastAPI REST, MCP Protocol (`2026-07-28` / `2025-11-25`) & CLI Reference](./docs/api_and_mcp_reference.md)**
 - **[Local Setup, Docker Stack & PyPI Testing Guide](./docs/local_setup_and_testing.md)**
 - **[Open-Source Competitor Benchmark: `agentic-composite-memory` vs. Microsoft Memora vs. Zep Graphiti vs. Mem0 vs. LangMem](./docs/benchmarks_competitors.md)**
+- **[Enterprise Platform-as-a-Service & Multi-ADK-Agent Cross-Agent Memory Benchmark (HTTP Service + 5 ADK Agent Apps + 20-Probe Zero-Leakage Audit)](./docs/benchmarks_multi_agent_platform.md)**
 - **[LoCoMo Public Benchmark: Flat RAG vs. Dual-Fidelity RRF vs. Iterative & PyTorch GRPO Policy](./docs/benchmarks_locomo.md)**
 - **[LongMemEval-S Unmodified Public Benchmark (~122K-Token Multi-Session Haystacks)](./docs/benchmarks_longmemeval.md)**
+- **[Enterprise Data Dictionary & Multi-Store Schema Reference (All 17 PostgreSQL Tables, Columns, JSONB Sub-Schemas, Neo4j/Neptune, OpenSearch & Redis)](./docs/data_dictionary_and_schema_reference.md)**
 - **[PostgreSQL RLS + `pgvector` HNSW Partitioned DDL & Versioned Migrations](./docs/sql/README.md)** ([`src/agentic_memory_sdk/sql/migrations/`](./src/agentic_memory_sdk/sql/migrations/))
 
 ---

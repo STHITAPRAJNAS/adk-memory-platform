@@ -1,0 +1,31 @@
+{
+  "dataset": {
+    "name": "longmemeval_s_cleaned.json",
+    "sha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442"
+  },
+  "source_sha256": {
+    "src/agentic_memory_sdk/harmonic.py": "75488515d04f7eed96c2caa14683e73dce069a4694f0f810315b32699ea46339",
+    "src/agentic_memory_sdk/grpo_policy.py": "ecd085d3a621a9ac05cab0203a45ea44603db0211b89e3d0c645276ade74245a",
+    "src/agentic_memory_sdk/service.py": "f16957c5ca5d061c529b4b44954f99b6f1cf618cf0a1fc70c2bed53fea3a53a3",
+    "src/agentic_memory_sdk/governance.py": "44bc9e6758ecb3ba854c1a71bea7114b76b64c783c9bb3ec7915e2ef413b7b56",
+    "src/agentic_memory_sdk/adapters/in_memory.py": "9c102baeb08141e3532b0d645a3505db4ddaee38b1db6c685d2d9e6975cafd15",
+    "src/agentic_memory_sdk/adapters/postgres_pgvector.py": "d60289743a192beca1bb3819e559799d44ae77a71b3145c198052db5195f00a6",
+    "benchmarks/longmemeval_ablation.py": "e17108e58ed6640f7a8b79796ed3044db784906a04525e0036846fdae26997aa",
+    "benchmarks/stats.py": "dc29b651c50445fd104bb10196ad5402094dc6b9e9b0941d8f3a68c6383b7bde"
+  },
+  "config": {
+    "backend": "postgres",
+    "embedding_model": "nomic-embed-text",
+    "answer_model": "qwen3.8:27b",
+    "judge_model": "gemma3:27b",
+    "top_k": 10,
+    "policy_max_steps": 3,
+    "segment_topically": false,
+    "max_hydration_tokens": 950,
+    "stratified_sample": 70,
+    "seed": 42,
+    "num_ctx": 32768,
+    "grpo_checkpoint": "benchmarks/models/grpo_locomo_c0_c1.pt",
+    "grpo_checkpoint_sha256": "43081d98d085958150c840cf8cc0320a63b80e1006b2ec850b0d7b83cd9ce483"
+  }
+}

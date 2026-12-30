@@ -613,7 +613,7 @@ async def run_lme_judging(
                             args.ollama_url,
                             args.judge_model,
                             prompt,
-                            num_ctx=4096,
+                            num_ctx=args.num_ctx,
                             num_predict=64,
                             json_mode=j_mode,
                         )
@@ -889,7 +889,7 @@ async def main_async(args: argparse.Namespace) -> None:
     async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as http:
         embedder = CachedOllamaEmbedder(
             args.embed_model,
-            args.ollama_url,
+            args.embed_ollama_url or args.ollama_url,
             cache_path,
             http,
             target_dim=1536 if args.backend == "postgres" else None,
@@ -992,6 +992,7 @@ def main() -> None:
         default="postgresql://platform_admin:platform_secret@127.0.0.1:5433/adk_memory_platform",
     )
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    parser.add_argument("--embed-ollama-url", default="")
     parser.add_argument("--embed-model", default="nomic-embed-text")
     parser.add_argument("--answer-model", default="qwen3:8b")
     parser.add_argument("--judge-model", default="qwen2.5:14b")

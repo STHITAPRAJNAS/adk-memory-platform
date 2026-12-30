@@ -1,0 +1,552 @@
+{
+  "manifest": {
+    "created_at_utc": "2026-12-30T17:43:16.450621+00:00",
+    "package_versions": {
+      "agentic-composite-memory": "1.0.0",
+      "mem0ai": "2.2.1",
+      "langmem": "0.0.30",
+      "graphiti-core": "1.0.1",
+      "chromadb": "1.5.9",
+      "microsoft-memora-git": "dec3f8f2444eace7004fc084abe1be9f3d88270e"
+    },
+    "dataset_sha256": {
+      "Conflict_Resolution_0.parquet": "24d5c3f09ce0ce15625cb9f8a98f44f0d864ca6c94d7b4ad04eb697ca3a5ff45",
+      "grpo_checkpoint": "43081d98d085958150c840cf8cc0320a63b80e1006b2ec850b0d7b83cd9ce483"
+    },
+    "source_sha256": {
+      "src/agentic_memory_sdk/harmonic.py": "75488515d04f7eed96c2caa14683e73dce069a4694f0f810315b32699ea46339",
+      "src/agentic_memory_sdk/grpo_policy.py": "ecd085d3a621a9ac05cab0203a45ea44603db0211b89e3d0c645276ade74245a",
+      "src/agentic_memory_sdk/service.py": "f16957c5ca5d061c529b4b44954f99b6f1cf618cf0a1fc70c2bed53fea3a53a3",
+      "src/agentic_memory_sdk/service_maintenance.py": "9a23839d99ca666a08e78c95d9a7f24c16a2ae28f5313aa5f8739ebd32bb80c7",
+      "src/agentic_memory_sdk/service_governance.py": "0e68f3e3fac3558470df35ecb5390891d784e714dd2bc1fe03bb39f74fc740d9",
+      "src/agentic_memory_sdk/service_sessions.py": "00688b75659eb3ba2d56302953990109186a155eaabbdadb50db79faf80664fb",
+      "src/agentic_memory_sdk/governance.py": "44bc9e6758ecb3ba854c1a71bea7114b76b64c783c9bb3ec7915e2ef413b7b56",
+      "src/agentic_memory_sdk/llm_extractors.py": "61548e3f7b4f2fab43f239245da177ca17a8fe64258804642c97633d63dc6cbe",
+      "src/agentic_memory_sdk/semantic_cache.py": "d8faa999530b9cacf779c2c534b6a59838f5d9055c133e9c5b6c1a9026f1cb07",
+      "src/agentic_memory_sdk/adapters/postgres_pgvector.py": "d60289743a192beca1bb3819e559799d44ae77a71b3145c198052db5195f00a6",
+      "benchmarks/competitor_shootout.py": "d7eded96602c36ba32d89a941fbbfc92d885637f373688c84ddad35112cfb58b",
+      "benchmarks/conflict_resolution_fama.py": "9f5221a7b78249e2bb285f0b2f76cc21206b8bccb300f331a052238dea1b3af5",
+      "benchmarks/stats.py": "dc29b651c50445fd104bb10196ad5402094dc6b9e9b0941d8f3a68c6383b7bde"
+    },
+    "config": {
+      "scale": "6k",
+      "facts_per_session": 25,
+      "sh_questions": 25,
+      "mh_questions": 13,
+      "top_k": 15,
+      "max_chars": 12800,
+      "max_hydration_tokens": "auto",
+      "extractor_model": "qwen3.8:27b",
+      "answer_model": "qwen3.8:27b",
+      "judge_model": "gemma3:27b",
+      "ollama_url": "http://<lan-ollama-host>:11434",
+      "embed_ollama_url": "http://127.0.0.1:11434"
+    }
+  },
+  "conflict_fama": {
+    "stream_facts": 455,
+    "stream_sessions": 19,
+    "paired_questions_all": 38,
+    "paired_questions_overwritten": 17,
+    "overall": {
+      "flat_rag": {
+        "label": "Naive Flat Vector RAG",
+        "n_all": 38,
+        "judge_wins": 30,
+        "judge_accuracy": 0.7895,
+        "wilson_95_ci": [
+          0.6365,
+          0.8893
+        ],
+        "substring_accuracy": 0.8158,
+        "token_f1": 0.79,
+        "n_overwritten": 17,
+        "overwritten_judge_accuracy": 0.9412,
+        "fama_wins": 16,
+        "fama_score": 0.9412,
+        "fama_wilson_95_ci": [
+          0.7302,
+          0.9895
+        ],
+        "answer_stale_leakage_rate": 0.0588,
+        "context_stale_presence_rate": 1.0,
+        "context_current_recall_rate": 1.0,
+        "mean_prompt_tokens": 518.9,
+        "mean_retrieval_ms": 70.58,
+        "mean_retrieval_llm_calls": 0.0,
+        "ingest_total_sec": 0.05,
+        "ingest_llm_calls": 0,
+        "ingest_stored_items": 455,
+        "ingest_errors": 0
+      },
+      "mem0_v2": {
+        "label": "Mem0 v2 (`mem0ai` + PG `pgvector`)",
+        "n_all": 38,
+        "judge_wins": 30,
+        "judge_accuracy": 0.7895,
+        "wilson_95_ci": [
+          0.6365,
+          0.8893
+        ],
+        "substring_accuracy": 0.8158,
+        "token_f1": 0.7816,
+        "n_overwritten": 17,
+        "overwritten_judge_accuracy": 1.0,
+        "fama_wins": 17,
+        "fama_score": 1.0,
+        "fama_wilson_95_ci": [
+          0.8157,
+          1.0
+        ],
+        "answer_stale_leakage_rate": 0.0,
+        "context_stale_presence_rate": 1.0,
+        "context_current_recall_rate": 1.0,
+        "mean_prompt_tokens": 527.3,
+        "mean_retrieval_ms": 279.84,
+        "mean_retrieval_llm_calls": 0.0,
+        "ingest_total_sec": 1585.18,
+        "ingest_llm_calls": 19,
+        "ingest_stored_items": 453,
+        "ingest_errors": 0
+      },
+      "langmem": {
+        "label": "LangMem (`langmem` + LangGraph `BaseStore`)",
+        "n_all": 38,
+        "judge_wins": 3,
+        "judge_accuracy": 0.0789,
+        "wilson_95_ci": [
+          0.0272,
+          0.208
+        ],
+        "substring_accuracy": 0.0526,
+        "token_f1": 0.0702,
+        "n_overwritten": 17,
+        "overwritten_judge_accuracy": 0.0,
+        "fama_wins": 0,
+        "fama_score": 0.0,
+        "fama_wilson_95_ci": [
+          0.0,
+          0.1843
+        ],
+        "answer_stale_leakage_rate": 0.5294,
+        "context_stale_presence_rate": 0.3529,
+        "context_current_recall_rate": 0.0588,
+        "mean_prompt_tokens": 737.4,
+        "mean_retrieval_ms": 41.75,
+        "mean_retrieval_llm_calls": 0.0,
+        "ingest_total_sec": 1101.6,
+        "ingest_llm_calls": 19,
+        "ingest_stored_items": 1,
+        "ingest_errors": 0
+      },
+      "zep_graphiti": {
+        "label": "Zep Graphiti (`graphiti-core` + Neo4j 5)",
+        "n_all": 38,
+        "judge_wins": 30,
+        "judge_accuracy": 0.7895,
+        "wilson_95_ci": [
+          0.6365,
+          0.8893
+        ],
+        "substring_accuracy": 0.7895,
+        "token_f1": 0.7895,
+        "n_overwritten": 17,
+        "overwritten_judge_accuracy": 0.9412,
+        "fama_wins": 16,
+        "fama_score": 0.9412,
+        "fama_wilson_95_ci": [
+          0.7302,
+          0.9895
+        ],
+        "answer_stale_leakage_rate": 0.0588,
+        "context_stale_presence_rate": 1.0,
+        "context_current_recall_rate": 1.0,
+        "mean_prompt_tokens": 1753.2,
+        "mean_retrieval_ms": 122.6,
+        "mean_retrieval_llm_calls": 0.0,
+        "ingest_total_sec": 10383.37,
+        "ingest_llm_calls": 489,
+        "ingest_stored_items": 19,
+        "ingest_errors": 0
+      },
+      "microsoft_memora": {
+        "label": "Microsoft Memora (`microsoft/Memora` Prompted Policy)",
+        "n_all": 38,
+        "judge_wins": 16,
+        "judge_accuracy": 0.4211,
+        "wilson_95_ci": [
+          0.2785,
+          0.5781
+        ],
+        "substring_accuracy": 0.4211,
+        "token_f1": 0.3954,
+        "n_overwritten": 17,
+        "overwritten_judge_accuracy": 0.4118,
+        "fama_wins": 6,
+        "fama_score": 0.3529,
+        "fama_wilson_95_ci": [
+          0.1731,
+          0.587
+        ],
+        "answer_stale_leakage_rate": 0.4118,
+        "context_stale_presence_rate": 0.7059,
+        "context_current_recall_rate": 0.6471,
+        "mean_prompt_tokens": 2432.8,
+        "mean_retrieval_ms": 47748.91,
+        "mean_retrieval_llm_calls": 1.658,
+        "ingest_total_sec": 2741.19,
+        "ingest_llm_calls": 135,
+        "ingest_stored_items": 716,
+        "ingest_errors": 9
+      },
+      "acm_zero_llm": {
+        "label": "`agentic-composite-memory` (Zero-LLM Iterative)",
+        "n_all": 38,
+        "judge_wins": 34,
+        "judge_accuracy": 0.8947,
+        "wilson_95_ci": [
+          0.7587,
+          0.9583
+        ],
+        "substring_accuracy": 0.8947,
+        "token_f1": 0.8947,
+        "n_overwritten": 17,
+        "overwritten_judge_accuracy": 1.0,
+        "fama_wins": 17,
+        "fama_score": 1.0,
+        "fama_wilson_95_ci": [
+          0.8157,
+          1.0
+        ],
+        "answer_stale_leakage_rate": 0.0,
+        "context_stale_presence_rate": 1.0,
+        "context_current_recall_rate": 1.0,
+        "mean_prompt_tokens": 916.3,
+        "mean_retrieval_ms": 389.11,
+        "mean_retrieval_llm_calls": 0.0,
+        "ingest_total_sec": 3.51,
+        "ingest_llm_calls": 0,
+        "ingest_stored_items": 455,
+        "ingest_errors": 0
+      },
+      "acm_grpo_dual": {
+        "label": "`agentic-composite-memory` (Dual-Layer + PyTorch GRPO)",
+        "n_all": 38,
+        "judge_wins": 34,
+        "judge_accuracy": 0.8947,
+        "wilson_95_ci": [
+          0.7587,
+          0.9583
+        ],
+        "substring_accuracy": 0.8947,
+        "token_f1": 0.8947,
+        "n_overwritten": 17,
+        "overwritten_judge_accuracy": 1.0,
+        "fama_wins": 17,
+        "fama_score": 1.0,
+        "fama_wilson_95_ci": [
+          0.8157,
+          1.0
+        ],
+        "answer_stale_leakage_rate": 0.0,
+        "context_stale_presence_rate": 1.0,
+        "context_current_recall_rate": 1.0,
+        "mean_prompt_tokens": 1078.1,
+        "mean_retrieval_ms": 827.15,
+        "mean_retrieval_llm_calls": 0.0,
+        "ingest_total_sec": 2105.05,
+        "ingest_llm_calls": 210,
+        "ingest_stored_items": 1115,
+        "ingest_errors": 0
+      }
+    },
+    "by_bucket": {
+      "mh_compositional_conflict": {
+        "flat_rag": {
+          "n": 13,
+          "judge_accuracy": 0.4615,
+          "substring_accuracy": 0.4615,
+          "token_f1": 0.4615
+        },
+        "mem0_v2": {
+          "n": 13,
+          "judge_accuracy": 0.3846,
+          "substring_accuracy": 0.4615,
+          "token_f1": 0.3871
+        },
+        "langmem": {
+          "n": 13,
+          "judge_accuracy": 0.0,
+          "substring_accuracy": 0.0,
+          "token_f1": 0.0
+        },
+        "zep_graphiti": {
+          "n": 13,
+          "judge_accuracy": 0.4615,
+          "substring_accuracy": 0.4615,
+          "token_f1": 0.4615
+        },
+        "microsoft_memora": {
+          "n": 13,
+          "judge_accuracy": 0.2308,
+          "substring_accuracy": 0.2308,
+          "token_f1": 0.2308
+        },
+        "acm_zero_llm": {
+          "n": 13,
+          "judge_accuracy": 0.6923,
+          "substring_accuracy": 0.6923,
+          "token_f1": 0.6923
+        },
+        "acm_grpo_dual": {
+          "n": 13,
+          "judge_accuracy": 0.6923,
+          "substring_accuracy": 0.6923,
+          "token_f1": 0.6923
+        }
+      },
+      "sh_conflict_update": {
+        "flat_rag": {
+          "n": 17,
+          "judge_accuracy": 0.9412,
+          "substring_accuracy": 1.0,
+          "token_f1": 0.9423
+        },
+        "mem0_v2": {
+          "n": 17,
+          "judge_accuracy": 1.0,
+          "substring_accuracy": 1.0,
+          "token_f1": 1.0
+        },
+        "langmem": {
+          "n": 17,
+          "judge_accuracy": 0.0,
+          "substring_accuracy": 0.0,
+          "token_f1": 0.0
+        },
+        "zep_graphiti": {
+          "n": 17,
+          "judge_accuracy": 0.9412,
+          "substring_accuracy": 0.9412,
+          "token_f1": 0.9412
+        },
+        "microsoft_memora": {
+          "n": 17,
+          "judge_accuracy": 0.4118,
+          "substring_accuracy": 0.4118,
+          "token_f1": 0.3544
+        },
+        "acm_zero_llm": {
+          "n": 17,
+          "judge_accuracy": 1.0,
+          "substring_accuracy": 1.0,
+          "token_f1": 1.0
+        },
+        "acm_grpo_dual": {
+          "n": 17,
+          "judge_accuracy": 1.0,
+          "substring_accuracy": 1.0,
+          "token_f1": 1.0
+        }
+      },
+      "sh_retention_control": {
+        "flat_rag": {
+          "n": 8,
+          "judge_accuracy": 1.0,
+          "substring_accuracy": 1.0,
+          "token_f1": 1.0
+        },
+        "mem0_v2": {
+          "n": 8,
+          "judge_accuracy": 1.0,
+          "substring_accuracy": 1.0,
+          "token_f1": 0.9583
+        },
+        "langmem": {
+          "n": 8,
+          "judge_accuracy": 0.375,
+          "substring_accuracy": 0.25,
+          "token_f1": 0.3333
+        },
+        "zep_graphiti": {
+          "n": 8,
+          "judge_accuracy": 1.0,
+          "substring_accuracy": 1.0,
+          "token_f1": 1.0
+        },
+        "microsoft_memora": {
+          "n": 8,
+          "judge_accuracy": 0.75,
+          "substring_accuracy": 0.75,
+          "token_f1": 0.75
+        },
+        "acm_zero_llm": {
+          "n": 8,
+          "judge_accuracy": 1.0,
+          "substring_accuracy": 1.0,
+          "token_f1": 1.0
+        },
+        "acm_grpo_dual": {
+          "n": 8,
+          "judge_accuracy": 1.0,
+          "substring_accuracy": 1.0,
+          "token_f1": 1.0
+        }
+      }
+    },
+    "paired_mcnemar_overall": {
+      "acm_zero_llm_vs_flat_rag": {
+        "delta_pp": 10.52,
+        "acm_only_wins": 6,
+        "competitor_only_wins": 2,
+        "mcnemar_p": 0.289062
+      },
+      "acm_zero_llm_vs_mem0_v2": {
+        "delta_pp": 10.52,
+        "acm_only_wins": 5,
+        "competitor_only_wins": 1,
+        "mcnemar_p": 0.21875
+      },
+      "acm_zero_llm_vs_langmem": {
+        "delta_pp": 81.58,
+        "acm_only_wins": 31,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 0.0
+      },
+      "acm_zero_llm_vs_zep_graphiti": {
+        "delta_pp": 10.52,
+        "acm_only_wins": 6,
+        "competitor_only_wins": 2,
+        "mcnemar_p": 0.289062
+      },
+      "acm_zero_llm_vs_microsoft_memora": {
+        "delta_pp": 47.36,
+        "acm_only_wins": 18,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 8e-06
+      },
+      "acm_zero_llm_vs_acm_grpo_dual": {
+        "delta_pp": 0.0,
+        "acm_only_wins": 2,
+        "competitor_only_wins": 2,
+        "mcnemar_p": 1.0
+      },
+      "acm_grpo_dual_vs_flat_rag": {
+        "delta_pp": 10.52,
+        "acm_only_wins": 4,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 0.125
+      },
+      "acm_grpo_dual_vs_mem0_v2": {
+        "delta_pp": 10.52,
+        "acm_only_wins": 4,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 0.125
+      },
+      "acm_grpo_dual_vs_langmem": {
+        "delta_pp": 81.58,
+        "acm_only_wins": 31,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 0.0
+      },
+      "acm_grpo_dual_vs_zep_graphiti": {
+        "delta_pp": 10.52,
+        "acm_only_wins": 5,
+        "competitor_only_wins": 1,
+        "mcnemar_p": 0.21875
+      },
+      "acm_grpo_dual_vs_microsoft_memora": {
+        "delta_pp": 47.36,
+        "acm_only_wins": 18,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 8e-06
+      },
+      "acm_grpo_dual_vs_acm_zero_llm": {
+        "delta_pp": 0.0,
+        "acm_only_wins": 2,
+        "competitor_only_wins": 2,
+        "mcnemar_p": 1.0
+      }
+    },
+    "paired_mcnemar_fama": {
+      "acm_zero_llm_vs_flat_rag": {
+        "delta_fama_pp": 5.88,
+        "acm_only_wins": 1,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 1.0
+      },
+      "acm_zero_llm_vs_mem0_v2": {
+        "delta_fama_pp": 0.0,
+        "acm_only_wins": 0,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 1.0
+      },
+      "acm_zero_llm_vs_langmem": {
+        "delta_fama_pp": 100.0,
+        "acm_only_wins": 17,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 1.5e-05
+      },
+      "acm_zero_llm_vs_zep_graphiti": {
+        "delta_fama_pp": 5.88,
+        "acm_only_wins": 1,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 1.0
+      },
+      "acm_zero_llm_vs_microsoft_memora": {
+        "delta_fama_pp": 64.71,
+        "acm_only_wins": 11,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 0.000977
+      },
+      "acm_zero_llm_vs_acm_grpo_dual": {
+        "delta_fama_pp": 0.0,
+        "acm_only_wins": 0,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 1.0
+      },
+      "acm_grpo_dual_vs_flat_rag": {
+        "delta_fama_pp": 5.88,
+        "acm_only_wins": 1,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 1.0
+      },
+      "acm_grpo_dual_vs_mem0_v2": {
+        "delta_fama_pp": 0.0,
+        "acm_only_wins": 0,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 1.0
+      },
+      "acm_grpo_dual_vs_langmem": {
+        "delta_fama_pp": 100.0,
+        "acm_only_wins": 17,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 1.5e-05
+      },
+      "acm_grpo_dual_vs_zep_graphiti": {
+        "delta_fama_pp": 5.88,
+        "acm_only_wins": 1,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 1.0
+      },
+      "acm_grpo_dual_vs_microsoft_memora": {
+        "delta_fama_pp": 64.71,
+        "acm_only_wins": 11,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 0.000977
+      },
+      "acm_grpo_dual_vs_acm_zero_llm": {
+        "delta_fama_pp": 0.0,
+        "acm_only_wins": 0,
+        "competitor_only_wins": 0,
+        "mcnemar_p": 1.0
+      }
+    },
+    "semantic_cache_invalidation_check": {
+      "hit_before_mutation": true,
+      "stale_evicted_on_fact_update": true,
+      "stale_hit_after_mutation": false,
+      "passed": true
+    }
+  }
+}

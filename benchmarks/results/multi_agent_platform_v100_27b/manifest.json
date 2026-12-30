@@ -1,0 +1,26 @@
+{
+  "created_at_utc": "2026-12-30T05:13:00.757167+00:00",
+  "package_version": "1.0.0",
+  "source_sha256": {
+    "src/agentic_memory_sdk/service.py": "f16957c5ca5d061c529b4b44954f99b6f1cf618cf0a1fc70c2bed53fea3a53a3",
+    "src/agentic_memory_sdk/service_governance.py": "0e68f3e3fac3558470df35ecb5390891d784e714dd2bc1fe03bb39f74fc740d9",
+    "src/agentic_memory_sdk/service_sessions.py": "00688b75659eb3ba2d56302953990109186a155eaabbdadb50db79faf80664fb",
+    "src/agentic_memory_sdk/adk_integration.py": "4969b23a724b52bf483b5b6978392e6b52d8a008559c1522f93ac3a7e853b3e9",
+    "src/agentic_memory_sdk/security.py": "092e81d1445e6a6368d83ecc52119779c60225d342a866951c90464cab740045",
+    "src/agentic_memory_sdk/server/api.py": "33b36337a12e417c7876ab28c5a0963a711f96f615a3523427d1f823428c7913",
+    "src/agentic_memory_sdk/adapters/postgres_pgvector.py": "d60289743a192beca1bb3819e559799d44ae77a71b3145c198052db5195f00a6",
+    "src/agentic_memory_sdk/adapters/neo4j_cypher.py": "1388f45b14cedd826a8de083b8fe977602a2afe6c612079074cb72d13aad8df1",
+    "src/agentic_memory_sdk/adapters/redis_playbook.py": "50f32578a60808085a251e9e231aaa284234dee285e1203f0b9cd4d720dcfd3d",
+    "benchmarks/multi_agent_platform_benchmark.py": "1091924b3ccd488c9e2c39f6e444b4f8ff7993e1c3691197a9f532a2cca88348",
+    "benchmarks/stats.py": "dc29b651c50445fd104bb10196ad5402094dc6b9e9b0941d8f3a68c6383b7bde"
+  },
+  "config": {
+    "answer_model": "qwen3.8:27b",
+    "judge_model": "gemma3:27b",
+    "embed_model": "nomic-embed-text",
+    "num_ctx": 32768,
+    "ollama_url": "http://<lan-ollama-host>:11434",
+    "embed_ollama_url": "http://127.0.0.1:11434",
+    "topology": "FastAPI HTTP Platform Service + Docker Postgres 16 NOBYPASSRLS + Neo4j 5 + Redis 7 + 5 Remote ADK Agent Apps (RS256 OIDC + SHA-256 API Keys)"
+  }
+}

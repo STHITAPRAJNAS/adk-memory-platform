@@ -265,6 +265,7 @@ def build_manifest(args: argparse.Namespace, dataset_path: Path) -> dict[str, An
             "start_conversation": args.start_conversation,
             "limit_conversations": args.limit_conversations,
             "limit_questions": args.limit_questions,
+            "stratified_per_category": args.stratified_per_category,
             "audit_sample_size": args.audit_sample_size,
             "temperature": 0.0,
             "seed": 42,
@@ -422,14 +423,21 @@ async def ollama_chat(
     prompt: str,
     *,
     num_ctx: int,
+    num_predict: int | None = None,
     json_mode: bool = False,
     think: bool = False,
 ) -> tuple[str, int]:
+    eff_predict = num_predict if num_predict is not None else (1024 if json_mode else 512)
     payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "stream": False,
-        "options": {"temperature": 0.0, "seed": 42, "num_ctx": num_ctx},
+        "options": {
+            "temperature": 0.0,
+            "seed": 42,
+            "num_ctx": num_ctx,
+            "num_predict": eff_predict,
+        },
     }
     if think or any(tag in model.lower() for tag in ("qwen3", "qwq", "deepseek-r1")):
         payload["think"] = bool(think)
@@ -795,14 +803,27 @@ async def run_retrieval(
             return items_out
 
         qa_items = sample["qa"]
-        if args.limit_questions:
-            qa_items = qa_items[: args.limit_questions]
-
         eval_pairs = [
             (q_idx, qa)
             for q_idx, qa in enumerate(qa_items)
             if int(qa.get("category", 0)) != 5 or args.include_adversarial
         ]
+        if args.stratified_per_category > 0:
+            by_cat_pairs: dict[int, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+            for pair in eval_pairs:
+                by_cat_pairs[int(pair[1].get("category", 0))].append(pair)
+            rng_conv = random.Random(42 + conv_idx)
+            strat_pairs: list[tuple[int, dict[str, Any]]] = []
+            for cat_k in sorted(by_cat_pairs.keys()):
+                bucket = list(by_cat_pairs[cat_k])
+                rng_conv.shuffle(bucket)
+                strat_pairs.extend(bucket[: args.stratified_per_category])
+            strat_pairs.sort(key=lambda pair: pair[0])
+            eval_pairs = strat_pairs
+        elif args.limit_questions:
+            eval_pairs = [
+                pair for pair in eval_pairs if pair[0] < args.limit_questions
+            ]
         q_sem = asyncio.Semaphore(
             max(1, args.concurrency)
             if (composite_llm_fn is not None or policy_llm_fn is not None)
@@ -1507,7 +1528,7 @@ async def main_async(args: argparse.Namespace) -> None:
     async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as http:
         embedder = CachedOllamaEmbedder(
             args.embed_model,
-            args.ollama_url,
+            args.embed_ollama_url or args.ollama_url,
             cache_path,
             http,
             target_dim=1536 if args.backend == "postgres" else None,
@@ -1578,13 +1599,38 @@ async def main_async(args: argparse.Namespace) -> None:
         answers: dict[str, dict[str, Any]] = {}
         judgments: dict[str, dict[str, Any]] = {}
         if not args.retrieval_only:
+            if args.judge_model and args.judge_model != args.answer_model:
+                try:
+                    await http.post(
+                        f"{args.ollama_url.rstrip('/')}/api/chat",
+                        json={"model": args.judge_model, "messages": [], "keep_alive": 0},
+                    )
+                except httpx.HTTPError:
+                    pass
             print(f"[2/4] Answering {len(retrievals)} (question, arm) pairs with {args.answer_model}...", flush=True)
             await run_answers(retrievals, out_dir / "answers.jsonl", http, args)
             answers = load_jsonl(out_dir / "answers.jsonl")
 
+            if args.judge_model and args.judge_model != args.answer_model:
+                try:
+                    await http.post(
+                        f"{args.ollama_url.rstrip('/')}/api/chat",
+                        json={"model": args.answer_model, "messages": [], "keep_alive": 0},
+                    )
+                    await asyncio.sleep(3.0)
+                except httpx.HTTPError:
+                    pass
             print(f"[3/4] Judging with {args.judge_model}...", flush=True)
             await run_judging(retrievals, answers, out_dir / "judgments.jsonl", http, args)
             judgments = load_jsonl(out_dir / "judgments.jsonl")
+            if args.judge_model:
+                try:
+                    await http.post(
+                        f"{args.ollama_url.rstrip('/')}/api/chat",
+                        json={"model": args.judge_model, "messages": [], "keep_alive": 0},
+                    )
+                except httpx.HTTPError:
+                    pass
         else:
             print("[2-3/4] Skipping LLM answering and judging (--retrieval-only).", flush=True)
 
@@ -1620,6 +1666,7 @@ def main() -> None:
     )
     parser.add_argument("--audit-sample-size", type=int, default=50)
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    parser.add_argument("--embed-ollama-url", default="")
     parser.add_argument("--embed-model", default="nomic-embed-text")
     parser.add_argument("--answer-model", default="qwen3:8b")
     parser.add_argument("--judge-model", default="qwen3:8b")
@@ -1647,6 +1694,7 @@ def main() -> None:
     parser.add_argument("--start-conversation", type=int, default=0)
     parser.add_argument("--limit-conversations", type=int, default=0)
     parser.add_argument("--limit-questions", type=int, default=0)
+    parser.add_argument("--stratified-per-category", type=int, default=0)
     args = parser.parse_args()
     asyncio.run(main_async(args))
 

@@ -4,10 +4,13 @@ This page reports paired retrieval ablations on the **unmodified public LoCoMo d
 
 All diagnostic tuning (`[3.5, 0.6, 0.7]` RRF weights, `pool_k = max(3*K, 24)`, stdlib weekday/ISO timestamp enrichment) was restricted strictly to **Conversation 0**; all evaluations below were executed with frozen source-file SHA-256 hashes strictly on **unseen held-out conversations** (`Conversation 0` and `Conversation 1` excluded).
 
-We evaluate and report **both production operating modes** of `agentic-composite-memory` so teams can choose the exact latency, ingestion-cost, and recall tradeoff their workload requires:
+We evaluate and report **both production operating modes** of `agentic-composite-memory` across **27B (`qwen3.8:27b` + cross-family Google `gemma3:27b` judge)** and **8B (`qwen3:8b` + `qwen2.5:14b` judge)** open-weights tiers so teams can choose the exact latency, ingestion-cost, and recall tradeoff their workload requires:
 
 > [!TIP]
-> **Two Held-Out Production Operating Points on Live PostgreSQL `pgvector` RLS (`platform_app_user`) + Independent `qwen2.5:14b` Judge:**
+> **Held-Out Production Operating Points on Live PostgreSQL `pgvector` RLS (`platform_app_user`):**
+> 0. **`v1.0.0` Flagship 27B Zero-LLM Evaluation Across ALL 8 Held-Out Conversations (`conversations 2..9`, `234` sessions / `5,094` turns, `n = 64` balanced stratified unseen questions across Categories 1–4, `qwen3.8:27b` answerer + independent cross-family Google `gemma3:27b` judge, [`locomo_v100_27b_all8_cat1_4/`](../benchmarks/results/locomo_v100_27b_all8_cat1_4/report.md)):**
+>    - **Zero-LLM `iterative_policy` reaches `78.12%` (`50 / 64`, Wilson 95% CI `[66.57%, 86.50%]`), beating `flat_rag` (`68.75%`) by `+9.38 pp` (`8` wins vs. `2` losses, `+7.03 pp` Evidence Recall@12, Token F1 `0.4684` vs. `0.4103`)** with **`0` LLM calls at ingestion or query time** (`57.5 s` total PostgreSQL RLS ingestion for all `5,094` turns)—hitting **`100.00%` (`16 / 16`) on Single-Hop**, **`81.25%` (`+18.75 pp` over `flat_rag`) on Multi-Hop**, and **`75.00%` (`+6.25 pp`) on Temporal**.
+>    - **Zero-shot `grpo_policy` reaches `75.00%` (`+6.25 pp` over `flat_rag`, `5` wins vs. `1` loss, `81.25%` on Multi-Hop)** while cutting prompt tokens by **`-30.3%`** (`1,258.2` vs. `1,804.0`) and retrieval latency by **`-38.3%`** (`225.76 ms` vs. `365.85 ms`) vs. heuristic `iterative_policy`.
 > 1. **Tier B — LLM-Distilled Dual-Layer Atomic-Fact + Parent-Segment Mode (`extract_atomic_facts=True`, `hydrate_parent_segments=True`, `top-K = 15`, identical Chain-of-Thought answering across ALL arms including `flat_rag`, held-out `conversations 2..5`, `n = 652` unseen paired questions):**
 >    - **`iterative_policy` (`IterativePolicyRetriever`) reaches `72.55%` Judge Accuracy (`+5.98 pp` over strong `top-K = 15` CoT `flat_rag` at `66.56%`, 100 wins vs. 61 losses, exact two-sided McNemar $p = 0.002635`)** and **`0.8436` (`84.36%`) strict verbatim Gold Evidence Recall@K (`+13.30 pp` over `flat_rag` at `0.7106`, 94 full-hit wins vs. 22 losses, $p < 10^{-11}$)**—reaching **`91.94%` recall on Single-Hop** and **`91.24%` recall on Temporal**—with positive accuracy gains across **all 4 categories** (**Multi-Hop `+10.85 pp`** [$p = 0.0243$], **Open-Domain `+10.00 pp`**, **Temporal `+6.84 pp`**, **Single-Hop `+3.55 pp`**).
 >    - **Single-pass `harmonic_rrf` (`top-K = 15`) reaches `70.40%` (`+3.83 pp` over `flat_rag`, 95 wins vs. 70 losses, $p = 0.0614$)** and **Token F1 `0.4488`** (`+0.0117`) while using **fewer prompt tokens than `flat_rag` (`1,010` vs. `1,043`)** because compact pronoun- and date-resolved atomic facts pack higher factual density per slot (at the expected cost of lower unhydrated verbatim-turn `dia_id` recall, `0.4014` vs. `0.7106`).
@@ -30,6 +33,35 @@ We evaluate and report **both production operating modes** of `agentic-composite
 | Strict Verbatim `dia_id` Recall | In Dual-Layer Mode, LLM-distilled `is_atomic_fact` records carry **`dia_ids = []`** (zero synthetic recall credit). `Evidence Recall@K` counts **only** verbatim source dialogue turns (`D{session}:{turn}`) retrieved directly or inside hydrated verbatim parent conversation segments. |
 | Hardware | NVIDIA GeForce RTX 3080 (10 GB VRAM, CUDA 13.5), Ollama `v0.40.25`. |
 | Frozen Artifacts | Tier B LLM Dual-Layer PostgreSQL RLS + `qwen2.5:14b` judge (`n = 652`): [`benchmarks/results/locomo_heldout_c2_c5_pg_llm_dual/`](../benchmarks/results/locomo_heldout_c2_c5_pg_llm_dual/report.md) & [`audit_sample.md`](../benchmarks/results/locomo_heldout_c2_c5_pg_llm_dual/audit_sample.md) · Tier A Zero-LLM 8-conversation PostgreSQL RLS + `qwen2.5:14b` judge (`n = 1,307`): [`locomo_heldout_c2_c9_pg_indep_judge/`](../benchmarks/results/locomo_heldout_c2_c9_pg_indep_judge/report.md) & [`audit_sample.md`](../benchmarks/results/locomo_heldout_c2_c9_pg_indep_judge/audit_sample.md) · 8-conversation in-memory vs. Postgres retrieval runs: [`locomo_heldout_c2_c9_mem_ret/`](../benchmarks/results/locomo_heldout_c2_c9_mem_ret/report.md) & [`locomo_heldout_c2_c9_pg_ret/`](../benchmarks/results/locomo_heldout_c2_c9_pg_ret/report.md) · Historical `v0.4.0` baseline: [`locomo_full_v040/`](../benchmarks/results/locomo_full_v040/report.md). |
+
+---
+
+## 1b. `v1.0.0` Flagship 27B Evaluation Across All 8 Held-Out Conversations (`conversations 2..9`, `n = 64`, PostgreSQL RLS, `qwen3.8:27b` + Cross-Family `gemma3:27b` Judge)
+
+To eliminate both the 8B reader reasoning ceiling and any same-family Qwen judge affinity, we ingested **all 8 unseen held-out conversations (`Conversations 2–9`, `234` sessions, `5,094` turns, `11,543` cue anchors)** into live Docker PostgreSQL 16 (`platform_app_user` `NOBYPASSRLS`) in `57.49 s` (`0` ingestion LLM calls) and evaluated a deterministic category-balanced sample (`--stratified-per-category 2`, `16` questions × `4` standard LoCoMo QA categories = `64` unseen questions, `256` paired evaluations) using `qwen3.8:27b` (`think=false`) and independent cross-family Google **`gemma3:27b`** as judge ([`benchmarks/results/locomo_v100_27b_all8_cat1_4/report.md`](../benchmarks/results/locomo_v100_27b_all8_cat1_4/report.md), [`audit_sample.md`](../benchmarks/results/locomo_v100_27b_all8_cat1_4/audit_sample.md)):
+
+| Arm (`top-K = 12`, `0` LLM calls) | `gemma3:27b` Judge Acc. | Wilson 95% CI | Token F1 | Evidence Recall@12 | Ctx Items | Prompt Tokens | Postgres Retrieval ms |
+| :--- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| `flat_rag` | 68.75% | [56.61%, 78.77%] | 0.4103 | 0.5141 | 12.00 | **856.2** | **96.24** |
+| `harmonic_rrf` | 68.75% | [56.61%, 78.77%] | 0.4087 | 0.5271 | 12.00 | 867.5 | 101.76 |
+| **`iterative_policy`** | **78.12%** | **[66.57%, 86.50%]** | **0.4684** | **0.5844** | 27.23 | 1,804.0 | 365.85 |
+| **`grpo_policy` *(Conv 0–1 ckpt)* ** | **75.00%** | [63.18%, 83.99%] | 0.4542 | 0.5753 | **19.31** | **1,258.2** | **225.76** |
+
+| Paired Comparison (`n = 64`, Exact Two-Sided McNemar — Symmetric) | Δ Judge Acc. (pp) | `X`-only Wins | `Y`-only Losses | Exact McNemar $p$ | Δ Evidence Recall@12 (pp) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`iterative_policy` vs. `flat_rag`** | **+9.38** | **8** | 2 | `0.1094` | **+7.03** (`6W / 1L`) |
+| **`iterative_policy` vs. `harmonic_rrf`** | **+9.38** | **8** | 2 | `0.1094` | **+5.73** (`4W / 0L`) |
+| **`grpo_policy` vs. `flat_rag`** | **+6.25** | **5** | 1 | `0.2188` | **+6.12** (`5W / 1L`) |
+| **`grpo_policy` vs. `harmonic_rrf`** | **+6.25** | **6** | 2 | `0.2891` | **+4.82** (`3W / 0L`) |
+| `harmonic_rrf` vs. `flat_rag` | +0.00 | 2 | 2 | `1.0000` | +1.30 (`2W / 1L`) |
+| `grpo_policy` vs. `iterative_policy` | -3.12 | 1 | 3 | `0.6250` | -0.91 *(`-30.3%` tokens, `-38.3%` latency)* |
+
+| Category (`n = 16` each across Conversations 2–9) | `flat_rag` | `harmonic_rrf` | `iterative_policy` | `grpo_policy` | Lift vs. `flat_rag` |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **1 — Multi-Hop** | 62.50% | 56.25% | **81.25%** | **81.25%** | **`+18.75 pp`** on both `iterative_policy` & `grpo_policy` |
+| **2 — Temporal** | 68.75% | 62.50% | **75.00%** | 68.75% | **`+6.25 pp`** on `iterative_policy` |
+| **3 — Open-Domain** | 56.25% | **62.50%** | 56.25% | 56.25% | **`+6.25 pp`** on `harmonic_rrf` |
+| **4 — Single-Hop** | 87.50% | 93.75% | **100.00%** | 93.75% | **`+12.50 pp`** (`16 / 16` on `iterative_policy`, `15 / 16` on `grpo_policy`) |
 
 ---
 
