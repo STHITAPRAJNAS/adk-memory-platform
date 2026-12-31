@@ -341,7 +341,11 @@ class RedisEpisodicAndSeedAdapter(
         scored: list[tuple[float, EpisodicRecord]] = []
         for raw in raw_eps:
             ep = EpisodicRecord.model_validate_json(raw)
-            if ep.app_name == ctx.app_name and ep.user_id == ctx.user_id:
+            if (
+                ep.app_name == ctx.app_name
+                and ep.user_id == ctx.user_id
+                and ep.metadata.get("reconciled_status") != "ARCHIVED_ACT_R"
+            ):
                 sim = max(0.0, self._cosine(ep.embedding, query_embedding))
                 scored.append((sim, ep.model_copy(update={"score": sim})))
         scored.sort(key=lambda pair: pair[0], reverse=True)
@@ -456,7 +460,11 @@ class RedisEpisodicAndSeedAdapter(
         df: Counter[str] = Counter()
         for raw in raw_eps:
             ep = EpisodicRecord.model_validate_json(raw)
-            if ep.app_name != ctx.app_name or ep.user_id != ctx.user_id:
+            if (
+                ep.app_name != ctx.app_name
+                or ep.user_id != ctx.user_id
+                or ep.metadata.get("reconciled_status") == "ARCHIVED_ACT_R"
+            ):
                 continue
             doc_text = f"{ep.author} {ep.primary_abstraction} {' '.join(ep.cue_anchors)} {ep.content_text}".lower()
             toks = [
@@ -743,7 +751,11 @@ class RedisEpisodicAndSeedAdapter(
         return len(vids)
 
     async def list_user_episodes(
-        self, ctx: PlatformTenantContext, limit: int = 50
+        self,
+        ctx: PlatformTenantContext,
+        limit: int = 50,
+        *,
+        include_archived: bool = False,
     ) -> list[EpisodicRecord]:
         r = await self._get_redis()
         raw_eps = await r.hvals(self._k_episodes(ctx.tenant_id))
@@ -754,7 +766,12 @@ class RedisEpisodicAndSeedAdapter(
         filtered = [
             ep
             for ep in matched
-            if ep.app_name == ctx.app_name and ep.user_id == ctx.user_id
+            if ep.app_name == ctx.app_name
+            and ep.user_id == ctx.user_id
+            and (
+                include_archived
+                or ep.metadata.get("reconciled_status") != "ARCHIVED_ACT_R"
+            )
         ]
         filtered.sort(key=lambda ep: ep.created_at, reverse=True)
         return filtered[:limit]
@@ -765,19 +782,135 @@ class RedisEpisodicAndSeedAdapter(
         episode_id: str,
         metadata_patch: dict,
     ) -> str | None:
+        from ..act_r import _is_finite_number
+
         r = await self._get_redis()
         ekey = self._k_episodes(ctx.tenant_id)
-        raw = await r.hget(ekey, episode_id)
-        if not raw:
-            return None
-        ep = EpisodicRecord.model_validate_json(raw)
-        if ep.user_id != ctx.user_id:
-            raise PermissionError("Redis episode patch user mismatch")
-        ep.metadata.update(metadata_patch)
-        if "expires_at" in metadata_patch and metadata_patch["expires_at"] is not None:
-            ep.expires_at = str(metadata_patch["expires_at"])
-        await r.hset(ekey, episode_id, ep.model_dump_json())
-        return ep.content_text
+        try:
+            from redis.exceptions import WatchError as _RedisWatchError
+        except ImportError:
+            class _RedisWatchError(Exception):  # type: ignore[no-redef]
+                pass
+
+        for _attempt in range(16):
+            pipe = r.pipeline()
+            try:
+                if hasattr(pipe, "watch"):
+                    await pipe.watch(ekey)
+                raw = await (
+                    pipe.hget(ekey, episode_id)
+                    if hasattr(pipe, "watch")
+                    else r.hget(ekey, episode_id)
+                )
+                if not raw:
+                    if hasattr(pipe, "unwatch"):
+                        await pipe.unwatch()
+                    return None
+                ep = EpisodicRecord.model_validate_json(raw)
+                if (
+                    ep.tenant_id != ctx.tenant_id
+                    or ep.app_name != ctx.app_name
+                    or ep.user_id != ctx.user_id
+                ):
+                    if hasattr(pipe, "unwatch"):
+                        await pipe.unwatch()
+                    raise PermissionError("Redis episode patch tenant/app/user mismatch")
+                ep.metadata.update(metadata_patch)
+                if "expires_at" in metadata_patch and metadata_patch["expires_at"] is not None:
+                    ep.expires_at = str(metadata_patch["expires_at"])
+                if "access_count" in metadata_patch and _is_finite_number(
+                    metadata_patch["access_count"]
+                ):
+                    ep.access_count = max(1, int(metadata_patch["access_count"]))
+                if (
+                    "last_accessed_at" in metadata_patch
+                    and metadata_patch["last_accessed_at"] is not None
+                ):
+                    ep.last_accessed_at = str(metadata_patch["last_accessed_at"])
+                if "importance_score" in metadata_patch and _is_finite_number(
+                    metadata_patch["importance_score"]
+                ):
+                    ep.importance_score = min(
+                        1.0, max(0.0, float(metadata_patch["importance_score"]))
+                    )
+                if hasattr(pipe, "multi"):
+                    pipe.multi()
+                pipe.hset(ekey, episode_id, ep.model_dump_json())
+                await pipe.execute()
+                return ep.content_text
+            except _RedisWatchError:
+                continue
+            finally:
+                if hasattr(pipe, "reset"):
+                    res_fn = pipe.reset()
+                    if hasattr(res_fn, "__await__"):
+                        await res_fn
+        raise RuntimeError(
+            f"Redis WATCH conflict limit exceeded patching episode '{episode_id}'"
+        )
+
+    async def record_episode_access(
+        self,
+        ctx: PlatformTenantContext,
+        episode_ids: Sequence[str],
+        accessed_at_iso: str | None = None,
+    ) -> int:
+        from ..act_r import ActRActivationEngine
+
+        want = list(dict.fromkeys(str(eid) for eid in episode_ids if eid))
+        if not want:
+            return 0
+        r = await self._get_redis()
+        ekey = self._k_episodes(ctx.tenant_id)
+        try:
+            from redis.exceptions import WatchError as _RedisWatchError
+        except ImportError:
+            class _RedisWatchError(Exception):  # type: ignore[no-redef]
+                pass
+
+        for _attempt in range(16):
+            pipe = r.pipeline()
+            try:
+                if hasattr(pipe, "watch"):
+                    await pipe.watch(ekey)
+                raw_vals = await (
+                    pipe.hmget(ekey, want)
+                    if hasattr(pipe, "watch")
+                    else r.hmget(ekey, want)
+                )
+                staged: list[tuple[str, str]] = []
+                for eid, raw in zip(want, raw_vals):
+                    if not raw:
+                        continue
+                    ep = EpisodicRecord.model_validate_json(raw)
+                    if (
+                        ep.tenant_id != ctx.tenant_id
+                        or ep.app_name != ctx.app_name
+                        or ep.user_id != ctx.user_id
+                    ):
+                        continue
+                    ActRActivationEngine.record_episode_presentation_in_place(
+                        ep, accessed_at=accessed_at_iso
+                    )
+                    staged.append((eid, ep.model_dump_json()))
+                if not staged:
+                    if hasattr(pipe, "unwatch"):
+                        await pipe.unwatch()
+                    return 0
+                if hasattr(pipe, "multi"):
+                    pipe.multi()
+                for eid, payload_json in staged:
+                    pipe.hset(ekey, eid, payload_json)
+                await pipe.execute()
+                return len(staged)
+            except _RedisWatchError:
+                continue
+            finally:
+                if hasattr(pipe, "reset"):
+                    res_fn = pipe.reset()
+                    if hasattr(res_fn, "__await__"):
+                        await res_fn
+        raise RuntimeError("Redis WATCH conflict limit exceeded recording episode access")
 
 
 class RedisGraphAdapter(RedisPlaybookAndWorkingAdapter, GraphStoreAdapter):

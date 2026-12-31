@@ -9,7 +9,7 @@ from typing import Any, Sequence
 from ._adk_types import (
     Event,
 )
-
+from .act_r import ActRActivationEngine, _is_finite_number
 from .governance import (
     PlatformOntologyRegistrar,
 )
@@ -23,7 +23,9 @@ from .models import (
     GraphVertexUpsert,
     MemoryRevisionRecord,
     OutboxOperation,
+    PlatformTenantContext,
     ReasoningTraceStep,
+    UpperConceptType,
 )
 from ._service_mixin_host import _ServiceMixinHost
 from .security import MemoryRole, get_current_principal
@@ -429,6 +431,7 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                 if (
                     ep.metadata.get("is_summary")
                     or ep.metadata.get("pinned_cognitive")
+                    or ep.metadata.get("reconciled_status") == "ARCHIVED_ACT_R"
                     or ep.namespace.startswith("user:")
                     or (exp_ts and str(exp_ts) <= now_iso)
                 ):
@@ -581,6 +584,7 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                         FROM episodic_memories
                         WHERE COALESCE(custom_metadata->>'is_summary', 'false') != 'true'
                           AND COALESCE(custom_metadata->>'pinned_cognitive', 'false') != 'true'
+                          AND COALESCE(custom_metadata->>'reconciled_status', '') != 'ARCHIVED_ACT_R'
                           AND namespace NOT LIKE 'user:%'
                         ORDER BY created_at ASC
                         """
@@ -727,6 +731,7 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                 if (
                     ep.metadata.get("is_summary")
                     or ep.metadata.get("pinned_cognitive")
+                    or ep.metadata.get("reconciled_status") == "ARCHIVED_ACT_R"
                     or ep.namespace.startswith("user:")
                 ):
                     continue
@@ -1391,6 +1396,410 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
             synthesized += 1
         return synthesized
 
+    async def _run_act_r_lifecycle_stage(
+        self,
+        *,
+        cfg: AutoDreamConfig,
+        tenant_filter: str | None = None,
+        app_filter: str | None = None,
+    ) -> tuple[int, int]:
+        """
+        ACT-R Base-Level Cognitive Promotion & Cold-Archival Stage:
+          1. Auto-Promotes high-activation repeatedly recalled memories
+             (`access_count >= promote_min_accesses` and `B_i >= promote_threshold`)
+             by pinning them (`pinned_cognitive=True`), appending their distilled fact
+             into Tier-3 `WorkingMemoryBlock(label='promoted_core_memories')`, upserting
+             a Tier-2 `GraphVertexUpsert` semantic seed, and logging a `PROMOTE_ACT_R` revision.
+          2. Cold-Archives aged low-activation unpinned memories (`age >= archive_min_age_days`
+             and `B_i < archive_threshold`, when `archive_threshold` is configured), sparing
+             all guardrails, lessons, user preferences, and pinned episodes, unlinking cue
+             anchors, and logging an immutable `ARCHIVE_ACT_R` revision.
+        """
+        import json as _json
+
+        if not cfg.enable_act_r_lifecycle:
+            return 0, 0
+
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        promoted_count = 0
+        archived_count = 0
+
+        principal = get_current_principal()
+        allowed_apps_set: set[str] | None = None
+        allowed_users_set: set[str] | None = None
+        if principal is not None and not (
+            principal.has_role(MemoryRole.PLATFORM_ADMIN) and principal.tenant_id == "*"
+        ):
+            eff_tenant: str | None = principal.tenant_id
+            if principal.allowed_apps is not None:
+                allowed_apps_set = {
+                    a.split(":", 1)[-1] for a in principal.allowed_apps if a
+                }
+            if principal.allowed_users is not None:
+                allowed_users_set = set(principal.allowed_users)
+        else:
+            eff_tenant = tenant_filter
+
+        def _principal_allows_episode(t_id: str, a_name: str, u_id: str) -> bool:
+            if eff_tenant and t_id != eff_tenant:
+                return False
+            if app_filter and a_name != app_filter:
+                return False
+            if allowed_apps_set is not None and a_name not in allowed_apps_set:
+                return False
+            if allowed_users_set is not None and u_id not in allowed_users_set:
+                return False
+            return True
+
+        candidates: list[EpisodicRecord] = []
+        is_in_memory = hasattr(self.episodic_store, "episodes")
+        is_pg = (not is_in_memory) and hasattr(self.episodic_store, "_get_pool")
+
+        if is_in_memory:
+            for ep in getattr(self.episodic_store, "episodes"):
+                if not _principal_allows_episode(ep.tenant_id, ep.app_name, ep.user_id):
+                    continue
+                candidates.append(ep)
+        elif is_pg:
+            rls_tenant = eff_tenant or "*"
+            pool = await getattr(self.episodic_store, "_get_pool")()
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", rls_tenant
+                    )
+                    await conn.execute(
+                        "SELECT set_config('app.maintenance_sweep', 'true', true)"
+                    )
+                    has_act_r_cols = (
+                        await getattr(self.episodic_store, "_has_act_r_columns")(conn)
+                        if hasattr(self.episodic_store, "_has_act_r_columns")
+                        else False
+                    )
+                    extra_cols = (
+                        ", access_count, last_accessed_at, importance_score"
+                        if has_act_r_cols
+                        else ""
+                    )
+                    arch_where = "AND archived_at IS NULL" if has_act_r_cols else ""
+                    params: list[Any] = []
+                    where_parts: list[str] = [
+                        "COALESCE(custom_metadata->>'ephemeral', 'false') != 'true'",
+                        "COALESCE(custom_metadata->>'is_summary', 'false') != 'true'",
+                        "COALESCE(custom_metadata->>'is_parent_segment', 'false') != 'true'",
+                        "COALESCE(custom_metadata->>'reconciled_status', '') NOT IN ('SUPERSEDED', 'RESOLVED', 'ARCHIVED_ACT_R')",
+                    ]
+                    if arch_where:
+                        where_parts.append("archived_at IS NULL")
+                    if eff_tenant:
+                        params.append(eff_tenant)
+                        where_parts.append(f"tenant_id = ${len(params)}")
+                    if app_filter:
+                        params.append(app_filter)
+                        where_parts.append(f"app_name = ${len(params)}")
+                    rows = await conn.fetch(
+                        f"""
+                        SELECT episode_id::text, tenant_id, app_name, user_id, session_id,
+                               namespace, author, content_text, created_at, custom_metadata{extra_cols}
+                        FROM episodic_memories
+                        WHERE {' AND '.join(where_parts)}
+                        ORDER BY created_at ASC
+                        """,
+                        *params,
+                    )
+            for r in rows:
+                t_val = str(r["tenant_id"])
+                a_val = str(r["app_name"])
+                u_val = str(r["user_id"])
+                if not _principal_allows_episode(t_val, a_val, u_val):
+                    continue
+                raw_meta = r["custom_metadata"]
+                meta = (
+                    _json.loads(raw_meta)
+                    if isinstance(raw_meta, str)
+                    else dict(raw_meta or {})
+                )
+                raw_acc = r.get("access_count") if has_act_r_cols else None
+                meta_acc = meta.get("access_count")
+                acc_val = (
+                    max(1, int(raw_acc))
+                    if _is_finite_number(raw_acc)
+                    else (max(1, int(meta_acc)) if _is_finite_number(meta_acc) else 1)
+                )
+                raw_last = r.get("last_accessed_at") if has_act_r_cols else None
+                last_iso = (
+                    raw_last.isoformat()
+                    if isinstance(raw_last, datetime)
+                    else (
+                        str(raw_last)
+                        if raw_last is not None
+                        else (
+                            str(meta["last_accessed_at"])
+                            if meta.get("last_accessed_at")
+                            else None
+                        )
+                    )
+                )
+                raw_imp = r.get("importance_score") if has_act_r_cols else None
+                meta_imp = meta.get("importance_score")
+                imp_val = (
+                    float(raw_imp)
+                    if _is_finite_number(raw_imp)
+                    else (float(meta_imp) if _is_finite_number(meta_imp) else 0.5)
+                )
+                candidates.append(
+                    EpisodicRecord(
+                        episode_id=str(r["episode_id"]),
+                        tenant_id=t_val,
+                        app_name=a_val,
+                        user_id=u_val,
+                        session_id=str(r["session_id"]),
+                        namespace=str(r["namespace"]),
+                        author=str(r["author"]),
+                        content_text=str(r["content_text"]),
+                        primary_abstraction=str(meta.get("primary_abstraction", "") or ""),
+                        cue_anchors=list(meta.get("cue_anchors") or []),
+                        created_at=r["created_at"],
+                        expires_at=meta.get("expires_at"),
+                        access_count=acc_val,
+                        last_accessed_at=last_iso,
+                        importance_score=min(1.0, max(0.0, imp_val)),
+                        metadata=meta,
+                    )
+                )
+        elif hasattr(self.episodic_store, "list_episodes_for_maintenance"):
+            maint_eps: list[EpisodicRecord] = await getattr(
+                self.episodic_store, "list_episodes_for_maintenance"
+            )(eff_tenant)
+            for ep in maint_eps:
+                if not _principal_allows_episode(ep.tenant_id, ep.app_name, ep.user_id):
+                    continue
+                candidates.append(ep)
+
+        if not candidates:
+            return 0, 0
+
+        ctx_cache: dict[tuple[str, str, str], PlatformTenantContext] = {}
+        immune_cog_types = {
+            UpperConceptType.GUARDRAIL.value,
+            UpperConceptType.LESSON.value,
+            UpperConceptType.PREFERENCE.value,
+        }
+
+        for ep in candidates:
+            if (
+                ep.metadata.get("ephemeral")
+                or ep.metadata.get("is_summary")
+                or ep.metadata.get("is_parent_segment")
+                or ep.metadata.get("reconciled_status")
+                in ("SUPERSEDED", "RESOLVED", "ARCHIVED_ACT_R")
+            ):
+                continue
+            exp_ts = ep.expires_at or ep.metadata.get("expires_at")
+            if exp_ts and str(exp_ts) <= now_iso:
+                continue
+
+            scope_key = (ep.tenant_id, ep.app_name, ep.user_id)
+            ctx = ctx_cache.get(scope_key)
+            if ctx is None:
+                ctx = await self.registry.resolve_context(
+                    ep.tenant_id, ep.app_name, ep.user_id
+                )
+                ctx_cache[scope_key] = ctx
+
+            pol = ctx.tbox.retention_policy
+            eff_min_acc = (
+                cfg.act_r_promote_min_accesses
+                if cfg.act_r_promote_min_accesses is not None
+                else pol.act_r_promote_min_accesses
+            )
+            eff_promote_thresh = (
+                cfg.act_r_promote_threshold
+                if cfg.act_r_promote_threshold is not None
+                else pol.act_r_promote_threshold
+            )
+            eff_archive_thresh = (
+                cfg.act_r_archive_threshold
+                if cfg.act_r_archive_threshold is not None
+                else pol.act_r_archive_threshold
+            )
+            eff_archive_min_days = (
+                cfg.act_r_archive_min_age_days
+                if cfg.act_r_archive_min_age_days is not None
+                else pol.act_r_archive_min_age_days
+            )
+
+            act_res = ActRActivationEngine.compute_activation(
+                ep,
+                now_dt=now_dt,
+                decay_d=pol.act_r_decay_d,
+                threshold_tau=pol.act_r_threshold_tau,
+                noise_s=pol.act_r_noise_s,
+                importance_weight=pol.act_r_importance_weight,
+            )
+
+            # 1. ACT-R Auto-Promotion into Pinned Core Working Memory & Tier-2 Semantic Store
+            if (
+                not ep.metadata.get("act_r_promoted")
+                and act_res.access_count >= eff_min_acc
+                and act_res.total_activation >= eff_promote_thresh
+            ):
+                promo_patch = {
+                    "pinned_cognitive": True,
+                    "act_r_promoted": True,
+                    "act_r_promoted_at": now_iso,
+                    "act_r_activation": round(act_res.total_activation, 4),
+                    "act_r_probability": round(act_res.retrieval_probability, 4),
+                }
+                if is_in_memory:
+                    ep.metadata.update(promo_patch)
+                elif hasattr(self.episodic_store, "patch_episode_metadata"):
+                    await getattr(self.episodic_store, "patch_episode_metadata")(
+                        ctx, ep.episode_id, promo_patch
+                    )
+
+                bullet = " ".join(ep.content_text.strip().split())[:240]
+                existing_blocks = await self.async_get_working_memory_blocks(
+                    f"{ep.tenant_id}:{ep.app_name}", ep.user_id
+                )
+                existing_promo_blk = next(
+                    (b for b in existing_blocks if b.label == "promoted_core_memories"),
+                    None,
+                )
+                if not existing_promo_blk or bullet.lower() not in existing_promo_blk.value.lower():
+                    await self.async_upsert_working_memory_block(
+                        app_name=f"{ep.tenant_id}:{ep.app_name}",
+                        user_id=ep.user_id,
+                        label="promoted_core_memories",
+                        value=f"- {bullet}",
+                        mode="append",
+                        max_chars=2500,
+                        actor="act_r_auto_promoter",
+                    )
+
+                cog_set = ActRActivationEngine.normalize_cognitive_types(
+                    ep.metadata.get("cognitive_types")
+                )
+                if UpperConceptType.GUARDRAIL.value in cog_set:
+                    seed_cls = UpperConceptType.GUARDRAIL.value
+                elif UpperConceptType.LESSON.value in cog_set:
+                    seed_cls = UpperConceptType.LESSON.value
+                elif UpperConceptType.PREFERENCE.value in cog_set or ep.namespace.startswith("user:"):
+                    seed_cls = UpperConceptType.PREFERENCE.value
+                elif UpperConceptType.GOAL.value in cog_set:
+                    seed_cls = UpperConceptType.GOAL.value
+                else:
+                    seed_cls = UpperConceptType.CONCEPT.value
+
+                # Strictly isolate promoted per-user episodic seeds in `user:{tenant_id}:{user_id}`
+                # to prevent cross-user/cross-app leakage and guarantee complete GDPR `purge_user_lineage` deletion!
+                target_ns = ctx.user_private_namespace
+                canon_name = (ep.primary_abstraction or bullet[:64]).strip()[:80]
+                if canon_name:
+                    seed_vec = await self.embedder.embed(f"{canon_name}: {bullet}")
+                    vid = GraphVertexUpsert.deterministic_id(
+                        ctx.tenant_id, target_ns, seed_cls, canon_name
+                    )
+                    await self.semantic_store.upsert_semantic_seeds(
+                        ctx,
+                        [
+                            GraphVertexUpsert(
+                                vertex_id=vid,
+                                tenant_id=ctx.tenant_id,
+                                namespace=target_ns,
+                                entity_class=seed_cls,
+                                upper_class=seed_cls,
+                                canonical_name=canon_name,
+                                summary=bullet,
+                                embedding=seed_vec,
+                            )
+                        ],
+                    )
+
+                await self._persist_revision(
+                    MemoryRevisionRecord(
+                        tenant_id=ep.tenant_id,
+                        app_name=ep.app_name,
+                        user_id=ep.user_id,
+                        memory_id=ep.episode_id,
+                        action="PROMOTE_ACT_R",
+                        previous_content=ep.content_text,
+                        new_content=bullet,
+                        reason=(
+                            f"Auto-promoted via ACT-R (access_count={act_res.access_count}, "
+                            f"activation={act_res.total_activation:.3f} >= {eff_promote_thresh:.3f}, "
+                            f"importance={act_res.importance_score:.2f})"
+                        ),
+                        actor="act_r_auto_promoter",
+                    )
+                )
+                promoted_count += 1
+                self.observability.inc("act_r_promotions")
+                continue
+
+            # 2. ACT-R Opt-In Cold Archival for Aged Low-Activation Non-Pinned Episodes
+            if eff_archive_thresh is not None:
+                cog_set = ActRActivationEngine.normalize_cognitive_types(
+                    ep.metadata.get("cognitive_types")
+                )
+                is_immune = (
+                    bool(ep.metadata.get("pinned_cognitive"))
+                    or bool(ep.metadata.get("act_r_promoted"))
+                    or bool(ep.metadata.get("extraction_pending"))
+                    or ep.namespace.startswith("user:")
+                    or bool(cog_set & immune_cog_types)
+                )
+                age_days = act_res.age_seconds / 86400.0
+                if (
+                    not is_immune
+                    and age_days >= eff_archive_min_days
+                    and act_res.total_activation < eff_archive_thresh
+                ):
+                    arch_patch = {
+                        "reconciled_status": "ARCHIVED_ACT_R",
+                        "archived_at": now_iso,
+                        "act_r_archived_activation": round(act_res.total_activation, 4),
+                    }
+                    if is_in_memory:
+                        ep.metadata.update(arch_patch)
+                    elif hasattr(self.episodic_store, "patch_episode_metadata"):
+                        await getattr(self.episodic_store, "patch_episode_metadata")(
+                            ctx, ep.episode_id, arch_patch
+                        )
+                    if hasattr(self.episodic_store, "unlink_episodes_from_cues"):
+                        await getattr(self.episodic_store, "unlink_episodes_from_cues")(
+                            ctx, [ep.episode_id]
+                        )
+                    archived_sha = ep.metadata.get("content_sha256")
+                    scope_hashes = self._recent_content_hashes.get(scope_key)
+                    if scope_hashes is not None and archived_sha:
+                        scope_hashes.discard(str(archived_sha))
+                    await self.semantic_cache.bump_mutation_watermark(
+                        ep.tenant_id, user_id=ep.user_id
+                    )
+                    await self._persist_revision(
+                        MemoryRevisionRecord(
+                            tenant_id=ep.tenant_id,
+                            app_name=ep.app_name,
+                            user_id=ep.user_id,
+                            memory_id=ep.episode_id,
+                            action="ARCHIVE_ACT_R",
+                            previous_content=ep.content_text,
+                            new_content=None,
+                            reason=(
+                                f"Cold-archived via ACT-R (age_days={age_days:.1f}, "
+                                f"access_count={act_res.access_count}, "
+                                f"activation={act_res.total_activation:.3f} < {eff_archive_thresh:.3f})"
+                            ),
+                            actor="act_r_cold_archiver",
+                        )
+                    )
+                    archived_count += 1
+                    self.observability.inc("act_r_archivals")
+
+        return promoted_count, archived_count
+
     async def run_auto_dream_cycle(
         self,
         *,
@@ -1410,6 +1819,20 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
           6. Ontology Dreaming: Bucket-2 Overflow Consensus Scan (Recommend or Auto-Promote)
           7. Semantic Dreaming: Layer-3 Relational Entity Dossier Synthesis & Re-Embedding
         """
+        app_tenant_prefix: str | None = None
+        clean_app: str | None = None
+        if app_name:
+            if ":" in app_name:
+                app_tenant_prefix, clean_app = app_name.split(":", 1)
+            else:
+                clean_app = app_name
+        if tenant_id and app_tenant_prefix and tenant_id != app_tenant_prefix:
+            raise PermissionError(
+                f"Conflicting tenant_id='{tenant_id}' and app_name='{app_name}'"
+            )
+        if app_tenant_prefix and not tenant_id:
+            tenant_id = app_tenant_prefix
+
         principal = get_current_principal()
         if principal is not None:
             is_global = (
@@ -1430,16 +1853,26 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                         f"Tenant isolation violation: principal '{principal.subject}' cannot trigger Auto-Dreaming for tenant '{tenant_id}'"
                     )
                 tenant_id = principal.tenant_id
-
-        clean_app = app_name.split(":", 1)[-1] if app_name else None
-        if app_name and ":" in app_name and not tenant_id:
-            tenant_id = app_name.split(":", 1)[0]
+                if (
+                    principal.allowed_apps is not None
+                    and clean_app is not None
+                    and clean_app not in principal.allowed_apps
+                    and f"{tenant_id}:{clean_app}" not in principal.allowed_apps
+                ):
+                    raise PermissionError(
+                        f"App scope violation: principal '{principal.subject}' cannot trigger Auto-Dreaming on app '{clean_app}'"
+                    )
 
         cfg = config or self.background_tasks.dream_config
         t0 = time.perf_counter()
 
-        # Stage 2 pre-drain + Stages 1, 3, 4, 7 via core maintenance & semantic dossier pass
+        # Stage 2 pre-drain + ACT-R cognitive promotion/archival (pins high-activation episodes before compaction!)
         outbox_flushed = await self.process_outbox_batch(batch_size=50)
+        act_r_promoted, act_r_archived = await self._run_act_r_lifecycle_stage(
+            cfg=cfg,
+            tenant_filter=tenant_id,
+            app_filter=clean_app,
+        )
         maint = await self.run_memory_maintenance(
             min_episodes_to_compact=cfg.min_episodes_to_compact,
             min_overflow_confidence=cfg.min_overflow_confidence,
@@ -1519,5 +1952,7 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
             auto_evolved_apps=auto_evolved_apps,
             overflow_recommendations=overflow_recommendations,
             synthesized_entity_dossiers=int(maint.get("synthesized_entity_dossiers", 0)),
+            act_r_promoted_episodes=act_r_promoted,
+            act_r_archived_episodes=act_r_archived,
             duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         )

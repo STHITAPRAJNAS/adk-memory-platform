@@ -107,6 +107,24 @@ Enterprise agents have different latency/cost profiles:
 
 ---
 
+## 4b. ACT-R Base-Level Power-Law Activation & Auto-Dreaming Core Memory Promotion (`act_r.py`)
+
+Simple exponential half-life decay ($\exp(-\ln 2 \cdot \text{age}/h)$) forgets a 90-day-old runbook recalled every week at the exact same rate as a 90-day-old one-off debug note. To model human-like **rehearsal strengthening**, **spacing effects**, and **automatic working-memory consolidation** in strict $O(1)$ per-record space, `ActRActivationEngine` implements **John Anderson's ACT-R Base-Level Learning equation** paired with **Petrov's (2006) bounded hybrid approximation** and an **intrinsic cognitive importance prior**:
+
+1. **Bounded-$O(1)$ Rehearsal Telemetry (`k <= 16` Ring Buffer)**:
+   - Every `EpisodicRecord` tracks cumulative presentations `access_count` ($n \ge 1$), `last_accessed_at`, `importance_score` ($I_i \in [0, 1]$), and a bounded 16-entry ring buffer `metadata["access_timestamps"]`.
+   - Both **read recalls** (`search_memory(..., record_rehearsal=True)`) and **duplicate-turn reinforcements** (`NOOP` / SHA-256 dedup hits during `add_events_to_memory`) atomically increment `access_count` and append the presentation timestamp (via a single RLS-enforced SQL `UPDATE` in `PostgresPgVectorAdapter.record_episode_access`).
+2. **Petrov (2006) Hybrid Power-Law Equation + Cognitive Importance Prior**:
+   - Given the $m = \min(n, 16)$ exact recent presentation lags $\Delta t_1 \le \dots \le \Delta t_m$ ($\Delta t_j = \max(t_{\text{now}} - t_j, 1.0\text{ s})$) and initial creation lag $T_n = \max(t_{\text{now}} - t_{\text{created}}, \Delta t_m)$:
+     $$B_i(t_{\text{now}}) = \ln\!\left(\sum_{j=1}^{m} \Delta t_j^{-d} + \frac{(n - m)\bigl(T_n^{1 - d} - \Delta t_m^{1 - d}\bigr)}{(1 - d)(T_n - \Delta t_m)}\right) + \beta \cdot (I_i - 0.5)$$
+   - Converted into Boltzmann retrieval probability $P_{\text{recall}}(B_i) = \bigl(1 + \exp(-(B_i - \tau)/s)\bigr)^{-1} \in (0, 1)$ and blended with semantic relevance when `decay_mode="act_r"` (or `MemoryRetentionPolicy(decay_model="act_r")`).
+3. **Auto-Dreaming Core Memory Promotion & Cold Archival (`run_auto_dream_cycle`)**:
+   - Runs **before** session compaction during Auto-Dreaming:
+     - **Auto-Promotion (`PROMOTE_ACT_R`)**: Active episodes with `access_count >= act_r_promote_min_accesses` (default `3`) and $B_i \ge \text{act\_r\_promote\_threshold}$ (default `-4.5`) are pinned (`pinned_cognitive=True`, preserving them from `[AUTO_SESSION_SUMMARY]` compaction), appended to the user's Tier-3 **`WorkingMemoryBlock(label="promoted_core_memories")`**, promoted into Tier-2 `SemanticStoreAdapter`, and audited in `memory_revisions`.
+     - **Opt-In Cold Archival (`ARCHIVE_ACT_R`)**: When `act_r_archive_threshold` is configured (e.g. `-7.2`), unpinned episodes older than `act_r_archive_min_age_days` (default `30.0` days) with $B_i < \text{threshold}$ are soft-archived (`archived_at`, cue anchors unlinked, excluded from HNSW/BM25 search) while **never** archiving `p:PolicyGuardrail`, `p:EpisodicLesson`, `p:UserPreference`, or pinned memories.
+
+---
+
 ## 5. Bottom-Up Automated Schema Evolution (`evolve_app_ontology_from_overflow`)
 
 When an agent encounters novel domain concepts (e.g., a SecOps agent discovering a new `ZeroDayVulnerability` class and `MITIGATED_BY_WAF_RULE` predicate not yet in the central `sre_infra` Domain Pack):

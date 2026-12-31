@@ -127,6 +127,8 @@ if TYPE_CHECKING:
             session_id: str | None = None,
             recency_weight: float | None = None,
             recency_half_life_days: float | None = None,
+            decay_mode: str | None = None,
+            record_rehearsal: bool | None = None,
             policy_llm_fn: Any = None,
             grpo_controller: Any = None,
             query_decomposer_llm_fn: Any = None,
@@ -180,14 +182,33 @@ if TYPE_CHECKING:
         async def _persist_pg_revision_only(self, rev: MemoryRevisionRecord) -> None: ...
         async def _persist_revision(self, rev: MemoryRevisionRecord) -> None: ...
         async def _fetch_user_episodes_for_reconciliation(
-            self, ctx: PlatformTenantContext, limit: int = 250
+            self,
+            ctx: PlatformTenantContext,
+            limit: int = 250,
+            *,
+            include_archived: bool = False,
         ) -> list[EpisodicRecord]: ...
+        async def async_get_working_memory_blocks(
+            self, app_name: str, user_id: str
+        ) -> list[WorkingMemoryBlock]: ...
+        async def async_upsert_working_memory_block(
+            self,
+            *,
+            app_name: str,
+            user_id: str,
+            label: str,
+            value: str,
+            mode: str = "replace",
+            max_chars: int = 2000,
+            actor: str = "agent",
+        ) -> WorkingMemoryBlock: ...
         async def list_user_memories(
             self,
             app_name: str,
             user_id: str,
             *,
             include_expired: bool = False,
+            include_archived: bool = False,
             limit: int = 100,
         ) -> list[dict[str, Any]]: ...
         async def consolidate_managed_session(

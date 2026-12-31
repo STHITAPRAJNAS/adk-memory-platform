@@ -6,6 +6,7 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, Sequence
 import uuid
 
@@ -68,6 +69,7 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         self._cue_table_checked: bool = False
         self._revisions_table_checked: bool = False
         self._outbox_lease_cols_available: bool | None = None
+        self._act_r_cols_available: bool | None = None
         self._worker_id: str = f"pod_{os.getpid()}_{uuid.uuid4().hex[:8]}"
 
     async def _get_pool(self):
@@ -543,6 +545,8 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                         continue
 
                     async with conn.transaction():
+                        await conn.execute("SELECT set_config('app.tenant_id', '*', true)")
+                        await conn.execute("SELECT set_config('app.maintenance_sweep', 'true', true)")
                         await conn.execute(rendered_sql)
                         await conn.execute(
                             """
@@ -580,6 +584,8 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                     await conn.execute(
                         "SELECT provision_tenant_memory_partitions($1)", default_tenant
                     )
+                self._act_r_cols_available = None
+                self._outbox_lease_cols_available = None
             finally:
                 try:
                     await conn.execute("SELECT pg_advisory_unlock($1)", advisory_lock_id)
@@ -832,6 +838,7 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                         )
 
             # 2. Insert new episodic records
+            has_act_r_cols = await self._has_act_r_columns(conn)
             for ep in episodes:
                 persisted_meta = dict(ep.metadata or {})
                 if ep.primary_abstraction:
@@ -840,24 +847,77 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                     persisted_meta["cue_anchors"] = list(ep.cue_anchors)
                 if ep.expires_at:
                     persisted_meta["expires_at"] = ep.expires_at
-                await conn.execute(
-                    """
-                    INSERT INTO episodic_memories
-                        (episode_id, tenant_id, app_name, user_id, session_id, namespace, author, content_text, embedding, custom_metadata)
-                    VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9::vector, $10::jsonb)
-                    ON CONFLICT (tenant_id, episode_id) DO NOTHING
-                    """,
-                    ep.episode_id,
-                    ep.tenant_id,
-                    ep.app_name,
-                    ep.user_id,
-                    ep.session_id,
-                    ep.namespace,
-                    ep.author,
-                    ep.content_text,
-                    str(ep.embedding),
-                    json.dumps(persisted_meta),
+                persisted_meta["access_count"] = max(1, int(ep.access_count or 1))
+                persisted_meta["importance_score"] = round(
+                    min(1.0, max(0.0, float(ep.importance_score))), 4
                 )
+                if ep.last_accessed_at:
+                    persisted_meta["last_accessed_at"] = ep.last_accessed_at
+                ep_created_dt = (
+                    ep.created_at
+                    if ep.created_at.tzinfo is not None
+                    else ep.created_at.replace(tzinfo=timezone.utc)
+                )
+                if has_act_r_cols:
+                    last_acc_dt: datetime | None = None
+                    if ep.last_accessed_at:
+                        raw_la = ep.last_accessed_at.strip()
+                        if raw_la.endswith("Z"):
+                            raw_la = raw_la[:-1] + "+00:00"
+                        try:
+                            parsed_la = datetime.fromisoformat(raw_la)
+                            last_acc_dt = (
+                                parsed_la
+                                if parsed_la.tzinfo is not None
+                                else parsed_la.replace(tzinfo=timezone.utc)
+                            )
+                        except ValueError:
+                            last_acc_dt = None
+                    await conn.execute(
+                        """
+                        INSERT INTO episodic_memories
+                            (episode_id, tenant_id, app_name, user_id, session_id, namespace, author,
+                             content_text, embedding, created_at, custom_metadata,
+                             access_count, last_accessed_at, importance_score)
+                        VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9::vector, $10, $11::jsonb, $12, $13, $14)
+                        ON CONFLICT (tenant_id, episode_id) DO NOTHING
+                        """,
+                        ep.episode_id,
+                        ep.tenant_id,
+                        ep.app_name,
+                        ep.user_id,
+                        ep.session_id,
+                        ep.namespace,
+                        ep.author,
+                        ep.content_text,
+                        str(ep.embedding),
+                        ep_created_dt,
+                        json.dumps(persisted_meta),
+                        int(persisted_meta["access_count"]),
+                        last_acc_dt,
+                        float(persisted_meta["importance_score"]),
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        INSERT INTO episodic_memories
+                            (episode_id, tenant_id, app_name, user_id, session_id, namespace, author,
+                             content_text, embedding, created_at, custom_metadata)
+                        VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9::vector, $10, $11::jsonb)
+                        ON CONFLICT (tenant_id, episode_id) DO NOTHING
+                        """,
+                        ep.episode_id,
+                        ep.tenant_id,
+                        ep.app_name,
+                        ep.user_id,
+                        ep.session_id,
+                        ep.namespace,
+                        ep.author,
+                        ep.content_text,
+                        str(ep.embedding),
+                        ep_created_dt,
+                        json.dumps(persisted_meta),
+                    )
 
             # 3. Upsert ontology seed index vertices
             for v in vertex_upserts:
@@ -1059,6 +1119,39 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
             meta = dict(raw_meta)
         else:
             meta = {}
+        raw_acc = r.get("access_count")
+        meta_acc = meta.get("access_count")
+        if raw_acc is not None:
+            acc_cnt = max(1, int(raw_acc))
+        elif isinstance(meta_acc, (int, float)):
+            acc_cnt = max(1, int(meta_acc))
+        else:
+            acc_cnt = 1
+
+        raw_last = r.get("last_accessed_at")
+        if isinstance(raw_last, datetime):
+            last_iso: str | None = raw_last.isoformat()
+        elif raw_last is not None:
+            last_iso = str(raw_last)
+        elif meta.get("last_accessed_at"):
+            last_iso = str(meta["last_accessed_at"])
+        else:
+            last_iso = None
+
+        raw_imp = r.get("importance_score")
+        meta_imp = meta.get("importance_score")
+        if raw_imp is not None:
+            imp_val = min(1.0, max(0.0, float(raw_imp)))
+        elif isinstance(meta_imp, (int, float)) and not isinstance(meta_imp, bool):
+            imp_val = min(1.0, max(0.0, float(meta_imp)))
+        else:
+            imp_val = 0.5
+
+        meta.setdefault("access_count", acc_cnt)
+        meta.setdefault("importance_score", imp_val)
+        if last_iso:
+            meta.setdefault("last_accessed_at", last_iso)
+
         return EpisodicRecord(
             episode_id=r["episode_id"],
             tenant_id=ctx.tenant_id,
@@ -1074,6 +1167,9 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
             embedding=[],
             created_at=r["created_at"],
             expires_at=meta.get("expires_at"),
+            access_count=acc_cnt,
+            last_accessed_at=last_iso,
+            importance_score=imp_val,
             metadata=meta,
         )
 
@@ -1139,13 +1235,21 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         limit: int = 4,
     ) -> list[EpisodicRecord]:
         async with self._rls_tx(ctx) as conn:
+            has_act_r = await self._has_act_r_columns(conn)
+            extra_cols = ", access_count, last_accessed_at, importance_score" if has_act_r else ""
+            arch_clause = (
+                "AND archived_at IS NULL AND COALESCE(custom_metadata->>'reconciled_status', '') != 'ARCHIVED_ACT_R'"
+                if has_act_r
+                else "AND COALESCE(custom_metadata->>'reconciled_status', '') != 'ARCHIVED_ACT_R'"
+            )
             rows = await conn.fetch(
-                """
+                f"""
                 SELECT episode_id::text, session_id, namespace, author, content_text,
-                       created_at, custom_metadata,
+                       created_at, custom_metadata{extra_cols},
                        1 - (embedding <=> $1::vector) AS sim
                 FROM episodic_memories
                 WHERE tenant_id = $3 AND app_name = $4 AND user_id = $5
+                  {arch_clause}
                 ORDER BY embedding <=> $1::vector
                 LIMIT $2
                 """,
@@ -1294,15 +1398,22 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
     ) -> list[EpisodicRecord]:
         valid_uuids: list[str] = []
         for eid in episode_ids:
-            if eid and len(eid) >= 32:
-                valid_uuids.append(eid)
+            if not eid:
+                continue
+            try:
+                uuid.UUID(str(eid))
+                valid_uuids.append(str(eid))
+            except ValueError:
+                continue
         if not valid_uuids:
             return []
         async with self._rls_tx(ctx) as conn:
+            has_act_r = await self._has_act_r_columns(conn)
+            extra_cols = ", access_count, last_accessed_at, importance_score" if has_act_r else ""
             rows = await conn.fetch(
-                """
+                f"""
                 SELECT episode_id::text, session_id, namespace, author, content_text,
-                       created_at, custom_metadata
+                       created_at, custom_metadata{extra_cols}
                 FROM episodic_memories
                 WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3
                   AND episode_id = ANY($4::uuid[])
@@ -1335,15 +1446,23 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         or_tsquery = " OR ".join(terms[:16])
         pool_limit = max(limit * 6, 96)
         async with self._rls_tx(ctx) as conn:
+            has_act_r = await self._has_act_r_columns(conn)
+            extra_cols = ", m.access_count, m.last_accessed_at, m.importance_score" if has_act_r else ""
+            arch_clause = (
+                "AND m.archived_at IS NULL AND COALESCE(m.custom_metadata->>'reconciled_status', '') != 'ARCHIVED_ACT_R'"
+                if has_act_r
+                else "AND COALESCE(m.custom_metadata->>'reconciled_status', '') != 'ARCHIVED_ACT_R'"
+            )
             rows = await conn.fetch(
-                """
+                f"""
                 WITH corpus_stats AS (
                     SELECT COUNT(*)::int AS n_docs
-                    FROM episodic_memories
-                    WHERE tenant_id = $2 AND app_name = $3 AND user_id = $4
+                    FROM episodic_memories m
+                    WHERE m.tenant_id = $2 AND m.app_name = $3 AND m.user_id = $4
+                      {arch_clause}
                 )
                 SELECT m.episode_id::text, m.session_id, m.namespace, m.author, m.content_text,
-                       m.created_at, m.custom_metadata,
+                       m.created_at, m.custom_metadata{extra_cols},
                        ts_rank_cd(
                            to_tsvector(
                                'english',
@@ -1358,6 +1477,7 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                 FROM episodic_memories m
                 CROSS JOIN corpus_stats cs
                 WHERE m.tenant_id = $2 AND m.app_name = $3 AND m.user_id = $4
+                  {arch_clause}
                   AND to_tsvector(
                           'english',
                           COALESCE(m.author, '') || ' ' ||
@@ -1485,6 +1605,25 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
             )
         )
         return self._outbox_lease_cols_available
+
+    async def _has_act_r_columns(self, conn: Any) -> bool:
+        if self._act_r_cols_available is True:
+            return True
+        found = bool(
+            await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'episodic_memories'
+                      AND column_name = 'access_count'
+                )
+                """
+            )
+        )
+        if found:
+            self._act_r_cols_available = True
+        return found
 
     async def fetch_pending_outbox(
         self, batch_size: int = 25, lease_sec: int = 60
@@ -1990,15 +2129,28 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
             return len(rows)
 
     async def list_user_episodes(
-        self, ctx: PlatformTenantContext, limit: int = 50
+        self,
+        ctx: PlatformTenantContext,
+        limit: int = 50,
+        *,
+        include_archived: bool = False,
     ) -> list[EpisodicRecord]:
         async with self._rls_tx(ctx) as conn:
+            has_act_r = await self._has_act_r_columns(conn)
+            extra_cols = ", access_count, last_accessed_at, importance_score" if has_act_r else ""
+            if include_archived:
+                arch_clause = ""
+            elif has_act_r:
+                arch_clause = "AND archived_at IS NULL AND COALESCE(custom_metadata->>'reconciled_status', '') != 'ARCHIVED_ACT_R'"
+            else:
+                arch_clause = "AND COALESCE(custom_metadata->>'reconciled_status', '') != 'ARCHIVED_ACT_R'"
             rows = await conn.fetch(
-                """
+                f"""
                 SELECT episode_id::text, session_id, namespace, author, content_text,
-                       created_at, custom_metadata
+                       created_at, custom_metadata{extra_cols}
                 FROM episodic_memories
                 WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3
+                  {arch_clause}
                 ORDER BY created_at DESC
                 LIMIT $4
                 """,
@@ -2015,16 +2167,290 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
         episode_id: str,
         metadata_patch: dict,
     ) -> str | None:
+        import math
+
+        try:
+            uuid.UUID(str(episode_id))
+        except ValueError:
+            return None
+
+        def _parse_opt_dt(val: Any) -> datetime | None:
+            if val is None:
+                return None
+            if isinstance(val, datetime):
+                return val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+            raw_s = str(val).strip()
+            if not raw_s:
+                return None
+            if raw_s.endswith("Z"):
+                raw_s = raw_s[:-1] + "+00:00"
+            dt = datetime.fromisoformat(raw_s)
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
         async with self._rls_tx(ctx) as conn:
-            row = await conn.fetchrow(
-                """
-                UPDATE episodic_memories
-                SET custom_metadata = COALESCE(custom_metadata, '{}'::jsonb) || $3::jsonb
-                WHERE tenant_id = $1 AND episode_id = $2::uuid
-                RETURNING content_text
-                """,
-                ctx.tenant_id,
-                episode_id,
-                json.dumps(metadata_patch),
-            )
+            has_act_r = await self._has_act_r_columns(conn)
+            if has_act_r:
+                set_parts = ["custom_metadata = COALESCE(custom_metadata, '{}'::jsonb) || $5::jsonb"]
+                params: list[Any] = [
+                    ctx.tenant_id,
+                    ctx.app_name,
+                    ctx.user_id,
+                    str(episode_id),
+                    json.dumps(metadata_patch),
+                ]
+                if "access_count" in metadata_patch:
+                    raw_ac = metadata_patch["access_count"]
+                    if (
+                        isinstance(raw_ac, (int, float))
+                        and not isinstance(raw_ac, bool)
+                        and math.isfinite(float(raw_ac))
+                    ):
+                        params.append(max(1, int(raw_ac)))
+                        set_parts.append(f"access_count = ${len(params)}")
+                if "importance_score" in metadata_patch:
+                    raw_im = metadata_patch["importance_score"]
+                    if (
+                        isinstance(raw_im, (int, float))
+                        and not isinstance(raw_im, bool)
+                        and math.isfinite(float(raw_im))
+                    ):
+                        params.append(min(1.0, max(0.0, float(raw_im))))
+                        set_parts.append(f"importance_score = ${len(params)}")
+                if "last_accessed_at" in metadata_patch:
+                    params.append(_parse_opt_dt(metadata_patch["last_accessed_at"]))
+                    set_parts.append(f"last_accessed_at = ${len(params)}")
+                if "archived_at" in metadata_patch:
+                    params.append(_parse_opt_dt(metadata_patch["archived_at"]))
+                    set_parts.append(f"archived_at = ${len(params)}")
+
+                row = await conn.fetchrow(
+                    f"""
+                    UPDATE episodic_memories
+                    SET {', '.join(set_parts)}
+                    WHERE tenant_id = $1
+                      AND app_name = $2
+                      AND user_id = $3
+                      AND episode_id = $4::uuid
+                    RETURNING content_text
+                    """,
+                    *params,
+                )
+            else:
+                row = await conn.fetchrow(
+                    """
+                    UPDATE episodic_memories
+                    SET custom_metadata = COALESCE(custom_metadata, '{}'::jsonb) || $5::jsonb
+                    WHERE tenant_id = $1
+                      AND app_name = $2
+                      AND user_id = $3
+                      AND episode_id = $4::uuid
+                    RETURNING content_text
+                    """,
+                    ctx.tenant_id,
+                    ctx.app_name,
+                    ctx.user_id,
+                    str(episode_id),
+                    json.dumps(metadata_patch),
+                )
             return str(row["content_text"]) if row else None
+
+    async def record_episode_access(
+        self,
+        ctx: PlatformTenantContext,
+        episode_ids: Sequence[str],
+        accessed_at_iso: str | None = None,
+    ) -> int:
+        """
+        Atomically increments ACT-R `access_count`, sets monotonic `last_accessed_at`,
+        and updates the bounded 16-entry sorted `custom_metadata['access_timestamps']`
+        ring buffer inside a single RLS-enforced PostgreSQL transaction (`_rls_tx`)
+        with deterministic `ORDER BY episode_id ASC FOR UPDATE` row locking.
+        """
+        valid_uuids: list[str] = []
+        seen: set[str] = set()
+        for eid in episode_ids:
+            if not eid:
+                continue
+            s_eid = str(eid)
+            if s_eid in seen:
+                continue
+            try:
+                uuid.UUID(s_eid)
+                valid_uuids.append(s_eid)
+                seen.add(s_eid)
+            except ValueError:
+                continue
+        if not valid_uuids:
+            return 0
+        valid_uuids.sort()
+
+        if accessed_at_iso and accessed_at_iso.strip():
+            raw_ts = accessed_at_iso.strip()
+            if raw_ts.endswith("Z"):
+                raw_ts = raw_ts[:-1] + "+00:00"
+            acc_dt = datetime.fromisoformat(raw_ts)
+            if acc_dt.tzinfo is None:
+                acc_dt = acc_dt.replace(tzinfo=timezone.utc)
+        else:
+            acc_dt = datetime.now(timezone.utc)
+
+        acc_iso = acc_dt.isoformat()
+        acc_epoch = round(acc_dt.timestamp(), 3)
+
+        async with self._rls_tx(ctx) as conn:
+            has_act_r = await self._has_act_r_columns(conn)
+            if has_act_r:
+                rows = await conn.fetch(
+                    """
+                    WITH locked AS (
+                        SELECT episode_id
+                        FROM episodic_memories
+                        WHERE tenant_id = $1
+                          AND app_name = $2
+                          AND user_id = $3
+                          AND episode_id = ANY($4::uuid[])
+                        ORDER BY episode_id ASC
+                        FOR UPDATE
+                    )
+                    UPDATE episodic_memories m
+                    SET access_count = COALESCE(m.access_count, 1) + 1,
+                        last_accessed_at = GREATEST(
+                            COALESCE(m.last_accessed_at, '-infinity'::timestamptz),
+                            $5::timestamptz
+                        ),
+                        custom_metadata = jsonb_set(
+                            jsonb_set(
+                                jsonb_set(
+                                    COALESCE(m.custom_metadata, '{}'::jsonb),
+                                    '{access_count}',
+                                    to_jsonb(COALESCE(m.access_count, 1) + 1),
+                                    true
+                                ),
+                                '{last_accessed_at}',
+                                to_jsonb(
+                                    CASE
+                                        WHEN m.last_accessed_at IS NOT NULL AND m.last_accessed_at > $5::timestamptz
+                                        THEN to_char(m.last_accessed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"+00:00"')
+                                        ELSE $7::text
+                                    END
+                                ),
+                                true
+                            ),
+                            '{access_timestamps}',
+                            (
+                                SELECT COALESCE(
+                                    jsonb_agg(to_jsonb(ts_num) ORDER BY ts_num ASC),
+                                    to_jsonb(ARRAY[$6::double precision])
+                                )
+                                FROM (
+                                    SELECT ts_num
+                                    FROM (
+                                        SELECT (elem #>> '{}')::double precision AS ts_num
+                                        FROM jsonb_array_elements(
+                                            CASE
+                                                WHEN jsonb_typeof(COALESCE(m.custom_metadata, '{}'::jsonb)->'access_timestamps') = 'array'
+                                                     AND jsonb_array_length(COALESCE(m.custom_metadata, '{}'::jsonb)->'access_timestamps') > 0
+                                                THEN COALESCE(m.custom_metadata, '{}'::jsonb)->'access_timestamps'
+                                                ELSE to_jsonb(ARRAY[ROUND(EXTRACT(EPOCH FROM m.created_at)::numeric, 3)::double precision])
+                                            END
+                                        ) AS t(elem)
+                                        WHERE jsonb_typeof(elem) = 'number'
+                                        UNION ALL
+                                        SELECT $6::double precision AS ts_num
+                                    ) all_ts
+                                    ORDER BY ts_num DESC
+                                    LIMIT 16
+                                ) recent_16
+                            ),
+                            true
+                        )
+                    FROM locked l
+                    WHERE m.tenant_id = $1
+                      AND m.app_name = $2
+                      AND m.user_id = $3
+                      AND m.episode_id = l.episode_id
+                    RETURNING m.episode_id::text
+                    """,
+                    ctx.tenant_id,
+                    ctx.app_name,
+                    ctx.user_id,
+                    valid_uuids,
+                    acc_dt,
+                    acc_epoch,
+                    acc_iso,
+                )
+            else:
+                rows = await conn.fetch(
+                    """
+                    WITH locked AS (
+                        SELECT episode_id
+                        FROM episodic_memories
+                        WHERE tenant_id = $1
+                          AND app_name = $2
+                          AND user_id = $3
+                          AND episode_id = ANY($4::uuid[])
+                        ORDER BY episode_id ASC
+                        FOR UPDATE
+                    )
+                    UPDATE episodic_memories m
+                    SET custom_metadata = jsonb_set(
+                            jsonb_set(
+                                jsonb_set(
+                                    COALESCE(m.custom_metadata, '{}'::jsonb),
+                                    '{access_count}',
+                                    to_jsonb(
+                                        CASE
+                                            WHEN (m.custom_metadata->>'access_count') ~ '^[0-9]{1,9}$'
+                                            THEN (m.custom_metadata->>'access_count')::int + 1
+                                            ELSE 2
+                                        END
+                                    ),
+                                    true
+                                ),
+                                '{last_accessed_at}',
+                                to_jsonb($6::text),
+                                true
+                            ),
+                            '{access_timestamps}',
+                            (
+                                SELECT COALESCE(
+                                    jsonb_agg(to_jsonb(ts_num) ORDER BY ts_num ASC),
+                                    to_jsonb(ARRAY[$5::double precision])
+                                )
+                                FROM (
+                                    SELECT ts_num
+                                    FROM (
+                                        SELECT (elem #>> '{}')::double precision AS ts_num
+                                        FROM jsonb_array_elements(
+                                            CASE
+                                                WHEN jsonb_typeof(COALESCE(m.custom_metadata, '{}'::jsonb)->'access_timestamps') = 'array'
+                                                     AND jsonb_array_length(COALESCE(m.custom_metadata, '{}'::jsonb)->'access_timestamps') > 0
+                                                THEN COALESCE(m.custom_metadata, '{}'::jsonb)->'access_timestamps'
+                                                ELSE to_jsonb(ARRAY[ROUND(EXTRACT(EPOCH FROM m.created_at)::numeric, 3)::double precision])
+                                            END
+                                        ) AS t(elem)
+                                        WHERE jsonb_typeof(elem) = 'number'
+                                        UNION ALL
+                                        SELECT $5::double precision AS ts_num
+                                    ) all_ts
+                                    ORDER BY ts_num DESC
+                                    LIMIT 16
+                                ) recent_16
+                            ),
+                            true
+                        )
+                    FROM locked l
+                    WHERE m.tenant_id = $1
+                      AND m.app_name = $2
+                      AND m.user_id = $3
+                      AND m.episode_id = l.episode_id
+                    RETURNING m.episode_id::text
+                    """,
+                    ctx.tenant_id,
+                    ctx.app_name,
+                    ctx.user_id,
+                    valid_uuids,
+                    acc_epoch,
+                    acc_iso,
+                )
+            return len(rows)

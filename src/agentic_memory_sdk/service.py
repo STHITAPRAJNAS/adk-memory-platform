@@ -20,6 +20,7 @@ from ._adk_types import (
     Session,
     types,
 )
+from .act_r import ActRActivationEngine
 
 from .adapters.redis_playbook import RedisPlaybookAndWorkingAdapter
 from .adapters.session_stores import (
@@ -821,6 +822,8 @@ class CompositeMemoryService(
         batch_episode_by_id: dict[str, EpisodicRecord] = {}
         pending_reconciliation_patches: list[dict[str, Any]] = []
         pending_revisions: list[MemoryRevisionRecord] = []
+        hash_to_episode_id: dict[str, str] = {}
+        rehearsed_noop_ids: list[str] = []
         reconcile_total_ms = 0.0
         reconcile_noop_count = 0
         reconcile_updated_count = 0
@@ -876,15 +879,25 @@ class CompositeMemoryService(
                     ]
                     self.observability.inc("reconciliation_db_fetches")
                     for existing_ep in reconciliation_pool:
-                        if existing_ep.metadata.get("reconciled_status") in ("SUPERSEDED", "RESOLVED"):
+                        if existing_ep.metadata.get("reconciled_status") in (
+                            "SUPERSEDED",
+                            "RESOLVED",
+                            "ARCHIVED_ACT_R",
+                        ):
+                            stale_h = existing_ep.metadata.get("content_sha256")
+                            if stale_h:
+                                seen_hashes.discard(str(stale_h))
                             continue
                         ex_hash = existing_ep.metadata.get("content_sha256")
                         if ex_hash:
                             seen_hashes.add(str(ex_hash))
-                if content_sha256 in seen_hashes:
+                            hash_to_episode_id[str(ex_hash)] = existing_ep.episode_id
+                if content_sha256 in hash_to_episode_id:
+                    rehearsed_noop_ids.append(hash_to_episode_id[content_sha256])
                     self.observability.inc("content_hash_dedup_hits")
                     reconcile_noop_count += 1
                     continue
+                seen_hashes.discard(content_sha256)
 
             ep_meta = dict(sanitized_custom_meta)
             ep_meta["session_turn_index"] = session_turn_idx
@@ -976,6 +989,8 @@ class CompositeMemoryService(
                 )
                 reconcile_total_ms += (time.perf_counter() - t_rec0) * 1000.0
                 if reconcile_decision.action == "NOOP":
+                    if reconcile_decision.target_episode_id:
+                        rehearsed_noop_ids.append(reconcile_decision.target_episode_id)
                     reconcile_noop_count += 1
                     continue
                 if reconcile_decision.action in ("UPDATE", "RESOLVE") and reconcile_decision.target_episode_id:
@@ -1080,6 +1095,12 @@ class CompositeMemoryService(
             self.observability.inc("reconcile_noop", reconcile_noop_count)
 
         if not episodic_records:
+            if rehearsed_noop_ids and hasattr(self.episodic_store, "record_episode_access"):
+                unique_rehearsed = list(dict.fromkeys(rehearsed_noop_ids))
+                await getattr(self.episodic_store, "record_episode_access")(
+                    ctx, unique_rehearsed
+                )
+                self.observability.inc("act_r_rehearsals", len(unique_rehearsed))
             return
 
         # Link consecutive non-ephemeral turns within this session batch bidirectionally
@@ -1435,6 +1456,12 @@ class CompositeMemoryService(
                 revisions=pending_revisions,
             )
         self.observability.inc("episodes_ingested", ingested_turn_count)
+        if rehearsed_noop_ids and hasattr(self.episodic_store, "record_episode_access"):
+            unique_rehearsed = list(dict.fromkeys(rehearsed_noop_ids))
+            await getattr(self.episodic_store, "record_episode_access")(
+                ctx, unique_rehearsed
+            )
+            self.observability.inc("act_r_rehearsals", len(unique_rehearsed))
         if reconcile_updated_count:
             self.observability.inc("reconcile_updated", reconcile_updated_count)
         if topical_segments_count:
@@ -1506,6 +1533,8 @@ class CompositeMemoryService(
         Pre-embeds cue anchors and commits reconciliation patches, episodes, seed vertices,
         cue anchors, memory revisions, and the transactional outbox atomically.
         """
+        for ep in episodic_records:
+            ActRActivationEngine.initialize_episode_state(ep)
         cue_records = await self._build_episode_cue_anchor_records(ctx, episodic_records)
         t_commit0 = time.perf_counter()
         split_semantic = self.semantic_store is not self.episodic_store
@@ -1825,6 +1854,8 @@ class CompositeMemoryService(
         session_id: str | None = None,
         recency_weight: float | None = None,
         recency_half_life_days: float | None = None,
+        decay_mode: str | None = None,
+        record_rehearsal: bool | None = None,
         policy_llm_fn: Any = None,
         grpo_controller: Any = None,
         query_decomposer_llm_fn: Any = None,
@@ -1853,6 +1884,8 @@ class CompositeMemoryService(
             session_id=session_id,
             recency_weight=recency_weight,
             recency_half_life_days=recency_half_life_days,
+            decay_mode=decay_mode,
+            record_rehearsal=record_rehearsal,
             policy_llm_fn=policy_llm_fn,
             grpo_controller=grpo_controller,
             query_decomposer_llm_fn=query_decomposer_llm_fn,
@@ -1962,6 +1995,8 @@ class CompositeMemoryService(
         session_id: str | None = None,
         recency_weight: float | None = None,
         recency_half_life_days: float | None = None,
+        decay_mode: str | None = None,
+        record_rehearsal: bool | None = None,
         policy_llm_fn: Any = None,
         grpo_controller: Any = None,
         query_decomposer_llm_fn: Any = None,
@@ -2023,6 +2058,8 @@ class CompositeMemoryService(
                 session_id=session_id,
                 recency_weight=recency_weight,
                 recency_half_life_days=recency_half_life_days,
+                decay_mode=decay_mode,
+                record_rehearsal=record_rehearsal,
                 policy_llm_fn=policy_llm_fn,
                 grpo_controller=grpo_controller,
                 query_decomposer_llm_fn=query_decomposer_llm_fn,
@@ -2054,6 +2091,8 @@ class CompositeMemoryService(
         session_id: str | None = None,
         recency_weight: float | None = None,
         recency_half_life_days: float | None = None,
+        decay_mode: str | None = None,
+        record_rehearsal: bool | None = None,
         policy_llm_fn: Any = None,
         grpo_controller: Any = None,
         query_decomposer_llm_fn: Any = None,
@@ -2062,6 +2101,24 @@ class CompositeMemoryService(
         import time as _time
 
         ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
+        pol = ctx.tbox.retention_policy
+        if decay_mode is None or str(decay_mode).strip().lower() == "auto":
+            if pol.decay_model == "act_r" and pol.enable_recency_decay:
+                eff_decay_mode = "act_r"
+            elif recency_weight is not None or (
+                pol.enable_recency_decay and recency_half_life_days is not None
+            ):
+                eff_decay_mode = "exponential"
+            else:
+                eff_decay_mode = "none"
+        else:
+            norm_dm = str(decay_mode).strip().lower()
+            if norm_dm not in ("act_r", "exponential", "none"):
+                raise ValueError(
+                    f"Unsupported decay_mode '{decay_mode}'. Choose from: auto, exponential, act_r, none."
+                )
+            eff_decay_mode = norm_dm
+
         q_mode = HarmonicQueryMode(query_mode)
         strategy = RetrievalStrategy(retrieval_strategy)
         q_vec = await self.embedder.embed(query)
@@ -2095,6 +2152,9 @@ class CompositeMemoryService(
                 policy_llm_fn=eff_policy_llm_fn if eff_grpo is None else None,
                 grpo_controller=eff_grpo,
             )
+            has_struct_filter_pol = bool(
+                topics or entities or created_after or created_before or session_id
+            )
             (seeds, matched_playbooks), (episodes, retrieval_trace) = await asyncio.gather(
                 asyncio.gather(
                     self.semantic_store.hybrid_seed_search(ctx, query, q_vec, limit=8),
@@ -2104,7 +2164,7 @@ class CompositeMemoryService(
                     ctx=ctx,
                     query=query,
                     query_mode=q_mode,
-                    top_k=6,
+                    top_k=20 if has_struct_filter_pol else (16 if eff_decay_mode == "act_r" else 6),
                     decompose_query=decompose_query,
                     enable_relevance_filter=enable_relevance_filter,
                     hydrate_parent_segments=hydrate_parent_segments,
@@ -2159,18 +2219,19 @@ class CompositeMemoryService(
                     )
                 )
 
+            has_struct_filter = bool(
+                topics or entities or created_after or created_before or session_id
+            )
             if plan is not None and (plan.is_compound or len(plan.sub_queries) > 1 or plan.exact_phrases):
-                has_struct_filter = bool(topics or entities or created_after or created_before or session_id)
                 ep_coro = HarmonicWeightedRRF.retrieve_multi_query(
                     ctx=ctx,
                     seed_store=self.episodic_store,
                     embedder=self.embedder,
                     plan=plan,
                     query_mode=q_mode,
-                    limit=20 if has_struct_filter else 6,
+                    limit=20 if has_struct_filter else (16 if eff_decay_mode == "act_r" else 6),
                 )
             else:
-                has_struct_filter = bool(topics or entities or created_after or created_before or session_id)
                 ep_coro = HarmonicWeightedRRF.retrieve_episodes(
                     ctx=ctx,
                     seed_store=self.episodic_store,
@@ -2178,7 +2239,7 @@ class CompositeMemoryService(
                     query_text=query,
                     query_embedding=q_vec,
                     query_mode=q_mode,
-                    limit=20 if has_struct_filter else 5,
+                    limit=20 if has_struct_filter else (16 if eff_decay_mode == "act_r" else 5),
                 )
 
             seeds, episodes, matched_playbooks = await asyncio.gather(
@@ -2334,9 +2395,12 @@ class CompositeMemoryService(
                 filtered_facts.append(gf)
             graph_facts = filtered_facts
 
+        has_any_filter = bool(
+            topics or entities or created_after or created_before or session_id
+        )
         active_episodes: list[EpisodicRecord] = []
         for ep in episodes:
-            if ep.metadata.get("reconciled_status") == "SUPERSEDED":
+            if ep.metadata.get("reconciled_status") in ("SUPERSEDED", "ARCHIVED_ACT_R"):
                 continue
             exp_ts = ep.expires_at or ep.metadata.get("expires_at")
             if exp_ts and str(exp_ts) <= now_iso:
@@ -2366,39 +2430,98 @@ class CompositeMemoryService(
                     continue
             active_episodes.append(ep)
 
-        eff_recency_w = (
-            float(recency_weight)
-            if recency_weight is not None
-            else (
-                ctx.tbox.retention_policy.recency_boost_weight
-                if ctx.tbox.retention_policy.enable_recency_decay and recency_half_life_days is not None
-                else 0.0
+        if eff_decay_mode == "act_r" and active_episodes:
+            raw_act_w = (
+                float(recency_weight)
+                if recency_weight is not None
+                else float(pol.recency_boost_weight)
             )
-        )
-        if recency_weight is not None and eff_recency_w > 0.0:
-            eff_hl = (
-                float(recency_half_life_days)
-                if recency_half_life_days is not None
-                else ctx.tbox.retention_policy.decay_half_life_days
-            )
-            scored_eps: list[tuple[float, int, EpisodicRecord]] = []
+            eff_act_w = min(1.0, max(0.0, raw_act_w)) if math.isfinite(raw_act_w) else 0.0
+            scored_act: list[tuple[float, int, EpisodicRecord]] = []
             for rank_idx, ep in enumerate(active_episodes):
-                base_sem = ep.score if ep.score > 0.0 else max(0.15, 1.0 - (rank_idx * 0.1))
-                if ep.metadata.get("pinned_cognitive"):
-                    rec_factor = 1.0
-                else:
-                    ep_dt = (
-                        ep.created_at
-                        if ep.created_at.tzinfo is not None
-                        else ep.created_at.replace(tzinfo=timezone.utc)
+                ep_copy = ep.model_copy(update={"metadata": dict(ep.metadata)})
+                base_sem = (
+                    ep_copy.score
+                    if ep_copy.score > 0.0
+                    else max(0.15, 1.0 - (rank_idx * 0.08))
+                )
+                act_res = ActRActivationEngine.compute_activation(
+                    ep_copy,
+                    now_dt=now_dt,
+                    decay_d=pol.act_r_decay_d,
+                    threshold_tau=pol.act_r_threshold_tau,
+                    noise_s=pol.act_r_noise_s,
+                    importance_weight=pol.act_r_importance_weight,
+                )
+                ep_copy.metadata["act_r_activation"] = round(act_res.total_activation, 4)
+                ep_copy.metadata["act_r_probability"] = round(act_res.retrieval_probability, 4)
+                ep_copy.access_count = act_res.access_count
+                ep_copy.importance_score = act_res.importance_score
+                act_factor = (
+                    max(0.85, act_res.retrieval_probability)
+                    if ep_copy.metadata.get("pinned_cognitive")
+                    else act_res.retrieval_probability
+                )
+                blended = (base_sem * (1.0 - eff_act_w)) + (act_factor * eff_act_w)
+                ep_copy.score = round(blended, 4)
+                scored_act.append((blended, -rank_idx, ep_copy))
+
+            scored_act.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            expanded_working_set = bool(
+                hydrate_parent_segments
+                or hydrate_session_window
+                or strategy in (RetrievalStrategy.ITERATIVE_POLICY, RetrievalStrategy.GRPO_POLICY)
+            )
+            post_limit = (
+                max(20, len(scored_act))
+                if (has_any_filter or expanded_working_set)
+                else 6
+            )
+            top_act_eps = [item[2] for item in scored_act[:post_limit]]
+            if chronological_order:
+                top_act_eps.sort(
+                    key=lambda e: (
+                        (
+                            e.created_at
+                            if e.created_at.tzinfo is not None
+                            else e.created_at.replace(tzinfo=timezone.utc)
+                        ),
+                        int(e.metadata.get("session_turn_index", 0) or 0),
                     )
-                    age_days = max(0.0, (now_dt - ep_dt).total_seconds() / 86400.0)
-                    rec_factor = math.exp(-math.log(2.0) * age_days / max(0.001, eff_hl))
-                blended = (base_sem * (1.0 - eff_recency_w)) + (rec_factor * eff_recency_w)
-                ep.score = round(blended, 4)
-                scored_eps.append((blended, -rank_idx, ep))
-            if not chronological_order:
-                scored_eps.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                )
+            active_episodes = top_act_eps
+        elif eff_decay_mode == "exponential" and active_episodes:
+            raw_rec_w = (
+                float(recency_weight)
+                if recency_weight is not None
+                else float(pol.recency_boost_weight)
+            )
+            eff_recency_w = min(1.0, max(0.0, raw_rec_w)) if math.isfinite(raw_rec_w) else 0.0
+            if eff_recency_w > 0.0:
+                eff_hl = (
+                    float(recency_half_life_days)
+                    if recency_half_life_days is not None
+                    else pol.decay_half_life_days
+                )
+                scored_eps: list[tuple[float, int, EpisodicRecord]] = []
+                for rank_idx, ep in enumerate(active_episodes):
+                    ep_copy = ep.model_copy(update={"metadata": dict(ep.metadata)})
+                    base_sem = ep_copy.score if ep_copy.score > 0.0 else max(0.15, 1.0 - (rank_idx * 0.1))
+                    if ep_copy.metadata.get("pinned_cognitive"):
+                        rec_factor = 1.0
+                    else:
+                        ep_dt = (
+                            ep_copy.created_at
+                            if ep_copy.created_at.tzinfo is not None
+                            else ep_copy.created_at.replace(tzinfo=timezone.utc)
+                        )
+                        age_days = max(0.0, (now_dt - ep_dt).total_seconds() / 86400.0)
+                        rec_factor = math.exp(-math.log(2.0) * age_days / max(0.001, eff_hl))
+                    blended = (base_sem * (1.0 - eff_recency_w)) + (rec_factor * eff_recency_w)
+                    ep_copy.score = round(blended, 4)
+                    scored_eps.append((blended, -rank_idx, ep_copy))
+                if not chronological_order:
+                    scored_eps.sort(key=lambda item: (item[0], item[1]), reverse=True)
                 active_episodes = [item[2] for item in scored_eps]
 
         # 3. Token-Budgeted Serialization
@@ -2408,6 +2531,23 @@ class CompositeMemoryService(
             max_tokens=self.max_context_tokens,
             degraded_mode=degraded_mode,
         )
+
+        should_rehearse = (
+            bool(record_rehearsal)
+            if record_rehearsal is not None
+            else bool(pol.record_read_rehearsal)
+        ) and (as_of_iso is None)
+        if (
+            should_rehearse
+            and bounded_episodes
+            and hasattr(self.episodic_store, "record_episode_access")
+        ):
+            rehearse_ids = [ep.episode_id for ep in bounded_episodes if ep.episode_id]
+            if rehearse_ids:
+                await getattr(self.episodic_store, "record_episode_access")(
+                    ctx, rehearse_ids, accessed_at_iso=now_iso
+                )
+                self.observability.inc("act_r_rehearsals", len(rehearse_ids))
 
         entries: list[MemoryEntry] = []
         # Prepend Letta-style self-editable Working Memory Blocks if present

@@ -12,6 +12,7 @@ from ._adk_types import (
     types,
 )
 
+from .act_r import ActRActivationEngine
 from .adapters.session_stores import (
     StaleSessionRevisionError,
 )
@@ -44,7 +45,11 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
     # COGNITIVE LIFECYCLE, MEMORY REVISIONS, MANUAL EDIT & WORKING BLOCKS
     # ========================================================================
     async def _fetch_user_episodes_for_reconciliation(
-        self, ctx: PlatformTenantContext, limit: int = 250
+        self,
+        ctx: PlatformTenantContext,
+        limit: int = 250,
+        *,
+        include_archived: bool = False,
     ) -> list[EpisodicRecord]:
         if hasattr(self.seed_store, "episodes"):
             eps_list: list[EpisodicRecord] = getattr(self.seed_store, "episodes")
@@ -54,55 +59,26 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
                 if ep.tenant_id == ctx.tenant_id
                 and ep.user_id == ctx.user_id
                 and ep.app_name == ctx.app_name
-            ][-limit:]
-        if hasattr(self.seed_store, "_get_pool"):
-            import json as _json
-
-            pool = await getattr(self.seed_store, "_get_pool")()
-            async with pool.acquire() as conn:
-                async with conn.transaction():
-                    await conn.execute("SELECT set_config('app.tenant_id', $1, true)", ctx.tenant_id)
-                    await conn.execute("SELECT set_config('app.app_name', $1, true)", ctx.app_name)
-                    await conn.execute("SELECT set_config('app.user_id', $1, true)", ctx.user_id)
-                    rows = await conn.fetch(
-                        """
-                        SELECT episode_id::text, tenant_id, app_name, user_id, session_id,
-                               namespace, author, content_text, created_at, custom_metadata
-                        FROM episodic_memories
-                        WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3
-                        ORDER BY created_at DESC
-                        LIMIT $4
-                        """,
-                        ctx.tenant_id,
-                        ctx.app_name,
-                        ctx.user_id,
-                        limit,
-                    )
-            out: list[EpisodicRecord] = []
-            for r in rows:
-                meta = r["custom_metadata"]
-                if isinstance(meta, str):
-                    meta = _json.loads(meta)
-                out.append(
-                    EpisodicRecord(
-                        episode_id=r["episode_id"],
-                        tenant_id=r["tenant_id"],
-                        app_name=r["app_name"],
-                        user_id=r["user_id"],
-                        session_id=r["session_id"],
-                        namespace=r["namespace"],
-                        author=r["author"],
-                        content_text=r["content_text"],
-                        primary_abstraction=str((meta or {}).get("primary_abstraction", "") or ""),
-                        cue_anchors=list((meta or {}).get("cue_anchors") or []),
-                        created_at=r["created_at"],
-                        expires_at=(meta or {}).get("expires_at"),
-                        metadata=dict(meta or {}),
-                    )
+                and (
+                    include_archived
+                    or ep.metadata.get("reconciled_status") != "ARCHIVED_ACT_R"
                 )
-            return out
+            ][-limit:]
         if hasattr(self.seed_store, "list_user_episodes"):
-            return await getattr(self.seed_store, "list_user_episodes")(ctx, limit=limit)
+            list_fn = getattr(self.seed_store, "list_user_episodes")
+            try:
+                return await list_fn(
+                    ctx, limit=limit, include_archived=include_archived
+                )
+            except TypeError:
+                raw_eps: list[EpisodicRecord] = await list_fn(ctx, limit=limit)
+                if include_archived:
+                    return raw_eps
+                return [
+                    ep
+                    for ep in raw_eps
+                    if ep.metadata.get("reconciled_status") != "ARCHIVED_ACT_R"
+                ]
         return []
 
     async def _apply_reconciliation_to_target(
@@ -184,19 +160,34 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         user_id: str,
         *,
         include_expired: bool = False,
+        include_archived: bool = False,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """Lists stored episodic memories for inspection in the Console UI or API."""
+        """Lists stored episodic memories (with live ACT-R activation telemetry) for inspection in the Console UI or API."""
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
         ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
-        eps = await self._fetch_user_episodes_for_reconciliation(ctx, limit=limit)
-        now_iso = datetime.now(timezone.utc).isoformat()
+        pol = ctx.tbox.retention_policy
+        eps = await self._fetch_user_episodes_for_reconciliation(
+            ctx, limit=limit, include_archived=include_archived
+        )
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
         results: list[dict[str, Any]] = []
         for ep in eps:
+            if ep.metadata.get("reconciled_status") == "ARCHIVED_ACT_R" and not include_archived:
+                continue
             exp_ts = ep.expires_at or ep.metadata.get("expires_at")
             is_expired = bool(exp_ts and str(exp_ts) <= now_iso)
             if is_expired and not include_expired:
                 continue
+            act_res = ActRActivationEngine.compute_activation(
+                ep,
+                now_dt=now_dt,
+                decay_d=pol.act_r_decay_d,
+                threshold_tau=pol.act_r_threshold_tau,
+                noise_s=pol.act_r_noise_s,
+                importance_weight=pol.act_r_importance_weight,
+            )
             results.append(
                 {
                     "episode_id": ep.episode_id,
@@ -212,6 +203,11 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
                     "cue_anchors": ep.cue_anchors or list(ep.metadata.get("cue_anchors") or []),
                     "created_at": ep.created_at.isoformat(),
                     "expires_at": exp_ts,
+                    "access_count": act_res.access_count,
+                    "last_accessed_at": ep.last_accessed_at or ep.metadata.get("last_accessed_at"),
+                    "importance_score": act_res.importance_score,
+                    "act_r_activation": round(act_res.total_activation, 4),
+                    "act_r_probability": round(act_res.retrieval_probability, 4),
                     "metadata": ep.metadata,
                 }
             )
@@ -307,6 +303,7 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
             actor=actor,
         )
         await self._persist_revision(rev)
+        self._recent_content_hashes.pop((tenant_id, clean_app, user_id), None)
         await self.semantic_cache.bump_mutation_watermark(tenant_id, user_id=user_id)
         self.observability.inc("manual_edits")
         return {"status": "updated", "episode_id": episode_id, "revision": rev.model_dump()}
@@ -383,6 +380,7 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
             actor=actor,
         )
         await self._persist_revision(rev)
+        self._recent_content_hashes.pop((tenant_id, clean_app, user_id), None)
         await self.semantic_cache.bump_mutation_watermark(tenant_id, user_id=user_id)
         self.observability.inc("manual_deletes")
         return {"status": "deleted", "episode_id": episode_id, "revision": rev.model_dump()}
@@ -737,34 +735,6 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
         clean_val = self._scrub_text(value)
         blk_key = (tenant_id, clean_app, user_id, label)
-        existing = self.working_memory_blocks.get(blk_key)
-        prev_val = existing.value if existing else None
-        if existing and mode == "append":
-            combined = f"{existing.value}\n{clean_val}".strip() if existing.value else clean_val
-        else:
-            combined = clean_val
-        bounded = combined[:max_chars]
-        blk = WorkingMemoryBlock(
-            block_id=existing.block_id if existing else f"blk_{uuid.uuid4().hex[:10]}",
-            tenant_id=tenant_id,
-            app_name=clean_app,
-            user_id=user_id,
-            label=label,
-            value=bounded,
-            max_chars=max_chars,
-            updated_by=actor,
-        )
-        rev = MemoryRevisionRecord(
-            tenant_id=tenant_id,
-            app_name=clean_app,
-            user_id=user_id,
-            memory_id=f"block:{label}",
-            action="UPDATE" if existing else "ADD",
-            previous_content=prev_val,
-            new_content=bounded,
-            reason=f"Working memory block '{label}' ({mode})",
-            actor=actor,
-        )
 
         pg_store = self._pg_lifecycle_store()
         if pg_store is not None:
@@ -773,7 +743,53 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
             async with pool.acquire() as conn:
                 async with conn.transaction():
                     await conn.execute(
-                        "SELECT set_config('app.tenant_id', $1, true)", blk.tenant_id
+                        "SELECT set_config('app.tenant_id', $1, true)", tenant_id
+                    )
+                    db_row = await conn.fetchrow(
+                        """
+                        SELECT block_id, value
+                        FROM working_memory_blocks
+                        WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3 AND label = $4
+                        FOR UPDATE
+                        """,
+                        tenant_id,
+                        clean_app,
+                        user_id,
+                        label,
+                    )
+                    prev_val = str(db_row["value"]) if db_row is not None else None
+                    ex_block_id = (
+                        str(db_row["block_id"])
+                        if db_row is not None
+                        else f"blk_{uuid.uuid4().hex[:10]}"
+                    )
+                    if db_row is not None and mode == "append":
+                        combined = (
+                            f"{prev_val}\n{clean_val}".strip() if prev_val else clean_val
+                        )
+                    else:
+                        combined = clean_val
+                    bounded = combined[:max_chars]
+                    blk = WorkingMemoryBlock(
+                        block_id=ex_block_id,
+                        tenant_id=tenant_id,
+                        app_name=clean_app,
+                        user_id=user_id,
+                        label=label,
+                        value=bounded,
+                        max_chars=max_chars,
+                        updated_by=actor,
+                    )
+                    rev = MemoryRevisionRecord(
+                        tenant_id=tenant_id,
+                        app_name=clean_app,
+                        user_id=user_id,
+                        memory_id=f"block:{label}",
+                        action="UPDATE" if db_row is not None else "ADD",
+                        previous_content=prev_val,
+                        new_content=bounded,
+                        reason=f"Working memory block '{label}' ({mode})",
+                        actor=actor,
                     )
                     await conn.execute(
                         """
@@ -817,6 +833,41 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
                         rev.actor,
                         rev.timestamp,
                     )
+        else:
+            existing = self.working_memory_blocks.get(blk_key)
+            prev_val = existing.value if existing else None
+            if existing and mode == "append":
+                combined = (
+                    f"{existing.value}\n{clean_val}".strip()
+                    if existing.value
+                    else clean_val
+                )
+            else:
+                combined = clean_val
+            bounded = combined[:max_chars]
+            blk = WorkingMemoryBlock(
+                block_id=(
+                    existing.block_id if existing else f"blk_{uuid.uuid4().hex[:10]}"
+                ),
+                tenant_id=tenant_id,
+                app_name=clean_app,
+                user_id=user_id,
+                label=label,
+                value=bounded,
+                max_chars=max_chars,
+                updated_by=actor,
+            )
+            rev = MemoryRevisionRecord(
+                tenant_id=tenant_id,
+                app_name=clean_app,
+                user_id=user_id,
+                memory_id=f"block:{label}",
+                action="UPDATE" if existing else "ADD",
+                previous_content=prev_val,
+                new_content=bounded,
+                reason=f"Working memory block '{label}' ({mode})",
+                actor=actor,
+            )
 
         self.working_memory_blocks[blk_key] = blk
         self.memory_revisions.append(rev)
@@ -1403,6 +1454,8 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         created_after: str | None = None,
         created_before: str | None = None,
         recency_weight: float | None = None,
+        decay_mode: str | None = None,
+        record_rehearsal: bool | None = None,
     ) -> HydratedPromptResponse:
         """
         Single-Call Token-Budgeted Prompt Hydration (`/v1/memory/prompt`):
@@ -1432,6 +1485,8 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
             created_after=created_after,
             created_before=created_before,
             recency_weight=recency_weight,
+            decay_mode=decay_mode,
+            record_rehearsal=record_rehearsal,
         )
 
         session_rec: ManagedSessionRecord | None = None

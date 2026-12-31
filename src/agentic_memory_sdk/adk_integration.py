@@ -510,6 +510,8 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         session_id: str | None = None,
         recency_weight: float | None = None,
         recency_half_life_days: float | None = None,
+        decay_mode: str | None = None,
+        record_rehearsal: bool | None = None,
         preset: str | None = None,
     ) -> SearchMemoryResponse:
         resp, _trace = await self.search_memory_with_trace(
@@ -532,6 +534,8 @@ class RemoteCompositeMemoryService(BaseMemoryService):
             session_id=session_id,
             recency_weight=recency_weight,
             recency_half_life_days=recency_half_life_days,
+            decay_mode=decay_mode,
+            record_rehearsal=record_rehearsal,
             preset=preset,
         )
         return resp
@@ -558,6 +562,8 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         session_id: str | None = None,
         recency_weight: float | None = None,
         recency_half_life_days: float | None = None,
+        decay_mode: str | None = None,
+        record_rehearsal: bool | None = None,
         preset: str | None = None,
     ) -> tuple[SearchMemoryResponse, list[dict[str, Any]]]:
         data = await self._request(
@@ -583,6 +589,8 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "session_id": session_id,
                 "recency_weight": recency_weight,
                 "recency_half_life_days": recency_half_life_days,
+                "decay_mode": decay_mode,
+                "record_rehearsal": record_rehearsal,
                 "preset": preset,
             },
         )
@@ -765,6 +773,8 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         created_after: str | None = None,
         created_before: str | None = None,
         recency_weight: float | None = None,
+        decay_mode: str | None = None,
+        record_rehearsal: bool | None = None,
     ) -> HydratedPromptResponse:
         """Single-call 5-layer token-budgeted prompt hydration over REST (`POST /v1/memory/prompt`)."""
         data = await self._request(
@@ -785,6 +795,8 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "created_after": created_after,
                 "created_before": created_before,
                 "recency_weight": recency_weight,
+                "decay_mode": decay_mode,
+                "record_rehearsal": record_rehearsal,
             },
         )
         return HydratedPromptResponse.model_validate(data)
@@ -1175,13 +1187,26 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         )
 
     async def list_user_memories(
-        self, app_name: str, user_id: str, include_expired: bool = False, limit: int = 100
+        self,
+        app_name: str,
+        user_id: str,
+        include_expired: bool = False,
+        include_archived: bool = False,
+        limit: int = 100,
     ) -> list[dict[str, Any]]:
         """Lists stored episodic & cognitive memories for inspection via REST."""
-        res = await self._request(
-            "GET",
-            f"/v1/memory/items?app_name={app_name}&user_id={user_id}&include_expired={str(include_expired).lower()}&limit={limit}",
+        from urllib.parse import urlencode
+
+        qs = urlencode(
+            {
+                "app_name": app_name,
+                "user_id": user_id,
+                "include_expired": str(include_expired).lower(),
+                "include_archived": str(include_archived).lower(),
+                "limit": limit,
+            }
         )
+        res = await self._request("GET", f"/v1/memory/items?{qs}")
         return list(res.get("memories", []))
 
     async def edit_user_memory(

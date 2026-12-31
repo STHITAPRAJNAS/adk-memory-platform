@@ -155,6 +155,11 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                         "embedding": knn_vec_field,
                         "created_at": {"type": "date"},
                         "expires_at": {"type": "keyword"},
+                        "reconciled_status": {"type": "keyword"},
+                        "archived_at": {"type": "keyword"},
+                        "access_count": {"type": "integer"},
+                        "last_accessed_at": {"type": "keyword"},
+                        "importance_score": {"type": "double"},
                         "metadata": {"type": "object", "enabled": False},
                     }
                 },
@@ -295,6 +300,11 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                     "embedding": ep.embedding,
                     "created_at": ep.created_at.isoformat(),
                     "expires_at": ep.expires_at,
+                    "reconciled_status": str(ep.metadata.get("reconciled_status") or ""),
+                    "archived_at": ep.metadata.get("archived_at"),
+                    "access_count": ep.access_count,
+                    "last_accessed_at": ep.last_accessed_at,
+                    "importance_score": ep.importance_score,
                     "metadata": ep.metadata,
                 }
             )
@@ -383,18 +393,25 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
             {"term": {"app_name": ctx.app_name}},
             {"term": {"user_id": ctx.user_id}},
         ]
+        not_archived = [{"term": {"reconciled_status": "ARCHIVED_ACT_R"}}]
         body = {
             "size": limit,
             "query": {
                 "bool": {
                     "filter": security_filter,
+                    "must_not": not_archived,
                     "must": [
                         {
                             "knn": {
                                 "embedding": {
                                     "vector": query_embedding,
                                     "k": max(limit * 2, 8),
-                                    "filter": {"bool": {"filter": security_filter}},
+                                    "filter": {
+                                        "bool": {
+                                            "filter": security_filter,
+                                            "must_not": not_archived,
+                                        }
+                                    },
                                 }
                             }
                         }
@@ -414,6 +431,8 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                 }
             )
             for h in hits
+            if (h.get("_source", {}).get("metadata") or {}).get("reconciled_status")
+            != "ARCHIVED_ACT_R"
         ]
 
     async def upsert_cue_anchors(
@@ -475,22 +494,27 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
             await self.upsert_cue_anchors(ctx, cue_anchors)
 
     async def list_user_episodes(
-        self, ctx: PlatformTenantContext, limit: int = 50
+        self,
+        ctx: PlatformTenantContext,
+        limit: int = 50,
+        *,
+        include_archived: bool = False,
     ) -> list[EpisodicRecord]:
         """Fetches recent user episodes for batch cognitive reconciliation and Memory Inspector."""
         client = self._get_client()
+        bool_query: dict[str, Any] = {
+            "filter": [
+                {"term": {"tenant_id": ctx.tenant_id}},
+                {"term": {"app_name": ctx.app_name}},
+                {"term": {"user_id": ctx.user_id}},
+            ]
+        }
+        if not include_archived:
+            bool_query["must_not"] = [{"term": {"reconciled_status": "ARCHIVED_ACT_R"}}]
         body = {
             "size": limit,
             "sort": [{"created_at": {"order": "desc"}}],
-            "query": {
-                "bool": {
-                    "filter": [
-                        {"term": {"tenant_id": ctx.tenant_id}},
-                        {"term": {"app_name": ctx.app_name}},
-                        {"term": {"user_id": ctx.user_id}},
-                    ]
-                }
-            },
+            "query": {"bool": bool_query},
             "_source": {"excludes": ["embedding"]},
         }
         resp = await client.search(index=self.episodic_index, body=body)
@@ -499,6 +523,8 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         for h in hits:
             src = dict(h["_source"])
             meta = dict(src.get("metadata") or {})
+            if not include_archived and meta.get("reconciled_status") == "ARCHIVED_ACT_R":
+                continue
             out.append(
                 EpisodicRecord(
                     **{
@@ -517,25 +543,69 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         episode_id: str,
         metadata_patch: dict[str, Any],
     ) -> str | None:
-        """Merges `metadata_patch` onto an existing user episode after verifying tenant ownership."""
+        """Atomically merges `metadata_patch` onto an existing user episode using OCC (`if_seq_no`/`if_primary_term`)."""
         client = self._get_client()
-        if not await client.exists(index=self.episodic_index, id=episode_id):
-            return None
-        existing = await client.get(index=self.episodic_index, id=episode_id)
-        src = existing.get("_source", {})
-        if src.get("tenant_id") != ctx.tenant_id or src.get("user_id") != ctx.user_id:
-            raise PermissionError("OpenSearch episode patch tenant/user isolation error")
-        merged_meta = {**dict(src.get("metadata") or {}), **metadata_patch}
-        doc_update: dict[str, Any] = {"metadata": merged_meta}
-        if "expires_at" in metadata_patch:
-            doc_update["expires_at"] = metadata_patch["expires_at"]
-        await client.update(
-            index=self.episodic_index,
-            id=episode_id,
-            body={"doc": doc_update},
-            refresh="wait_for",
+        for _attempt in range(6):
+            if not await client.exists(index=self.episodic_index, id=episode_id):
+                return None
+            existing = await client.get(index=self.episodic_index, id=episode_id)
+            src = existing.get("_source", {})
+            if (
+                src.get("tenant_id") != ctx.tenant_id
+                or src.get("app_name") != ctx.app_name
+                or src.get("user_id") != ctx.user_id
+            ):
+                raise PermissionError(
+                    "OpenSearch episode patch tenant/app/user isolation error"
+                )
+            merged_meta = {**dict(src.get("metadata") or {}), **metadata_patch}
+            doc_update: dict[str, Any] = {"metadata": merged_meta}
+            if "expires_at" in metadata_patch:
+                doc_update["expires_at"] = metadata_patch["expires_at"]
+            if "reconciled_status" in metadata_patch:
+                doc_update["reconciled_status"] = str(
+                    metadata_patch["reconciled_status"] or ""
+                )
+            if "archived_at" in metadata_patch:
+                doc_update["archived_at"] = metadata_patch["archived_at"]
+            if (
+                "access_count" in metadata_patch
+                and isinstance(metadata_patch["access_count"], (int, float))
+                and not isinstance(metadata_patch["access_count"], bool)
+            ):
+                doc_update["access_count"] = max(1, int(metadata_patch["access_count"]))
+            if (
+                "last_accessed_at" in metadata_patch
+                and metadata_patch["last_accessed_at"] is not None
+            ):
+                doc_update["last_accessed_at"] = str(metadata_patch["last_accessed_at"])
+            if (
+                "importance_score" in metadata_patch
+                and isinstance(metadata_patch["importance_score"], (int, float))
+                and not isinstance(metadata_patch["importance_score"], bool)
+            ):
+                doc_update["importance_score"] = min(
+                    1.0, max(0.0, float(metadata_patch["importance_score"]))
+                )
+            upd_kwargs: dict[str, Any] = {
+                "index": self.episodic_index,
+                "id": episode_id,
+                "body": {"doc": doc_update},
+                "refresh": "wait_for",
+            }
+            if "_seq_no" in existing and "_primary_term" in existing:
+                upd_kwargs["if_seq_no"] = existing["_seq_no"]
+                upd_kwargs["if_primary_term"] = existing["_primary_term"]
+            try:
+                await client.update(**upd_kwargs)
+                return str(src.get("content_text") or "")
+            except Exception as exc:
+                if getattr(exc, "status_code", None) == 409:
+                    continue
+                raise
+        raise RuntimeError(
+            f"OpenSearch OCC conflict limit exceeded patching episode '{episode_id}'"
         )
-        return str(src.get("content_text") or "")
 
     async def update_user_episode(
         self,
@@ -597,18 +667,25 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
             {"term": {"app_name": ctx.app_name}},
             {"term": {"user_id": ctx.user_id}},
         ]
+        not_archived = [{"term": {"reconciled_status": "ARCHIVED_ACT_R"}}]
         body = {
             "size": limit,
             "query": {
                 "bool": {
                     "filter": security_filter,
+                    "must_not": not_archived,
                     "must": [
                         {
                             "knn": {
                                 "embedding": {
                                     "vector": query_embedding,
                                     "k": max(limit * 2, 8),
-                                    "filter": {"bool": {"filter": security_filter}},
+                                    "filter": {
+                                        "bool": {
+                                            "filter": security_filter,
+                                            "must_not": not_archived,
+                                        }
+                                    },
                                 }
                             }
                         }
@@ -699,6 +776,7 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                         {"term": {"app_name": ctx.app_name}},
                         {"term": {"user_id": ctx.user_id}},
                     ],
+                    "must_not": [{"term": {"reconciled_status": "ARCHIVED_ACT_R"}}],
                     "must": [
                         {
                             "multi_match": {
@@ -726,6 +804,8 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                 }
             )
             for h in hits
+            if (h.get("_source", {}).get("metadata") or {}).get("reconciled_status")
+            != "ARCHIVED_ACT_R"
         ]
 
     async def unlink_episodes_from_cues(
@@ -1244,6 +1324,65 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                     refresh="wait_for",
                 )
                 updated += 1
+        return updated
+
+    async def record_episode_access(
+        self,
+        ctx: PlatformTenantContext,
+        episode_ids: Sequence[str],
+        accessed_at_iso: str | None = None,
+    ) -> int:
+        from ..act_r import ActRActivationEngine
+
+        if not episode_ids:
+            return 0
+        client = self._get_client()
+        updated = 0
+        for eid in dict.fromkeys(eid for eid in episode_ids if eid):
+            for _attempt in range(6):
+                if not await client.exists(index=self.episodic_index, id=eid):
+                    break
+                existing = await client.get(index=self.episodic_index, id=eid)
+                src = existing.get("_source", {})
+                if (
+                    src.get("tenant_id") != ctx.tenant_id
+                    or src.get("app_name") != ctx.app_name
+                    or src.get("user_id") != ctx.user_id
+                ):
+                    break
+                meta = dict(src.get("metadata") or {})
+                new_cnt, acc_iso, _ts_list, patch = ActRActivationEngine.build_rehearsal_patch(
+                    existing_metadata=meta,
+                    created_at=src.get("created_at"),
+                    existing_access_count=int(
+                        src.get("access_count") or meta.get("access_count") or 1
+                    ),
+                    accessed_at=accessed_at_iso,
+                )
+                meta.update(patch)
+                upd_kwargs: dict[str, Any] = {
+                    "index": self.episodic_index,
+                    "id": eid,
+                    "body": {
+                        "doc": {
+                            "access_count": new_cnt,
+                            "last_accessed_at": acc_iso,
+                            "metadata": meta,
+                        }
+                    },
+                    "refresh": "wait_for",
+                }
+                if "_seq_no" in existing and "_primary_term" in existing:
+                    upd_kwargs["if_seq_no"] = existing["_seq_no"]
+                    upd_kwargs["if_primary_term"] = existing["_primary_term"]
+                try:
+                    await client.update(**upd_kwargs)
+                    updated += 1
+                    break
+                except Exception as exc:
+                    if getattr(exc, "status_code", None) == 409:
+                        continue
+                    raise
         return updated
 
     async def close(self) -> None:

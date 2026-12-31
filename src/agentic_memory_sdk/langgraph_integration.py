@@ -281,6 +281,8 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
             session_id_f = filter.get("session_id") if filter else None
             recency_w_f = filter.get("recency_weight") if filter else None
             recency_hl_f = filter.get("recency_half_life_days") if filter else None
+            decay_mode_f = filter.get("decay_mode") if filter else None
+            record_reh_f = filter.get("record_rehearsal") if filter else None
             resp = await self.memory_service.search_memory(
                 app_name=app_name,
                 user_id=user_id,
@@ -295,6 +297,8 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
                 session_id=session_id_f,
                 recency_weight=recency_w_f,
                 recency_half_life_days=recency_hl_f,
+                decay_mode=decay_mode_f,
+                record_rehearsal=record_reh_f,
             )
             now_dt = datetime.now(timezone.utc)
             results: list[SearchItem] = []

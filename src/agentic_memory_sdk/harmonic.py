@@ -234,7 +234,10 @@ class HarmonicWeightedRRF:
         now_iso = datetime.now(timezone.utc).isoformat()
         active: list[EpisodicRecord] = []
         for ep in episodes:
-            if ep.metadata.get("reconciled_status") == "SUPERSEDED":
+            if ep.metadata.get("reconciled_status") in (
+                "SUPERSEDED",
+                "ARCHIVED_ACT_R",
+            ) or ep.metadata.get("archived_at"):
                 continue
             exp_ts = ep.expires_at or ep.metadata.get("expires_at")
             if exp_ts and str(exp_ts) <= now_iso:

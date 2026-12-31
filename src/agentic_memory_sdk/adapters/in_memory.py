@@ -329,6 +329,7 @@ class InMemoryUnifiedAdapter(
             if e.tenant_id == ctx.tenant_id
             and e.app_name == ctx.app_name
             and e.user_id == ctx.user_id
+            and e.metadata.get("reconciled_status") != "ARCHIVED_ACT_R"
         ]
         scored.sort(key=lambda pair: pair[0], reverse=True)
         out: list[EpisodicRecord] = []
@@ -431,7 +432,12 @@ class InMemoryUnifiedAdapter(
         corpus: list[tuple[EpisodicRecord, Counter[str], int]] = []
         df: Counter[str] = Counter()
         for e in self.episodes:
-            if e.tenant_id != ctx.tenant_id or e.app_name != ctx.app_name or e.user_id != ctx.user_id:
+            if (
+                e.tenant_id != ctx.tenant_id
+                or e.app_name != ctx.app_name
+                or e.user_id != ctx.user_id
+                or e.metadata.get("reconciled_status") == "ARCHIVED_ACT_R"
+            ):
                 continue
             hay = " ".join([e.author, e.primary_abstraction, " ".join(e.cue_anchors), e.content_text]).lower()
             toks = [
@@ -772,7 +778,11 @@ class InMemoryUnifiedAdapter(
         return len(keys_to_del)
 
     async def list_user_episodes(
-        self, ctx: PlatformTenantContext, limit: int = 50
+        self,
+        ctx: PlatformTenantContext,
+        limit: int = 50,
+        *,
+        include_archived: bool = False,
     ) -> list[EpisodicRecord]:
         return [
             ep
@@ -780,6 +790,10 @@ class InMemoryUnifiedAdapter(
             if ep.tenant_id == ctx.tenant_id
             and ep.app_name == ctx.app_name
             and ep.user_id == ctx.user_id
+            and (
+                include_archived
+                or ep.metadata.get("reconciled_status") != "ARCHIVED_ACT_R"
+            )
         ][-limit:]
 
     async def patch_episode_metadata(
@@ -792,13 +806,51 @@ class InMemoryUnifiedAdapter(
             if (
                 ep.episode_id == episode_id
                 and ep.tenant_id == ctx.tenant_id
+                and ep.app_name == ctx.app_name
                 and ep.user_id == ctx.user_id
             ):
                 ep.metadata.update(metadata_patch)
+                from ..act_r import _is_finite_number
+
                 if "expires_at" in metadata_patch and metadata_patch["expires_at"] is not None:
                     ep.expires_at = str(metadata_patch["expires_at"])
+                if "access_count" in metadata_patch and _is_finite_number(
+                    metadata_patch["access_count"]
+                ):
+                    ep.access_count = max(1, int(metadata_patch["access_count"]))
+                if "last_accessed_at" in metadata_patch and metadata_patch["last_accessed_at"] is not None:
+                    ep.last_accessed_at = str(metadata_patch["last_accessed_at"])
+                if "importance_score" in metadata_patch and _is_finite_number(
+                    metadata_patch["importance_score"]
+                ):
+                    ep.importance_score = min(1.0, max(0.0, float(metadata_patch["importance_score"])))
                 return ep.content_text
         return None
+
+    async def record_episode_access(
+        self,
+        ctx: PlatformTenantContext,
+        episode_ids: Sequence[str],
+        accessed_at_iso: str | None = None,
+    ) -> int:
+        from ..act_r import ActRActivationEngine
+
+        want = {eid for eid in episode_ids if eid}
+        if not want:
+            return 0
+        updated = 0
+        for ep in self.episodes:
+            if (
+                ep.episode_id in want
+                and ep.tenant_id == ctx.tenant_id
+                and ep.app_name == ctx.app_name
+                and ep.user_id == ctx.user_id
+            ):
+                ActRActivationEngine.record_episode_presentation_in_place(
+                    ep, accessed_at=accessed_at_iso
+                )
+                updated += 1
+        return updated
 
     async def purge_episode_lineage(
         self, tenant_id: str, episode_ids: Sequence[str], user_id: str

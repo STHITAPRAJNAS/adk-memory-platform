@@ -74,8 +74,10 @@ class SearchMemoryRequest(BaseModel):
     created_after: str | None = None
     created_before: str | None = None
     session_id: str | None = None
-    recency_weight: float | None = None
-    recency_half_life_days: float | None = None
+    recency_weight: float | None = Field(default=None, ge=0.0, le=1.0)
+    recency_half_life_days: float | None = Field(default=None, gt=0.0)
+    decay_mode: Literal["auto", "exponential", "act_r", "none"] | None = None
+    record_rehearsal: bool | None = None
     preset: Literal["fast", "balanced", "deep_multihop"] | None = None
 
 
@@ -93,7 +95,9 @@ class HydratePromptRequest(BaseModel):
     entities: list[str] | None = None
     created_after: str | None = None
     created_before: str | None = None
-    recency_weight: float | None = None
+    recency_weight: float | None = Field(default=None, ge=0.0, le=1.0)
+    decay_mode: Literal["auto", "exponential", "act_r", "none"] | None = None
+    record_rehearsal: bool | None = None
 
 
 class CreateSessionRequest(BaseModel):

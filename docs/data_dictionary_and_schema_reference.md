@@ -3,7 +3,7 @@
 This reference provides a complete **table-by-table, column-by-column, JSONB sub-schema, property-graph, OpenSearch mapping, and Redis keyspace specification** for **Enterprise Architects**, **Database Administrators (DBAs)**, **Security Auditors**, and **Platform / Agent Developers** operating `agentic-composite-memory` (`v1.0.0+`).
 
 Every schema definition below corresponds directly to the canonical migrations and adapters shipped inside the package:
-- **PostgreSQL 16+ (`pgvector` + Fail-Closed RLS)**: [`src/agentic_memory_sdk/sql/migrations/001`–`004`](../src/agentic_memory_sdk/sql/migrations/) ([`postgres_pgvector.py`](../src/agentic_memory_sdk/adapters/postgres_pgvector.py), [`postgres_unified.py`](../src/agentic_memory_sdk/adapters/postgres_unified.py), [`session_stores.py`](../src/agentic_memory_sdk/adapters/session_stores.py))
+- **PostgreSQL 16+ (`pgvector` + Fail-Closed RLS)**: [`src/agentic_memory_sdk/sql/migrations/001`–`005`](../src/agentic_memory_sdk/sql/migrations/) ([`postgres_pgvector.py`](../src/agentic_memory_sdk/adapters/postgres_pgvector.py), [`postgres_unified.py`](../src/agentic_memory_sdk/adapters/postgres_unified.py), [`session_stores.py`](../src/agentic_memory_sdk/adapters/session_stores.py))
 - **Neo4j 5+ & Amazon Neptune (`openCypher`)**: [`neptune_cypher.py`](../src/agentic_memory_sdk/adapters/neptune_cypher.py), [`neo4j_cypher.py`](../src/agentic_memory_sdk/adapters/neo4j_cypher.py)
 - **OpenSearch 2.18+ (`knn_vector` Lucene HNSW)**: [`opensearch_seed.py`](../src/agentic_memory_sdk/adapters/opensearch_seed.py)
 - **Redis 7+ (Hashes, Strings & Atomic Lua CAS Scripts)**: [`redis_playbook.py`](../src/agentic_memory_sdk/adapters/redis_playbook.py), [`redis_unified.py`](../src/agentic_memory_sdk/adapters/redis_unified.py), [`session_stores.py`](../src/agentic_memory_sdk/adapters/session_stores.py)
@@ -116,7 +116,7 @@ Every database operation executes inside an explicit transaction (`async with co
 ## 3. PostgreSQL Control-Plane & Migration Schemas (`4` Tables)
 
 ### 3.1 `platform_schema_migrations`
-Tracks applied numbered SQL migrations (`001`..`004`) and verifies SHA-256 DDL integrity on startup/deploy. If an applied `.sql` file is modified on disk, `run_migrations()` raises `RuntimeError` immediately.
+Tracks applied numbered SQL migrations (`001`..`005`) and verifies SHA-256 DDL integrity on startup/deploy. If an applied `.sql` file is modified on disk, `run_migrations()` raises `RuntimeError` immediately.
 
 - **Primary Key**: `(version)`
 - **Privileges**: Writable only by `platform_admin`; `INSERT, UPDATE, DELETE, TRUNCATE` explicitly revoked from `platform_app_user`.
@@ -198,10 +198,11 @@ Immutable, append-only schema-governance ledger recording every Domain Pack regi
 Primary Tier-1 store holding PII-scrubbed conversational turns, hierarchical document sections, multi-turn `[TOPICAL_EPISODE: ...]` parent segments, and LLM-distilled `[ATOMIC_FACT]` items. Partitioned by `tenant_id` (`episodic_memories_<safe_suffix>`) so HNSW vector search never suffers cross-tenant post-filter starvation.
 
 - **Primary Key**: `(tenant_id, episode_id)`
-- **Per-Partition Local Indexes** (auto-created by `provision_tenant_memory_partitions`):
+- **Per-Partition Local Indexes** (auto-created by `provision_tenant_memory_partitions` & migration `005`):
   - `idx_episodic_<suffix>_hnsw`: `USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)`
   - `idx_episodic_<suffix>_tsv`: `USING gin (content_tsv)`
   - `idx_episodic_<suffix>_scope`: `BTREE (app_name, user_id, created_at DESC)`
+  - `idx_episodic_act_r_lifecycle`: `BTREE (app_name, user_id, access_count DESC, importance_score DESC) WHERE archived_at IS NULL`
 - **RLS Policy (`episodic_isolation_policy`)**: Strictly requires `tenant_id = app.tenant_id AND app_name = app.app_name AND user_id = app.user_id` on both `USING` and `WITH CHECK` (with tenant-scoped `app.maintenance_sweep = 'true'` override for Sleep-Time / TTL maintenance).
 
 | Column | SQL Type | Null / Default | Description |
@@ -216,8 +217,12 @@ Primary Tier-1 store holding PII-scrubbed conversational turns, hierarchical doc
 | `content_text` | `TEXT` | `NOT NULL` | DLP/PII-scrubbed verbatim text, topical parent block, or self-contained atomic fact statement. |
 | `content_tsv` | `TSVECTOR` | `GENERATED ALWAYS AS (to_tsvector('english', content_text)) STORED` | Auto-maintained full-text search vector powering hybrid SQL FTS + Okapi BM25 lexical recall. |
 | `embedding` | `VECTOR(N)` | `NOT NULL` | Dense semantic embedding (`N = ADK_EMBEDDING_DIM`, default `1536`) indexed via per-tenant HNSW cosine index. |
-| `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()` | Episode timestamp used for chronological ordering, recency decay, and `created_after`/`created_before` filters. |
-| `custom_metadata` | `JSONB` | `DEFAULT '{}'::jsonb` | Rich cognitive, dual-fidelity, reconciliation, TTL, and parent/child linkage metadata (see full field dictionary in [§7.1](#71-episodic_memoriescustom_metadata-keys)). |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()` | Episode timestamp used for chronological ordering, exponential/ACT-R activation decay, and `created_after`/`created_before` filters. |
+| `access_count` | `INTEGER` | `NOT NULL DEFAULT 1` | *(Migration `005`)* Cumulative ACT-R presentations $n \ge 1$ (initial encoding + atomic read-recall and write-reinforcement rehearsals). |
+| `last_accessed_at` | `TIMESTAMPTZ` | `NULL` | *(Migration `005`)* UTC timestamp of the most recent read-recall or duplicate-turn reinforcement rehearsal. |
+| `importance_score` | `DOUBLE PRECISION` | `NOT NULL DEFAULT 0.5` | *(Migration `005`)* Deterministic or caller-supplied intrinsic cognitive importance prior $I_i \in [0.0, 1.0]$ weighting ACT-R activation $\beta \cdot (I_i - 0.5)$. |
+| `archived_at` | `TIMESTAMPTZ` | `NULL` | *(Migration `005`)* Set when Auto-Dreaming ACT-R cold archival soft-archives an aged low-activation unpinned episode (`archived_at IS NULL` filters active HNSW & FTS queries). |
+| `custom_metadata` | `JSONB` | `DEFAULT '{}'::jsonb` | Rich cognitive, dual-fidelity, ACT-R ring-buffer (`access_timestamps`), reconciliation, TTL, and parent/child linkage metadata (see full field dictionary in [§7.1](#71-episodic_memoriescustom_metadata-keys)). |
 
 ---
 
@@ -256,7 +261,7 @@ Durable lifecycle audit table recording every `ADD`, `UPDATE`, `RESOLVE`, `DELET
 | `app_name` | `TEXT` | `NOT NULL` | Application where the memory mutation occurred. |
 | `user_id` | `TEXT` | `NOT NULL` | User owning the affected memory (set to `'__gdpr_tombstone__'` on `GDPR_PURGE` tombstones after deleting all PII-bearing rows for the purged user). |
 | `memory_id` | `TEXT` | `NOT NULL` | Target `episode_id`, `'block:{label}'`, `'edge:{src}->{pred}->{tgt}'`, `'playbook:{id}'`, or HMAC-SHA256 salted `'gdpr_purge:{hmac16}'` token. |
-| `action` | `TEXT` | `NOT NULL` | Mutation type (`'ADD'`, `'UPDATE'`, `'RESOLVE'`, `'DELETE'`, `'EXPIRE'`, `'MANUAL_EDIT'`, `'PROMOTE_HYPOTHESIS'`, `'GRAPH_FACT_INVALIDATE'`, `'PLAYBOOK_DELETE'`, `'AUTO_DREAM_PLAYBOOK'`, `'CONSOLIDATE_CONCEPT'`, `'GDPR_PURGE'`). |
+| `action` | `TEXT` | `NOT NULL` | Mutation type (`'ADD'`, `'UPDATE'`, `'RESOLVE'`, `'DELETE'`, `'EXPIRE'`, `'MANUAL_EDIT'`, `'PROMOTE_HYPOTHESIS'`, `'GRAPH_FACT_INVALIDATE'`, `'PLAYBOOK_DELETE'`, `'AUTO_DREAM_PLAYBOOK'`, `'CONSOLIDATE_CONCEPT'`, `'PROMOTE_ACT_R'`, `'ARCHIVE_ACT_R'`, `'GDPR_PURGE'`). |
 | `previous_content` | `TEXT` | `NULL` | Prior PII-scrubbed text before `UPDATE` / `MANUAL_EDIT` / `DELETE` / `EXPIRE` (`NULL` on `ADD` and `GDPR_PURGE`). |
 | `new_content` | `TEXT` | `NULL` | New PII-scrubbed text after `ADD` / `UPDATE` / `MANUAL_EDIT` (`NULL` on `DELETE`, `EXPIRE`, and `GDPR_PURGE`). |
 | `reason` | `TEXT` | `NOT NULL DEFAULT ''` | Human operator note or automated reconciliation/TTL explanation. |
@@ -516,12 +521,18 @@ In addition to any caller-supplied `custom_metadata` fields (all recursively DLP
 | `cue_anchors` | `list[str]` | Non-ephemeral turns | 2–5 word `[Entity + Aspect]` hooks indexed into `harmonic_cue_anchors`. |
 | `topics` / `entities` | `list[str]` | Filtered turns | Normalized topic and entity tags matched by `search_memory(..., topics=[...], entities=[...])`. |
 | `expires_at` | `string` (ISO-8601) | TTL-governed items | Computed from `MemoryRetentionPolicy` (e.g. `14d` for `p:WorkingHypothesis`, `30d` for resolved `p:ProspectiveGoal`) or explicit caller TTL; swept in Auto-Dreaming Stage 3. |
-| `reconciled_status` | `string` | Superseded / Resolved items | `"SUPERSEDED"` (replaced by newer conflicting preference/state; excluded from active recall) or `"RESOLVED"` (completed goal scheduled for TTL expiry). |
+| `reconciled_status` | `string` | Superseded / Resolved / Cold-Archived items | `"SUPERSEDED"` (replaced by newer conflicting preference/state; excluded from active recall), `"RESOLVED"` (completed goal scheduled for TTL expiry), or `"ARCHIVED_ACT_R"` (aged low-activation unpinned episode cold-archived during Auto-Dreaming). |
+| `access_count` | `int` | All turns | Mirrors `episodic_memories.access_count` ($n \ge 1$) across SQL and non-SQL adapters (`OpenSearch`, `Redis`, `InMemory`). |
+| `last_accessed_at` | `string` (ISO-8601) | Rehearsed turns | UTC ISO-8601 timestamp of most recent read-recall or duplicate-write reinforcement. |
+| `access_timestamps` | `list[float]` | All turns | Bounded $O(1)$ ring buffer of the **$k \le 16$ most recent presentation Unix epoch timestamps** powering Petrov's (2006) hybrid ACT-R base-level equation $B_i(t) = \ln(S_{\text{recent}} + S_{\text{older}}) + \beta(I_i - 0.5)$. |
+| `importance_score` | `float` | All turns | Intrinsic cognitive importance prior $I_i \in [0.0, 1.0]$ derived from Layer-0 cognitive taxonomy (`p:PolicyGuardrail`, `p:EpisodicLesson`, `p:UserPreference`, `p:ProspectiveGoal`, `p:WorkingHypothesis`) or caller `custom_metadata["importance"]`. |
+| `act_r_promoted` | `bool` | Auto-promoted core memories | `true` once Auto-Dreaming promotes a high-activation rehearsed episode ($n \ge \text{min\_accesses}$, $B_i \ge \text{promote\_threshold}$) into `pinned_cognitive=True`, Tier-3 `WorkingMemoryBlock(label="promoted_core_memories")`, and Tier-2 `SemanticStoreAdapter` (`act_r_promoted_at`, `act_r_activation`, `act_r_probability`). |
+| `archived_at` | `string` (ISO-8601) | Cold-archived items | UTC timestamp when Auto-Dreaming cold-archived a low-activation aged memory (`act_r_archived_activation`). |
 | `reconciled_from_episode_id` | `string` | Replacement turns | UUID of the older episode that this turn updated or resolved (`reconciliation_action` = `"UPDATE"` \| `"RESOLVE"`). |
 | `prev_episode_id` / `next_episode_id` | `string` | Multi-turn sessions | Bidirectional linked-list pointers enabling `hydrate_session_window=True` neighbor context expansion. |
 | `is_parent_segment` | `bool` | `segment_topically=True` | `true` on `[TOPICAL_EPISODE: <topic>]` parent records; accompanied by `segment_index`, `segment_topic`, `shift_reason`, and `child_episode_ids: list[str]`. |
 | `parent_segment_id` | `string` | Child turns | Back-pointer from a raw dialogue turn to its `[TOPICAL_EPISODE]` parent UUID. |
-| `is_atomic_fact` | `bool` | `extract_atomic_facts=True` | `true` on pronoun- and calendar-date-resolved `[ATOMIC_FACT]` records; accompanied by `parent_segment_episode_id` and `source_child_episode_ids` for submodular parent hydration (`hydrate_parent_segments=True`, `max_hydration_tokens="auto"`). |
+| `is_atomic_fact` | `bool` | `extract_atomic_facts=True` | `true` on pronoun- and calendar-date-resolved `[ATOMIC_FACT]` records; accompanied by `parent_segment_id`, `parent_segment_ids`, and `source_episode_ids` for submodular parent hydration (`hydrate_parent_segments=True`, `max_hydration_tokens="auto"`). |
 | `consolidated_concept` | `bool` | `consolidate_concepts=True` | `true` on higher-order `[CONCEPT_SYNTHESIS]` records produced by `ConceptAbstractionConsolidator`. |
 
 ### 7.2 `platform_app_registry.ontology_schema` (`CompiledTBox`)
@@ -556,8 +567,18 @@ In addition to any caller-supplied `custom_metadata` fields (all recursively DLP
     "hypothesis_ttl_days": 14,
     "completed_goal_ttl_days": 30,
     "enable_recency_decay": true,
+    "decay_model": "exponential",
     "decay_half_life_days": 30.0,
-    "recency_boost_weight": 0.15
+    "recency_boost_weight": 0.15,
+    "record_read_rehearsal": true,
+    "act_r_decay_d": 0.5,
+    "act_r_threshold_tau": -4.5,
+    "act_r_noise_s": 1.2,
+    "act_r_importance_weight": 1.5,
+    "act_r_promote_min_accesses": 3,
+    "act_r_promote_threshold": -4.5,
+    "act_r_archive_threshold": null,
+    "act_r_archive_min_age_days": 30.0
   },
   "custom_extraction_topics": [],
   "few_shot_examples": []

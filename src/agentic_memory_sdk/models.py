@@ -206,18 +206,65 @@ class MemoryRetentionPolicy(BaseModel):
     )
     enable_recency_decay: bool = Field(
         default=True,
-        description="Apply exponential recency decay weighting to non-pinned memories during ranking",
+        description="Apply temporal decay/activation weighting to non-pinned memories during ranking",
+    )
+    decay_model: Literal["exponential", "act_r"] = Field(
+        default="exponential",
+        description="Temporal activation model: 'exponential' creation half-life or 'act_r' Petrov (2006) power-law rehearsal + importance",
     )
     decay_half_life_days: float = Field(
         default=30.0,
         gt=0.0,
-        description="Half-life (in days) for non-pinned episodic recency decay",
+        description="Half-life (in days) for non-pinned episodic exponential recency decay",
     )
     recency_boost_weight: float = Field(
         default=0.15,
         ge=0.0,
         le=1.0,
-        description="Blend weight w in [0, 1] for `semantic_score * (1 - w) + recency_decay * w` on non-pinned memories",
+        description="Blend weight w in [0, 1] for `semantic_score * (1 - w) + temporal_signal * w`",
+    )
+    record_read_rehearsal: bool = Field(
+        default=True,
+        description="Record bounded O(1) read-rehearsal presentation timestamps when episodes are recalled",
+    )
+    act_r_decay_d: float = Field(
+        default=0.5,
+        gt=0.0,
+        le=1.5,
+        description="ACT-R power-law decay exponent d (standard Anderson value = 0.5)",
+    )
+    act_r_threshold_tau: float = Field(
+        default=-4.5,
+        description="ACT-R retrieval threshold tau in log-seconds activation units",
+    )
+    act_r_noise_s: float = Field(
+        default=1.2,
+        gt=0.0,
+        description="ACT-R Boltzmann logistic activation noise scale s",
+    )
+    act_r_importance_weight: float = Field(
+        default=1.5,
+        ge=0.0,
+        le=5.0,
+        description="Weight beta multiplying intrinsic cognitive importance offset (I_i - 0.5)",
+    )
+    act_r_promote_min_accesses: int = Field(
+        default=3,
+        ge=2,
+        description="Minimum presentation count n >= 2 required for Auto-Dreaming ACT-R core memory promotion",
+    )
+    act_r_promote_threshold: float = Field(
+        default=-4.5,
+        description="Minimum total ACT-R activation B_i required for Auto-Dreaming core memory promotion",
+    )
+    act_r_archive_threshold: float | None = Field(
+        default=None,
+        description="Optional ACT-R cold-archival threshold; old non-pinned episodes with B_i < threshold are cold-archived",
+    )
+    act_r_archive_min_age_days: float = Field(
+        default=30.0,
+        ge=0.0,
+        description="Minimum episode age in days before ACT-R cold archival can apply",
     )
 
 
@@ -531,6 +578,21 @@ class EpisodicRecord(BaseModel):
         default=None,
         description="Optional ISO-8601 expiration timestamp for TTL enforcement",
     )
+    access_count: int = Field(
+        default=1,
+        ge=1,
+        description="Cumulative ACT-R presentations n >= 1 (initial encoding + read/write rehearsals)",
+    )
+    last_accessed_at: str | None = Field(
+        default=None,
+        description="ISO-8601 UTC timestamp of most recent rehearsal presentation",
+    )
+    importance_score: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description="Deterministic or caller-supplied intrinsic cognitive importance prior I_i in [0.0, 1.0]",
+    )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -770,6 +832,8 @@ class MemoryRevisionRecord(BaseModel):
         "PLAYBOOK_DELETE",
         "AUTO_DREAM_PLAYBOOK",
         "CONSOLIDATE_CONCEPT",
+        "PROMOTE_ACT_R",
+        "ARCHIVE_ACT_R",
         "GDPR_PURGE",
     ]
     previous_content: str | None = None
@@ -954,6 +1018,28 @@ class AutoDreamConfig(BaseModel):
     auto_evolve_min_support: int = Field(default=2, ge=1)
     auto_evolve_min_confidence: float = Field(default=0.85, ge=0.0, le=1.0)
     extract_atomic_facts_on_dream: bool = False
+    enable_act_r_lifecycle: bool = Field(
+        default=True,
+        description="Run ACT-R activation-driven core memory auto-promotion and optional cold archival during Auto-Dreaming",
+    )
+    act_r_promote_min_accesses: int | None = Field(
+        default=None,
+        ge=2,
+        description="Optional override for retention_policy.act_r_promote_min_accesses during Auto-Dreaming",
+    )
+    act_r_promote_threshold: float | None = Field(
+        default=None,
+        description="Optional override for retention_policy.act_r_promote_threshold during Auto-Dreaming",
+    )
+    act_r_archive_threshold: float | None = Field(
+        default=None,
+        description="Optional override for retention_policy.act_r_archive_threshold during Auto-Dreaming",
+    )
+    act_r_archive_min_age_days: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="Optional override for retention_policy.act_r_archive_min_age_days during Auto-Dreaming",
+    )
     advisory_lock_id: int = 8842102026
 
 
@@ -980,6 +1066,8 @@ class AutoDreamReport(BaseModel):
     auto_evolved_apps: list[str] = Field(default_factory=list)
     overflow_recommendations: list[dict[str, Any]] = Field(default_factory=list)
     synthesized_entity_dossiers: int = 0
+    act_r_promoted_episodes: int = 0
+    act_r_archived_episodes: int = 0
     duration_ms: float = 0.0
     completed_at: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()

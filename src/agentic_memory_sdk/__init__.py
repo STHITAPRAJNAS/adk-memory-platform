@@ -1,5 +1,9 @@
 from typing import Any
 
+from .act_r import (
+    ActRActivationEngine,
+    ActRActivationResult,
+)
 from .adapter_registry import (
     ADAPTER_KINDS,
     ADAPTER_REGISTRY,
@@ -405,6 +409,8 @@ __all__ = [
     "SemanticCacheEntry",
     "HydratedPromptResponse",
     "ConceptAbstractionConsolidator",
+    "ActRActivationEngine",
+    "ActRActivationResult",
     "GRPOPolicyNetwork",
     "GRPORetrievalController",
     "GRPORewardConfig",

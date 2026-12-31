@@ -140,6 +140,8 @@ class MemoryMcpServerTools:
         session_id: str | None = None,
         recency_weight: float | None = None,
         recency_half_life_days: float | None = None,
+        decay_mode: str | None = None,
+        record_rehearsal: bool | None = None,
         preset: str | None = None,
     ) -> dict[str, Any]:
         """
@@ -169,6 +171,8 @@ class MemoryMcpServerTools:
             session_id=session_id,
             recency_weight=recency_weight,
             recency_half_life_days=recency_half_life_days,
+            decay_mode=decay_mode,
+            record_rehearsal=record_rehearsal,
             preset=preset,
         )
         blocks = []
@@ -637,14 +641,16 @@ class MemoryMcpServerTools:
         app_name: str,
         user_id: str,
         include_expired: bool = False,
+        include_archived: bool = False,
         limit: int = 50,
     ) -> dict[str, Any]:
-        """Lists stored episodic & cognitive memories for a user/app."""
+        """Lists stored episodic & cognitive memories (with live ACT-R activation telemetry and optional `include_archived`) for a user/app."""
         _enforce_mcp_tool_rbac("list_user_memories")
         items = await self.service.list_user_memories(
             app_name=app_name,
             user_id=user_id,
             include_expired=include_expired,
+            include_archived=include_archived,
             limit=limit,
         )
         return {"count": len(items), "memories": items}
@@ -759,6 +765,8 @@ class MemoryMcpServerTools:
         topics: list[str] | None = None,
         entities: list[str] | None = None,
         recency_weight: float | None = None,
+        decay_mode: str | None = None,
+        record_rehearsal: bool | None = None,
     ) -> dict[str, Any]:
         """
         Single-call 5-layer token-budgeted prompt hydration merging Working Blocks, Playbooks,
@@ -777,6 +785,8 @@ class MemoryMcpServerTools:
             topics=topics,
             entities=entities,
             recency_weight=recency_weight,
+            decay_mode=decay_mode,
+            record_rehearsal=record_rehearsal,
         )
         return res.model_dump()
 
@@ -1002,7 +1012,8 @@ def create_mcp_server(
         title="3-Tier Hybrid Memory Recall",
         description=(
             "3-Tier hybrid recall: Procedural Playbooks + RRF seed search + multi-hop bi-temporal "
-            "ontology graph traversal + episodic memory with point-in-time (`as_of_timestamp`) support."
+            "ontology graph traversal + episodic memory with ACT-R cognitive activation (`decay_mode='act_r'`), "
+            "read-rehearsal tracking (`record_rehearsal`), and point-in-time (`as_of_timestamp`) support."
         ),
         annotations=_ann(
             "3-Tier Hybrid Memory Recall",
@@ -1254,7 +1265,7 @@ def create_mcp_server(
     mcp.tool(
         name="list_user_memories",
         title="List User Episodic & Cognitive Memories",
-        description="Inspect stored episodic memories, cognitive markers, and TTL metadata for a user.",
+        description="Inspect stored episodic memories, cognitive markers, live ACT-R activation telemetry, optional `include_archived`, and TTL metadata for a user.",
         annotations=_ann(
             "List User Memories",
             read_only=True,
@@ -1268,7 +1279,7 @@ def create_mcp_server(
     mcp.tool(
         name="get_memory_revisions",
         title="Get Immutable Memory Revisions Audit Trail",
-        description="Retrieve immutable ADD/UPDATE/RESOLVE/EXPIRE/DELETE/MANUAL_EDIT revision history.",
+        description="Retrieve immutable ADD/UPDATE/RESOLVE/EXPIRE/DELETE/MANUAL_EDIT/PROMOTE_ACT_R/ARCHIVE_ACT_R revision history.",
         annotations=_ann(
             "Get Memory Revisions",
             read_only=True,

@@ -2227,12 +2227,13 @@ async def test_tracked_sql_migrations_ordering_idempotency_and_checksum_tamper_g
         RuleBasedMockExtractorAdapter,
     )
 
-    # 1. Verify bundled wheel migrations (`001`..`004`) exist and are ordered
+    # 1. Verify bundled wheel migrations (`001`..`005`) exist and are ordered
     bundled = PostgresPgVectorAdapter.discover_migrations()
-    assert [v for v, _fn, _sql in bundled] == ["001", "002", "003", "004"]
+    assert [v for v, _fn, _sql in bundled] == ["001", "002", "003", "004", "005"]
     assert "FORCE ROW LEVEL SECURITY" in bundled[1][2]
     assert "SET search_path = public, pg_temp" in bundled[2][2]
     assert "platform_ontology_audit_log" in bundled[3][2]
+    assert "idx_episodic_act_r_lifecycle" in bundled[4][2]
 
     # 2. Fake asyncpg pool testing ordered execution, case-insensitive VECTOR(1536), idempotency, status, and tamper failure
     mig_dir = tmp_path / "migs"
@@ -2264,6 +2265,7 @@ async def test_tracked_sql_migrations_ordering_idempotency_and_checksum_tamper_g
                     "CREATE TABLE IF NOT EXISTS platform_schema_migrations",
                     "pg_advisory_lock",
                     "pg_advisory_unlock",
+                    "SELECT set_config(",
                     "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON platform_schema_migrations",
                 )
             ):

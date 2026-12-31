@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Petrov (2006) Bounded-$O(1)$ Hybrid ACT-R Base-Level Activation, Read/Write Rehearsal & Auto-Dreaming Core Memory Promotion (`act_r.py`, `sql/migrations/005_act_r_activation_and_promotion.sql`)**:
+  - Added `ActRActivationEngine` and `ActRActivationResult` implementing John Anderson's ACT-R Base-Level Learning equation paired with Petrov's (2006) constant-space 16-timestamp hybrid power-law integral ($S_{\text{recent}} + S_{\text{older}}$), deterministic Layer-0 intrinsic cognitive importance weighting ($\beta \cdot (I_i - 0.5)$), and Boltzmann logistic retrieval probability $P_{\text{recall}}(B_i)$.
+  - Added atomic read-recall and duplicate-write (`NOOP` / SHA-256 pre-dedup) rehearsal tracking (`record_episode_access`) across `PostgresPgVectorAdapter` (single-statement RLS-enforced SQL `UPDATE` under `platform_app_user` `NOBYPASSRLS`), `InMemoryUnifiedAdapter`, `OpenSearchSeedAdapter`, and `RedisEpisodicAndSeedAdapter`, plus numbered PostgreSQL Migration `005` (`access_count`, `last_accessed_at`, `importance_score`, `archived_at`, and partitioned partial index `idx_episodic_act_r_lifecycle`).
+  - Added `decay_mode` (`"auto"`, `"act_r"`, `"exponential"`, `"none"`) and `record_rehearsal` across `CompositeMemoryService.search_memory` / `search_memory_with_trace` / `hydrate_session_prompt`, FastAPI `POST /v1/memory/search` & `POST /v1/memory/prompt`, MCP `recall_context` & `hydrate_agent_prompt`, and `RemoteCompositeMemoryService`, plus live ACT-R telemetry on `list_user_memories` / `GET /v1/memory/items`.
+  - Upgraded `run_auto_dream_cycle` (`AutoDreamConfig`, `AutoDreamReport`) with pre-compaction **ACT-R Core Memory Auto-Promotion** (`PROMOTE_ACT_R` — pinning repeatedly recalled high-activation memories, appending distilled facts into Tier-3 `WorkingMemoryBlock(label="promoted_core_memories")`, and promoting concepts into Tier-2 `SemanticStoreAdapter`) and opt-in **ACT-R Cold Archival** (`ARCHIVE_ACT_R` — soft-archiving aged low-activation unpinned memories while guaranteeing immunity for `p:PolicyGuardrail`, `p:EpisodicLesson`, `p:UserPreference`, and pinned episodes).
+
 ## [1.0.0] - 2026-12-29
 
 ### Added

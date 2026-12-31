@@ -417,15 +417,27 @@ class SmartMemoryClassifier:
                 "must complete before ",
             )
         )
+        is_preference = any(
+            p in low
+            for p in (
+                "i prefer ",
+                "my preference",
+                "user prefers ",
+                "always use ",
+                "preferred ",
+            )
+        )
         cognitive_types: list[str] = []
         if is_guardrail:
-            cognitive_types.append("guardrail")
+            cognitive_types.append(UpperConceptType.GUARDRAIL.value)
         if is_lesson:
-            cognitive_types.append("lesson")
+            cognitive_types.append(UpperConceptType.LESSON.value)
+        if is_preference:
+            cognitive_types.append(UpperConceptType.PREFERENCE.value)
         if is_goal:
-            cognitive_types.append("prospective_goal")
+            cognitive_types.append(UpperConceptType.GOAL.value)
         if is_hypothesis:
-            cognitive_types.append("hypothesis")
+            cognitive_types.append(UpperConceptType.HYPOTHESIS.value)
         return {
             "is_guardrail": is_guardrail,
             "is_lesson": is_lesson,
@@ -1783,7 +1795,8 @@ class MemoryReconciliationEngine:
                 ep.metadata.get("is_summary")
                 or ep.metadata.get("is_parent_segment")
                 or ep.metadata.get("is_atomic_fact")
-                or ep.metadata.get("reconciled_status") in ("SUPERSEDED", "RESOLVED")
+                or ep.metadata.get("reconciled_status")
+                in ("SUPERSEDED", "RESOLVED", "ARCHIVED_ACT_R")
             ):
                 continue
             norm_old = " ".join(ep.content_text.strip().lower().split())
@@ -1843,8 +1856,9 @@ class MemoryReconciliationEngine:
         Pinned guardrails, user preferences, and episodic lessons never auto-expire.
         """
         from datetime import timedelta
+        from .act_r import ActRActivationEngine
 
-        marker_set = set(cognitive_markers)
+        marker_set = ActRActivationEngine.normalize_cognitive_types(cognitive_markers)
         if marker_set & {
             UpperConceptType.GUARDRAIL.value,
             UpperConceptType.PREFERENCE.value,

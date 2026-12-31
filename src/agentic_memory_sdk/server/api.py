@@ -888,6 +888,8 @@ def create_memory_platform_app(
             session_id=req.session_id,
             recency_weight=req.recency_weight,
             recency_half_life_days=req.recency_half_life_days,
+            decay_mode=req.decay_mode,
+            record_rehearsal=req.record_rehearsal,
             preset=req.preset,
         )
         serialized = []
@@ -974,6 +976,8 @@ def create_memory_platform_app(
             created_after=req.created_after,
             created_before=req.created_before,
             recency_weight=req.recency_weight,
+            decay_mode=req.decay_mode,
+            record_rehearsal=req.record_rehearsal,
         )
 
     # ------------------------------------------------------------------------
@@ -1817,11 +1821,16 @@ def create_memory_platform_app(
         app_name: str,
         user_id: str,
         include_expired: bool = False,
+        include_archived: bool = False,
         limit: int = 100,
     ) -> dict[str, Any]:
         """Lists stored episodic & cognitive memories for inspection/editing."""
         items = await service.list_user_memories(
-            app_name, user_id, include_expired=include_expired, limit=limit
+            app_name,
+            user_id,
+            include_expired=include_expired,
+            include_archived=include_archived,
+            limit=limit,
         )
         return {"count": len(items), "memories": items}
 
