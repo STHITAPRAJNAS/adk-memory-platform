@@ -146,6 +146,7 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
         self.extract_atomic_facts = extract_atomic_facts
         self.retrieval_strategy = retrieval_strategy
         self._items: dict[tuple[tuple[str, ...], str], Item] = {}
+        self._episode_ids_by_key: dict[tuple[tuple[str, ...], str], str] = {}
         self.submitted_task_ids: list[str] = []
 
     def _resolve_app_and_user(
@@ -201,6 +202,32 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
         session_id = str(val_dict.get("session_id") or val_dict.get("thread_id") or key)
         mode = val_dict.get("extraction_mode") or self.extraction_mode
 
+        prior_ep_id = self._episode_ids_by_key.get((ns, key))
+        if (
+            existing is not None
+            and prior_ep_id is None
+            and hasattr(self.memory_service, "list_user_memories")
+        ):
+            stored_mems = await getattr(self.memory_service, "list_user_memories")(
+                app_name, user_id, limit=250
+            )
+            for sm in stored_mems:
+                if (sm.get("metadata") or {}).get("langgraph_store_key") == key:
+                    prior_ep_id = str(sm["episode_id"])
+                    self._episode_ids_by_key[(ns, key)] = prior_ep_id
+                    break
+
+        if prior_ep_id and hasattr(self.memory_service, "edit_user_memory"):
+            await getattr(self.memory_service, "edit_user_memory")(
+                app_name,
+                user_id,
+                prior_ep_id,
+                str(text),
+                actor="langgraph_store",
+                reason=f"LangGraph BaseStore aput overwrite for key '{key}'",
+            )
+            return
+
         ev = Event(
             author=author,
             content=types.Content(
@@ -210,12 +237,14 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
         use_bg = bool(value.get("background", self.background_commit))
         seg_top = bool(value.get("segment_topically", self.segment_topically))
         ext_facts = bool(value.get("extract_atomic_facts", self.extract_atomic_facts))
+        store_meta = {"langgraph_store_key": key}
         if use_bg and hasattr(self.memory_service, "enqueue_events_to_memory"):
             rec = await getattr(self.memory_service, "enqueue_events_to_memory")(
                 app_name=app_name,
                 user_id=user_id,
                 events=[ev],
                 session_id=session_id,
+                custom_metadata=store_meta,
                 extraction_mode=mode,
                 segment_topically=seg_top,
                 extract_atomic_facts=ext_facts,
@@ -229,10 +258,19 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
                 user_id=user_id,
                 events=[ev],
                 session_id=session_id,
+                custom_metadata=store_meta,
                 extraction_mode=mode,
                 segment_topically=seg_top,
                 extract_atomic_facts=ext_facts,
             )
+            if hasattr(self.memory_service, "list_user_memories"):
+                stored_after = await getattr(self.memory_service, "list_user_memories")(
+                    app_name, user_id, limit=50
+                )
+                for sm in stored_after:
+                    if (sm.get("metadata") or {}).get("langgraph_store_key") == key:
+                        self._episode_ids_by_key[(ns, key)] = str(sm["episode_id"])
+                        break
 
     async def aget(
         self,
@@ -248,7 +286,29 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
         namespace: tuple[str, ...],
         key: str,
     ) -> None:
-        self._items.pop((tuple(namespace), key), None)
+        ns = tuple(namespace)
+        self._items.pop((ns, key), None)
+        ep_id = self._episode_ids_by_key.pop((ns, key), None)
+        app_name, user_id = self._resolve_app_and_user(ns)
+        if ep_id is None and hasattr(self.memory_service, "list_user_memories"):
+            stored_mems = await getattr(self.memory_service, "list_user_memories")(
+                app_name, user_id, limit=250
+            )
+            for sm in stored_mems:
+                if (sm.get("metadata") or {}).get("langgraph_store_key") == key:
+                    ep_id = str(sm["episode_id"])
+                    break
+        if ep_id and hasattr(self.memory_service, "delete_user_memory"):
+            try:
+                await getattr(self.memory_service, "delete_user_memory")(
+                    app_name,
+                    user_id,
+                    ep_id,
+                    actor="langgraph_store",
+                    reason=f"LangGraph BaseStore adelete for key '{key}'",
+                )
+            except ValueError:
+                pass
 
     async def asearch(
         self,
@@ -373,7 +433,7 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
 
         op_list = list(ops)
         results: list[Any] = [None] * len(op_list)
-        batched_puts: dict[tuple[str, str, str, Any, bool, bool, bool], list[Event]] = defaultdict(list)
+        batched_puts: dict[tuple[str, str, str, Any, bool, bool, bool], list[tuple[tuple[str, ...], str, Event]]] = defaultdict(list)
 
         for idx, op in enumerate(op_list):
             op_cls = type(op).__name__
@@ -382,6 +442,9 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
                 val = getattr(op, "value", None)
                 if val is None:
                     await self.adelete(ns, op.key)
+                    continue
+                if ns in [k[0] for k in self._items if k == (ns, op.key)]:
+                    await self.aput(ns, op.key, val, index=getattr(op, "index", None))
                     continue
                 now = datetime.now(timezone.utc)
                 existing = self._items.get((ns, op.key))
@@ -409,10 +472,14 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
                 seg_top = bool(val.get("segment_topically", self.segment_topically))
                 ext_facts = bool(val.get("extract_atomic_facts", self.extract_atomic_facts))
                 batched_puts[(app_name, user_id, session_id, mode, use_bg, seg_top, ext_facts)].append(
-                    Event(
-                        author=author,
-                        content=types.Content(
-                            role="user", parts=[types.Part.from_text(text=str(text))]
+                    (
+                        ns,
+                        str(op.key),
+                        Event(
+                            author=author,
+                            content=types.Content(
+                                role="user", parts=[types.Part.from_text(text=str(text))]
+                            ),
                         ),
                     )
                 )
@@ -425,13 +492,22 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
             use_bg,
             seg_top,
             ext_facts,
-        ), events_batch in batched_puts.items():
+        ), put_triples in batched_puts.items():
+            events_batch = [ev for (_ns, _k, ev) in put_triples]
+            batch_meta = (
+                {"langgraph_store_key": put_triples[0][1]}
+                if len(put_triples) == 1
+                else {
+                    "langgraph_store_keys": [k for (_ns, k, _ev) in put_triples]
+                }
+            )
             if use_bg and hasattr(self.memory_service, "enqueue_events_to_memory"):
                 rec = await getattr(self.memory_service, "enqueue_events_to_memory")(
                     app_name=app_name,
                     user_id=user_id,
                     events=events_batch,
                     session_id=session_id,
+                    custom_metadata=batch_meta,
                     extraction_mode=mode,
                     segment_topically=seg_top,
                     extract_atomic_facts=ext_facts,
@@ -445,10 +521,41 @@ class LangGraphCompositeMemoryStore(_LGStoreBase):
                     user_id=user_id,
                     events=events_batch,
                     session_id=session_id,
+                    custom_metadata=batch_meta,
                     extraction_mode=mode,
                     segment_topically=seg_top,
                     extract_atomic_facts=ext_facts,
                 )
+                if hasattr(self.memory_service, "list_user_memories"):
+                    stored_after = await getattr(self.memory_service, "list_user_memories")(
+                        app_name, user_id, limit=max(50, len(put_triples) * 3)
+                    )
+                    by_norm_txt: dict[str, str] = {}
+                    for sm in stored_after:
+                        s_meta = sm.get("metadata") or {}
+                        if s_meta.get("langgraph_store_key"):
+                            for p_ns, p_k, _p_ev in put_triples:
+                                if p_k == s_meta.get("langgraph_store_key"):
+                                    self._episode_ids_by_key[(p_ns, p_k)] = str(sm["episode_id"])
+                        norm_s = " ".join(str(sm.get("content_text") or "").strip().lower().split())
+                        if norm_s:
+                            by_norm_txt.setdefault(norm_s, str(sm["episode_id"]))
+                    for p_ns, p_k, p_ev in put_triples:
+                        if (p_ns, p_k) not in self._episode_ids_by_key:
+                            p_content = getattr(p_ev, "content", None)
+                            p_parts = (
+                                (getattr(p_content, "parts", None) or [])
+                                if p_content is not None
+                                else []
+                            )
+                            ev_txt = "\n".join(
+                                str(pt.text)
+                                for pt in p_parts
+                                if getattr(pt, "text", None)
+                            )
+                            norm_ev = " ".join(ev_txt.strip().lower().split())
+                            if norm_ev in by_norm_txt:
+                                self._episode_ids_by_key[(p_ns, p_k)] = by_norm_txt[norm_ev]
 
         for idx, op in enumerate(op_list):
             op_cls = type(op).__name__
@@ -799,8 +906,8 @@ def create_langgraph_model_hooks(
         automatically extracts the full turn + paired `AIMessage.tool_calls <-> ToolMessage`
         trajectories and commits them via `BackgroundTaskManager` (or inline).
     """
-    cached_context_by_turn: dict[tuple[str, str, str], str] = {}
-    committed_turns: set[tuple[str, str, int]] = set()
+    cached_context_by_turn: dict[tuple[str, str, str, str], str] = {}
+    committed_turns: set[tuple[str, str, str, int]] = set()
     submitted_task_ids: list[str] = []
 
     def _cfg(state: dict[str, Any], config: dict[str, Any] | None) -> tuple[str, str, str]:
@@ -829,7 +936,7 @@ def create_langgraph_model_hooks(
         if not query:
             return {"llm_input_messages": messages}
 
-        cache_key = (app_name, session_id, query)
+        cache_key = (app_name, user_id, session_id, query)
         if cache_key in cached_context_by_turn:
             combined = cached_context_by_turn[cache_key]
         else:
@@ -880,7 +987,7 @@ def create_langgraph_model_hooks(
             return {}
 
         app_name, user_id, session_id = _cfg(state, config)
-        dedup_key = (app_name, session_id, len(messages))
+        dedup_key = (app_name, user_id, session_id, len(messages))
         if dedup_key in committed_turns:
             return {}
         committed_turns.add(dedup_key)
@@ -1348,6 +1455,7 @@ class CompositeLangGraphCheckpointer(_LGInMemorySaver):
         self.consolidate_in_background = consolidate_in_background
         self._loaded_threads: set[tuple[str, str, str]] = set()
         self._thread_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+        self._thread_scopes: dict[str, tuple[str, str]] = {}
 
     def _get_thread_lock(self, config: Any) -> asyncio.Lock:
         scope_key = self._resolve_scope(config)
@@ -1455,15 +1563,14 @@ class CompositeLangGraphCheckpointer(_LGInMemorySaver):
                 )
         for key_triple, entries in payload.get("writes") or []:
             w_key = (str(key_triple[0]), str(key_triple[1]), str(key_triple[2]))
-            self.writes[w_key] = {
-                (str(k[0]), int(k[1])): (
+            merged_w = self.writes.setdefault(w_key, {})
+            for k, v in entries:
+                merged_w[(str(k[0]), int(k[1]))] = (
                     str(v[0]),
                     str(v[1]),
                     self._decode_typed_blob(v[2]),
                     str(v[3]),
                 )
-                for k, v in entries
-            }
         for key_five, tb_arr in payload.get("blobs") or []:
             v_raw, v_type = key_five[3], key_five[4]
             ver: str | int | float = (
@@ -1482,13 +1589,13 @@ class CompositeLangGraphCheckpointer(_LGInMemorySaver):
         if hasattr(self, "transcript_entries"):
             for key_tr, seq_items in payload.get("transcript_entries") or []:
                 tk = (str(key_tr[0]), str(key_tr[1]), str(key_tr[2]))
-                self.transcript_entries[tk] = {
-                    int(seq): (str(val[0]), self._decode_typed_blob(val[1]))
-                    for seq, val in seq_items
-                }
+                merged_te = self.transcript_entries.setdefault(tk, {})
+                for seq, val in seq_items:
+                    merged_te[int(seq)] = (str(val[0]), self._decode_typed_blob(val[1]))
 
     async def _ensure_hydrated(self, config: Any) -> tuple[str, str, str, ManagedSessionRecord | None]:
         app_name, user_id, thread_id = self._resolve_scope(config)
+        self._thread_scopes[thread_id] = (app_name, user_id)
         rec = await self.memory_service.get_managed_session(
             app_name=app_name, user_id=user_id, session_id=thread_id
         )
@@ -1513,6 +1620,7 @@ class CompositeLangGraphCheckpointer(_LGInMemorySaver):
     ) -> ManagedSessionRecord:
         import random as _random
 
+        local_delta_b64 = self._serialize_thread_state(thread_id)
         current_rec = existing_rec
         for attempt in range(max(1, max_cas_retries)):
             if current_rec is None:
@@ -1556,7 +1664,9 @@ class CompositeLangGraphCheckpointer(_LGInMemorySaver):
                 if cut > rec.compacted_event_count:
                     newly_compacted = rec.events[rec.compacted_event_count : cut]
                     rec.rolling_summary = CompositeMemoryService._build_rolling_window_summary(
-                        rec.rolling_summary, newly_compacted
+                        rec.rolling_summary,
+                        newly_compacted,
+                        scrubber_fn=getattr(self.memory_service, "_scrub_text", None),
                     )
                     rec.compacted_event_count = cut
 
@@ -1626,6 +1736,7 @@ class CompositeLangGraphCheckpointer(_LGInMemorySaver):
                 )
                 if current_rec is not None and current_rec.checkpoint_blob_b64:
                     self._deserialize_thread_state(thread_id, current_rec.checkpoint_blob_b64)
+                self._deserialize_thread_state(thread_id, local_delta_b64)
         raise StaleSessionRevisionError(
             thread_id,
             int(current_rec.revision if current_rec is not None else 0),
@@ -1679,16 +1790,25 @@ class CompositeLangGraphCheckpointer(_LGInMemorySaver):
             await self._persist_snapshot(app_name, user_id, thread_id, rec)
 
     async def adelete_thread(self, thread_id: str) -> None:
-        cfg = {"configurable": {"thread_id": thread_id}}
+        eff_app, eff_user = self._thread_scopes.pop(
+            thread_id, (self.default_app_name, self.default_user_id)
+        )
+        cfg = {
+            "configurable": {
+                "app_name": eff_app,
+                "user_id": eff_user,
+                "thread_id": thread_id,
+            }
+        }
         async with self._get_thread_lock(cfg):
             await super().adelete_thread(thread_id)
             await self.memory_service.delete_managed_session(
-                app_name=self.default_app_name,
-                user_id=self.default_user_id,
+                app_name=eff_app,
+                user_id=eff_user,
                 session_id=thread_id,
                 consolidate_before_delete=True,
             )
-            self._loaded_threads.discard((self.default_app_name, self.default_user_id, thread_id))
+            self._loaded_threads.discard((eff_app, eff_user, thread_id))
 
     async def aflush_thread_to_memory(
         self,

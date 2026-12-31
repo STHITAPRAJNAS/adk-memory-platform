@@ -597,20 +597,30 @@ class RedisEpisodicAndSeedAdapter(
     async def purge_user_data(self, ctx: PlatformTenantContext) -> list[str]:
         r = await self._get_redis()
         raw_map = await r.hgetall(self._k_episodes(ctx.tenant_id))
+        from ..security import get_current_principal
+
+        principal = get_current_principal()
+        restrict_to_app = bool(
+            principal is not None and principal.allowed_apps is not None
+        )
         purged_ids: list[str] = []
         for ep_id, raw in raw_map.items():
             ep = EpisodicRecord.model_validate_json(raw)
-            if ep.user_id == ctx.user_id:
+            if ep.user_id == ctx.user_id and (
+                not restrict_to_app or ep.app_name == ctx.app_name
+            ):
                 purged_ids.append(ep_id)
         if purged_ids:
             await r.hdel(self._k_episodes(ctx.tenant_id), *purged_ids)
         cue_key = self._k_cues(ctx.tenant_id)
         raw_cues = await r.hgetall(cue_key)
-        cue_del = [
-            cid
-            for cid, raw in raw_cues.items()
-            if HarmonicCueAnchorRecord.model_validate_json(raw).user_id == ctx.user_id
-        ]
+        cue_del = []
+        for cid, raw in raw_cues.items():
+            cue_rec = HarmonicCueAnchorRecord.model_validate_json(raw)
+            if cue_rec.user_id == ctx.user_id and (
+                not restrict_to_app or cue_rec.app_name == ctx.app_name
+            ):
+                cue_del.append(cid)
         if cue_del:
             await r.hdel(cue_key, *cue_del)
         return purged_ids
@@ -620,25 +630,47 @@ class RedisEpisodicAndSeedAdapter(
         tenant_id: str,
         user_id: str,
         episode_ids: Sequence[str] = (),
+        *,
+        app_name: str | None = None,
     ) -> int:
         r = await self._get_redis()
         ep_set = set(episode_ids)
+        user_ns = f"user:{tenant_id}:{user_id}"
         raw_map = await r.hgetall(self._k_outbox())
         to_del: list[str] = []
         for oid, raw in raw_map.items():
             op = OutboxOperation.model_validate_json(raw)
             if op.tenant_id != tenant_id:
                 continue
-            edges = (op.payload or {}).get("edges") or []
-            matches_user = any(
-                isinstance(ed, dict)
-                and (
-                    ed.get("user_id") == user_id
-                    or (ed.get("source_episode_id") and ed.get("source_episode_id") in ep_set)
+            pl = op.payload or {}
+            edges = pl.get("edges") or []
+            verts = pl.get("vertices") or []
+            if app_name is not None:
+                matches_user = any(
+                    isinstance(ed, dict)
+                    and (
+                        (ed.get("source_episode_id") and ed.get("source_episode_id") in ep_set)
+                        or (ed.get("user_id") == user_id and ed.get("source_app") == app_name)
+                    )
+                    for ed in edges
+                ) or (pl.get("user_id") == user_id and pl.get("app_name") == app_name)
+            else:
+                matches_user = (
+                    any(
+                        isinstance(ed, dict)
+                        and (
+                            ed.get("user_id") == user_id
+                            or (ed.get("source_episode_id") and ed.get("source_episode_id") in ep_set)
+                        )
+                        for ed in edges
+                    )
+                    or any(
+                        isinstance(v, dict) and v.get("namespace") == user_ns
+                        for v in verts
+                    )
+                    or pl.get("user_id") == user_id
                 )
-                for ed in edges
-            )
-            if matches_user or (op.payload or {}).get("user_id") == user_id:
+            if matches_user:
                 to_del.append(oid)
         if to_del:
             await r.hdel(self._k_outbox(), *to_del)
@@ -816,8 +848,18 @@ class RedisEpisodicAndSeedAdapter(
                         await pipe.unwatch()
                     raise PermissionError("Redis episode patch tenant/app/user mismatch")
                 ep.metadata.update(metadata_patch)
-                if "expires_at" in metadata_patch and metadata_patch["expires_at"] is not None:
-                    ep.expires_at = str(metadata_patch["expires_at"])
+                if "primary_abstraction" in metadata_patch:
+                    ep.primary_abstraction = str(metadata_patch["primary_abstraction"] or "")
+                if "cue_anchors" in metadata_patch and isinstance(
+                    metadata_patch["cue_anchors"], (list, tuple)
+                ):
+                    ep.cue_anchors = [str(c) for c in metadata_patch["cue_anchors"]]
+                if "expires_at" in metadata_patch:
+                    if metadata_patch["expires_at"] is None:
+                        ep.expires_at = None
+                        ep.metadata.pop("expires_at", None)
+                    else:
+                        ep.expires_at = str(metadata_patch["expires_at"])
                 if "access_count" in metadata_patch and _is_finite_number(
                     metadata_patch["access_count"]
                 ):
@@ -847,6 +889,138 @@ class RedisEpisodicAndSeedAdapter(
                         await res_fn
         raise RuntimeError(
             f"Redis WATCH conflict limit exceeded patching episode '{episode_id}'"
+        )
+
+    async def update_user_episode(
+        self,
+        ctx: PlatformTenantContext,
+        episode_id: str,
+        content_text: str,
+        embedding: list[float],
+        metadata_patch: dict | None = None,
+    ) -> str | None:
+        """Atomically updates an episode's text, embedding, and derived metadata using Redis WATCH + MULTI/EXEC OCC."""
+        from ..act_r import _is_finite_number
+
+        r = await self._get_redis()
+        ekey = self._k_episodes(ctx.tenant_id)
+        try:
+            from redis.exceptions import WatchError as _RedisWatchError
+        except ImportError:
+            class _RedisWatchError(Exception):  # type: ignore[no-redef]
+                pass
+
+        for _attempt in range(16):
+            pipe = r.pipeline()
+            try:
+                if hasattr(pipe, "watch"):
+                    await pipe.watch(ekey)
+                raw = await (
+                    pipe.hget(ekey, episode_id)
+                    if hasattr(pipe, "watch")
+                    else r.hget(ekey, episode_id)
+                )
+                if not raw:
+                    if hasattr(pipe, "unwatch"):
+                        await pipe.unwatch()
+                    return None
+                ep = EpisodicRecord.model_validate_json(raw)
+                if (
+                    ep.tenant_id != ctx.tenant_id
+                    or ep.app_name != ctx.app_name
+                    or ep.user_id != ctx.user_id
+                ):
+                    if hasattr(pipe, "unwatch"):
+                        await pipe.unwatch()
+                    return None
+                prev_text = ep.content_text
+                ep.content_text = content_text
+                ep.embedding = list(embedding)
+                patch = dict(metadata_patch or {})
+                remove_keys = patch.pop("__delete_metadata_keys__", None)
+                ep.metadata.update(patch)
+                if isinstance(remove_keys, (list, tuple, set)):
+                    for rk in remove_keys:
+                        ep.metadata.pop(str(rk), None)
+                if "primary_abstraction" in patch:
+                    ep.primary_abstraction = str(patch["primary_abstraction"] or "")
+                if "cue_anchors" in patch:
+                    ep.cue_anchors = list(patch["cue_anchors"] or [])
+                if "expires_at" in patch:
+                    ep.expires_at = (
+                        str(patch["expires_at"]) if patch["expires_at"] is not None else None
+                    )
+                elif remove_keys and "expires_at" in remove_keys:
+                    ep.expires_at = None
+                if "importance_score" in patch and _is_finite_number(patch["importance_score"]):
+                    ep.importance_score = min(
+                        1.0, max(0.0, float(patch["importance_score"]))
+                    )
+                if hasattr(pipe, "multi"):
+                    pipe.multi()
+                pipe.hset(ekey, episode_id, ep.model_dump_json())
+                await pipe.execute()
+                return prev_text
+            except _RedisWatchError:
+                continue
+            finally:
+                if hasattr(pipe, "reset"):
+                    res_fn = pipe.reset()
+                    if hasattr(res_fn, "__await__"):
+                        await res_fn
+        raise RuntimeError(
+            f"Redis WATCH conflict limit exceeded updating episode '{episode_id}'"
+        )
+
+    async def delete_user_episode(
+        self, ctx: PlatformTenantContext, episode_id: str
+    ) -> str | None:
+        """Atomically deletes a single user episode after verifying tenant/app/user ownership via WATCH + MULTI/EXEC OCC."""
+        r = await self._get_redis()
+        ekey = self._k_episodes(ctx.tenant_id)
+        try:
+            from redis.exceptions import WatchError as _RedisWatchError
+        except ImportError:
+            class _RedisWatchError(Exception):  # type: ignore[no-redef]
+                pass
+
+        for _attempt in range(16):
+            pipe = r.pipeline()
+            try:
+                if hasattr(pipe, "watch"):
+                    await pipe.watch(ekey)
+                raw = await (
+                    pipe.hget(ekey, episode_id)
+                    if hasattr(pipe, "watch")
+                    else r.hget(ekey, episode_id)
+                )
+                if not raw:
+                    if hasattr(pipe, "unwatch"):
+                        await pipe.unwatch()
+                    return None
+                ep = EpisodicRecord.model_validate_json(raw)
+                if (
+                    ep.tenant_id != ctx.tenant_id
+                    or ep.app_name != ctx.app_name
+                    or ep.user_id != ctx.user_id
+                ):
+                    if hasattr(pipe, "unwatch"):
+                        await pipe.unwatch()
+                    return None
+                if hasattr(pipe, "multi"):
+                    pipe.multi()
+                pipe.hdel(ekey, episode_id)
+                await pipe.execute()
+                return ep.content_text
+            except _RedisWatchError:
+                continue
+            finally:
+                if hasattr(pipe, "reset"):
+                    res_fn = pipe.reset()
+                    if hasattr(res_fn, "__await__"):
+                        await res_fn
+        raise RuntimeError(
+            f"Redis WATCH conflict limit exceeded deleting episode '{episode_id}'"
         )
 
     async def record_episode_access(
@@ -1092,27 +1266,58 @@ class RedisGraphAdapter(RedisPlaybookAndWorkingAdapter, GraphStoreAdapter):
         await r.hset(self._k_traces(ctx.tenant_id), run_id, json.dumps(payload))
 
     async def purge_episode_lineage(
-        self, tenant_id: str, episode_ids: Sequence[str], user_id: str
+        self,
+        tenant_id: str,
+        episode_ids: Sequence[str],
+        user_id: str,
+        *,
+        app_name: str | None = None,
     ) -> None:
+        from ..security import get_current_principal
+
+        principal = get_current_principal()
+        eff_app = app_name
+        if eff_app is None and principal is not None and principal.allowed_apps is not None:
+            # Fail-closed if called without explicit app_name under app-restricted principal
+            allowed_clean = [a.split(":", 1)[-1] for a in principal.allowed_apps if a]
+            eff_app = allowed_clean[0] if len(allowed_clean) == 1 else "__restricted__"
+
         r = await self._get_redis()
         raw_edges = await r.hgetall(self._k_edges(tenant_id))
         to_delete: list[str] = []
         ep_set = set(episode_ids)
         for eid, raw in raw_edges.items():
             e = GraphEdgeMutation.model_validate_json(raw)
-            if e.source_episode_id in ep_set or e.user_id == user_id:
+            if e.source_episode_id in ep_set or (
+                e.user_id == user_id
+                and (eff_app is None or e.source_app == eff_app)
+            ):
                 to_delete.append(eid)
         if to_delete:
             await r.hdel(self._k_edges(tenant_id), *to_delete)
 
         raw_traces = await r.hgetall(self._k_traces(tenant_id))
-        trace_del = [
-            rid
-            for rid, traw in raw_traces.items()
-            if json.loads(traw).get("user_id") == user_id
-        ]
+        trace_del = []
+        for rid, traw in raw_traces.items():
+            tp = json.loads(traw)
+            if tp.get("user_id") == user_id and (
+                eff_app is None or tp.get("app_name") == eff_app
+            ):
+                trace_del.append(rid)
         if trace_del:
             await r.hdel(self._k_traces(tenant_id), *trace_del)
+
+        if eff_app is None:
+            user_ns = f"user:{tenant_id}:{user_id}"
+            vkey = self._k_vertices(tenant_id)
+            raw_verts = await r.hgetall(vkey)
+            vert_del = [
+                vid
+                for vid, vraw in raw_verts.items()
+                if GraphVertexUpsert.model_validate_json(vraw).namespace == user_ns
+            ]
+            if vert_del:
+                await r.hdel(vkey, *vert_del)
 
 
 class RedisUnifiedAdapter(

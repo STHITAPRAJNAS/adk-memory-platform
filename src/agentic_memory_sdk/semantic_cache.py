@@ -38,10 +38,18 @@ def _extract_guard_identifiers(text: str) -> list[str]:
     """
     tokens: set[str] = set()
     if hasattr(EntityResolutionGuard, "extract_distinguishing_tokens"):
-        tokens.update(
-            str(t).lower()
-            for t in getattr(EntityResolutionGuard, "extract_distinguishing_tokens")(text)
-        )
+        extracted = getattr(EntityResolutionGuard, "extract_distinguishing_tokens")(text)
+        if (
+            isinstance(extracted, tuple)
+            and len(extracted) == 2
+            and isinstance(extracted[0], (set, list, tuple))
+            and isinstance(extracted[1], (set, list, tuple))
+        ):
+            num_toks, env_toks = extracted
+            tokens.update(f"num:{str(t).lower()}" for t in num_toks if str(t).strip())
+            tokens.update(f"env:{str(t).lower()}" for t in env_toks if str(t).strip())
+        else:
+            tokens.update(str(t).lower() for t in extracted if str(t).strip())
     # Explicit typed IDs & numbers (`ORD-88410`, `SKU-99`, `v2.1`, standalone digits)
     for m in re.finditer(r"\b(?:[a-zA-Z]{2,8}-\d+[a-zA-Z0-9\-]*|\d+(?:\.\d+)?)\b", text):
         tokens.add(m.group(0).lower())
@@ -109,6 +117,26 @@ class FactAwareSemanticCache:
                 return max(local_val, int(raw))
         return local_val
 
+    async def _get_tenant_watermark(self, tenant_id: str) -> int:
+        key = (tenant_id, "__tenant__")
+        local_val = self._scope_watermarks.get(key, 0)
+        r = await self._get_redis()
+        if r is not None:
+            raw = await r.get(f"{self.key_prefix}:sc_wm:tenant:{tenant_id}")
+            if raw is not None:
+                return max(local_val, int(raw))
+        return local_val
+
+    async def _get_app_watermark(self, tenant_id: str, app_name: str) -> int:
+        key = (tenant_id, f"__app__:{app_name}")
+        local_val = self._scope_watermarks.get(key, 0)
+        r = await self._get_redis()
+        if r is not None:
+            raw = await r.get(f"{self.key_prefix}:sc_wm:app:{tenant_id}:{app_name}")
+            if raw is not None:
+                return max(local_val, int(raw))
+        return local_val
+
     async def _get_entity_watermark(self, tenant_id: str, entity_name: str) -> int:
         ek = _norm_entity_key(entity_name)
         local_val = self._entity_watermarks.get((tenant_id, ek), 0)
@@ -119,15 +147,43 @@ class FactAwareSemanticCache:
                 return max(local_val, int(raw))
         return local_val
 
+    def bump_local_scope_watermark_sync(
+        self, tenant_id: str, *, user_id: str | None = None, app_name: str | None = None
+    ) -> None:
+        """Synchronous in-process watermark bump for legacy sync mutation helpers."""
+        if user_id:
+            sk = (tenant_id, user_id)
+            self._scope_watermarks[sk] = self._scope_watermarks.get(sk, 0) + 1
+        elif app_name:
+            ak = (tenant_id, f"__app__:{app_name}")
+            self._scope_watermarks[ak] = self._scope_watermarks.get(ak, 0) + 1
+        else:
+            tk = (tenant_id, "__tenant__")
+            self._scope_watermarks[tk] = self._scope_watermarks.get(tk, 0) + 1
+
     async def bump_mutation_watermark(
         self,
         tenant_id: str,
         *,
         user_id: str | None = None,
+        app_name: str | None = None,
+        bump_tenant: bool = False,
         entity_names: Sequence[str] = (),
     ) -> None:
-        """Advances user-scope and per-entity mutation watermarks so dependent cached answers auto-invalidate."""
+        """Advances tenant/app/user-scope and per-entity mutation watermarks so dependent cached answers auto-invalidate."""
         r = await self._get_redis()
+        if bump_tenant:
+            tk = (tenant_id, "__tenant__")
+            self._scope_watermarks[tk] = self._scope_watermarks.get(tk, 0) + 1
+            if r is not None:
+                val = await r.incr(f"{self.key_prefix}:sc_wm:tenant:{tenant_id}")
+                self._scope_watermarks[tk] = max(self._scope_watermarks[tk], int(val))
+        if app_name:
+            ak = (tenant_id, f"__app__:{app_name}")
+            self._scope_watermarks[ak] = self._scope_watermarks.get(ak, 0) + 1
+            if r is not None:
+                val = await r.incr(f"{self.key_prefix}:sc_wm:app:{tenant_id}:{app_name}")
+                self._scope_watermarks[ak] = max(self._scope_watermarks[ak], int(val))
         if user_id:
             sk = (tenant_id, user_id)
             self._scope_watermarks[sk] = self._scope_watermarks.get(sk, 0) + 1
@@ -168,6 +224,8 @@ class FactAwareSemanticCache:
         exp = (now + eff_ttl) if eff_ttl and eff_ttl > 0 else None
 
         scope_wm = await self._get_scope_watermark(tenant_id, user_id)
+        tenant_wm = await self._get_tenant_watermark(tenant_id)
+        app_wm = await self._get_app_watermark(tenant_id, app_name)
         ent_wms: dict[str, int] = {}
         clean_ents: list[str] = []
         for ent in referenced_entities:
@@ -186,6 +244,8 @@ class FactAwareSemanticCache:
             referenced_entities=clean_ents,
             distinguishing_tokens=_extract_guard_identifiers(clean_q),
             scope_watermark=scope_wm,
+            tenant_watermark=tenant_wm,
+            app_watermark=app_wm,
             entity_watermarks=ent_wms,
             created_at=now,
             expires_at=exp,
@@ -210,10 +270,15 @@ class FactAwareSemanticCache:
     async def _is_entry_stale(self, entry: SemanticCacheEntry, now: float) -> bool:
         if entry.expires_at is not None and entry.expires_at <= now:
             return True
-        if entry.user_id != "*":
-            curr_scope_wm = await self._get_scope_watermark(entry.tenant_id, entry.user_id)
-            if curr_scope_wm > entry.scope_watermark:
-                return True
+        curr_tenant_wm = await self._get_tenant_watermark(entry.tenant_id)
+        if curr_tenant_wm > entry.tenant_watermark:
+            return True
+        curr_app_wm = await self._get_app_watermark(entry.tenant_id, entry.app_name)
+        if curr_app_wm > entry.app_watermark:
+            return True
+        curr_scope_wm = await self._get_scope_watermark(entry.tenant_id, entry.user_id)
+        if curr_scope_wm > entry.scope_watermark:
+            return True
         for ek, cached_wm in entry.entity_watermarks.items():
             curr_ent_wm = await self._get_entity_watermark(entry.tenant_id, ek)
             if curr_ent_wm > cached_wm:
@@ -313,7 +378,11 @@ class FactAwareSemanticCache:
     ) -> int:
         """Explicitly invalidates matching cache entries and advances watermarks."""
         await self.bump_mutation_watermark(
-            tenant_id, user_id=user_id, entity_names=entity_names
+            tenant_id,
+            user_id=user_id,
+            app_name=app_name if not user_id and not entity_names else None,
+            bump_tenant=bool(not app_name and not user_id and not entity_names),
+            entity_names=entity_names,
         )
         evicted = 0
         norm_ents = {_norm_entity_key(e) for e in entity_names if e}

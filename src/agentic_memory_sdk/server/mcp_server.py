@@ -133,6 +133,8 @@ class MemoryMcpServerTools:
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
         max_hydration_tokens: int | str | None = None,
+        hydrate_session_window: bool = False,
+        chronological_order: bool = False,
         topics: list[str] | None = None,
         entities: list[str] | None = None,
         created_after: str | None = None,
@@ -164,6 +166,8 @@ class MemoryMcpServerTools:
             enable_relevance_filter=enable_relevance_filter,
             hydrate_parent_segments=hydrate_parent_segments,
             max_hydration_tokens=max_hydration_tokens,
+            hydrate_session_window=hydrate_session_window,
+            chronological_order=chronological_order,
             topics=topics,
             entities=entities,
             created_after=created_after,
@@ -197,7 +201,7 @@ class MemoryMcpServerTools:
             enable_relevance_filter=enable_relevance_filter,
             hydrate_parent_segments=hydrate_parent_segments,
             max_hydration_tokens=max_hydration_tokens,
-            hydrate_session_window=False,
+            hydrate_session_window=hydrate_session_window,
         )
         return {
             "query": query,
@@ -1488,6 +1492,14 @@ def create_mcp_server(
                     raise PermissionError(
                         f"Tenant isolation violation: principal tenant '{principal.tenant_id}' "
                         f"cannot read resource for tenant '{tenant_id}'"
+                    )
+                if (
+                    principal.allowed_apps is not None
+                    and app_name not in principal.allowed_apps
+                    and f"{tenant_id}:{app_name}" not in principal.allowed_apps
+                ):
+                    raise PermissionError(
+                        f"App scope violation: principal '{principal.subject}' not allowed on app '{app_name}'"
                     )
             data = await tools.inspect_platform_governance(
                 app_name=f"{tenant_id}:{app_name}"

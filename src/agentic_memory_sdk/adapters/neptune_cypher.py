@@ -327,32 +327,63 @@ class NeptuneOpenCypherAdapter(GraphStoreAdapter):
         )
 
     async def purge_episode_lineage(
-        self, tenant_id: str, episode_ids: Sequence[str], user_id: str
+        self,
+        tenant_id: str,
+        episode_ids: Sequence[str],
+        user_id: str,
+        *,
+        app_name: str | None = None,
     ) -> None:
-        await self._run_cypher(
-            tenant_id,
-            """
-            MATCH ()-[r:RELATES {tenant_id: $tenant_id}]->()
-            WHERE r.source_episode_id IN $ep_ids OR r.user_id = $uid
-            DELETE r
-            """,
-            {"tenant_id": tenant_id, "ep_ids": list(episode_ids), "uid": user_id},
-        )
-        await self._run_cypher(
-            tenant_id,
-            """
-            MATCH (run:AgentRun {tenant_id: $tenant_id, user_id: $uid})
-            OPTIONAL MATCH (run)-[:EXECUTED_STEP]->(tc:ToolCall {tenant_id: $tenant_id})
-            DETACH DELETE tc, run
-            """,
-            {"tenant_id": tenant_id, "uid": user_id},
-        )
-        await self._run_cypher(
-            tenant_id,
-            """
-            MATCH (n:Entity {tenant_id: $tenant_id, namespace: $user_ns})
-            WHERE NOT (n)--()
-            DETACH DELETE n
-            """,
-            {"tenant_id": tenant_id, "user_ns": f"user:{tenant_id}:{user_id}"},
-        )
+        if app_name is not None:
+            await self._run_cypher(
+                tenant_id,
+                """
+                MATCH ()-[r:RELATES {tenant_id: $tenant_id}]->()
+                WHERE r.source_episode_id IN $ep_ids
+                   OR (r.user_id = $uid AND coalesce(r.source_app, '') = $app)
+                DELETE r
+                """,
+                {
+                    "tenant_id": tenant_id,
+                    "ep_ids": list(episode_ids),
+                    "uid": user_id,
+                    "app": app_name,
+                },
+            )
+            await self._run_cypher(
+                tenant_id,
+                """
+                MATCH (run:AgentRun {tenant_id: $tenant_id, user_id: $uid, app_name: $app})
+                OPTIONAL MATCH (run)-[:EXECUTED_STEP]->(tc:ToolCall {tenant_id: $tenant_id})
+                DETACH DELETE tc, run
+                """,
+                {"tenant_id": tenant_id, "uid": user_id, "app": app_name},
+            )
+        else:
+            await self._run_cypher(
+                tenant_id,
+                """
+                MATCH ()-[r:RELATES {tenant_id: $tenant_id}]->()
+                WHERE r.source_episode_id IN $ep_ids OR r.user_id = $uid
+                DELETE r
+                """,
+                {"tenant_id": tenant_id, "ep_ids": list(episode_ids), "uid": user_id},
+            )
+            await self._run_cypher(
+                tenant_id,
+                """
+                MATCH (run:AgentRun {tenant_id: $tenant_id, user_id: $uid})
+                OPTIONAL MATCH (run)-[:EXECUTED_STEP]->(tc:ToolCall {tenant_id: $tenant_id})
+                DETACH DELETE tc, run
+                """,
+                {"tenant_id": tenant_id, "uid": user_id},
+            )
+            await self._run_cypher(
+                tenant_id,
+                """
+                MATCH (n:Entity {tenant_id: $tenant_id, namespace: $user_ns})
+                WHERE NOT (n)--()
+                DETACH DELETE n
+                """,
+                {"tenant_id": tenant_id, "user_ns": f"user:{tenant_id}:{user_id}"},
+            )

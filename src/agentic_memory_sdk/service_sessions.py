@@ -97,7 +97,12 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         prev_text: str | None = None
         if hasattr(self.seed_store, "episodes"):
             for ep in getattr(self.seed_store, "episodes"):
-                if ep.episode_id == target_episode_id and ep.tenant_id == ctx.tenant_id:
+                if (
+                    ep.episode_id == target_episode_id
+                    and ep.tenant_id == ctx.tenant_id
+                    and ep.app_name == ctx.app_name
+                    and ep.user_id == ctx.user_id
+                ):
                     prev_text = ep.content_text
                     ep.metadata["reconciled_status"] = status_val
                     if action == "RESOLVE":
@@ -119,11 +124,16 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
                     row = await conn.fetchrow(
                         """
                         UPDATE episodic_memories
-                        SET custom_metadata = COALESCE(custom_metadata, '{}'::jsonb) || $3::jsonb
-                        WHERE tenant_id = $1 AND episode_id = $2::uuid
+                        SET custom_metadata = COALESCE(custom_metadata, '{}'::jsonb) || $5::jsonb
+                        WHERE tenant_id = $1
+                          AND app_name = $2
+                          AND user_id = $3
+                          AND episode_id = $4::uuid
                         RETURNING content_text
                         """,
                         ctx.tenant_id,
+                        ctx.app_name,
+                        ctx.user_id,
                         target_episode_id,
                         _json.dumps(patch),
                     )
@@ -177,7 +187,10 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
             if ep.metadata.get("reconciled_status") == "ARCHIVED_ACT_R" and not include_archived:
                 continue
             exp_ts = ep.expires_at or ep.metadata.get("expires_at")
-            is_expired = bool(exp_ts and str(exp_ts) <= now_iso)
+            is_pinned = bool(
+                ep.metadata.get("pinned_cognitive") or ep.metadata.get("act_r_promoted")
+            )
+            is_expired = bool(not is_pinned and exp_ts and str(exp_ts) <= now_iso)
             if is_expired and not include_expired:
                 continue
             act_res = ActRActivationEngine.compute_activation(
@@ -223,73 +236,398 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         actor: str = "operator",
         reason: str = "Manual edit via Console/API",
     ) -> dict[str, Any]:
-        """Manually edits a stored memory, re-embeds it, and records an immutable MemoryRevisionRecord."""
+        """
+        Manually edits a stored memory across any configured `EpisodicStoreAdapter`,
+        recomputes DLP-scrubbed `content_sha256`, `primary_abstraction`, `cue_anchors`,
+        cognitive markers, and `importance_score`, refreshes `harmonic_cue_anchors`,
+        and records an immutable `MANUAL_EDIT` `MemoryRevisionRecord`.
+        """
+        import json as _json
+        from .governance import MemoryReconciliationEngine, SmartMemoryClassifier
+        from .harmonic_distiller import HarmonicDistiller
+
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
-        clean_new = PIIScrubber.scrub(new_content)
-        new_vec = await self.embedder.embed(clean_new)
+        ctx_edit = await self.registry.resolve_context(tenant_id, clean_app, user_id)
+        clean_new = self._scrub_text(new_content)
         prev_text: str | None = None
+        ep_author = "user"
+        ep_namespace = ctx_edit.app_private_namespace
+        ep_session_id = "default_session"
+        existing_meta: dict[str, Any] = {}
         found = False
+
+        def _compute_edit_derived_fields(
+            author_val: str, namespace_val: str, base_meta: dict[str, Any]
+        ) -> tuple[str, list[str], float, dict[str, Any], list[str]]:
+            is_synth = bool(
+                base_meta.get("is_parent_segment")
+                or base_meta.get("is_atomic_fact")
+                or base_meta.get("is_summary")
+                or base_meta.get("is_rolling_summary")
+            )
+            is_eph = SmartMemoryClassifier.is_ephemeral_turn(clean_new)
+            primary_abs = ""
+            cue_list: list[str] = []
+            cog_types: list[str] = []
+            pinned = bool(base_meta.get("act_r_promoted"))
+            if not is_eph:
+                cog = SmartMemoryClassifier.classify_cognitive_markers(clean_new)
+                cog_types = list(cog["cognitive_types"])
+                pinned = bool(pinned or cog["pinned_cognitive"])
+                primary_abs, cue_list = HarmonicDistiller.distill(clean_new)
+            delete_keys: list[str] = ["reconciled_status", "archived_at"]
+            patch: dict[str, Any] = {
+                "manually_edited": True,
+                "primary_abstraction": primary_abs,
+                "cue_anchors": list(cue_list),
+            }
+            if is_eph:
+                patch["ephemeral"] = True
+            else:
+                delete_keys.append("ephemeral")
+            if cog_types:
+                patch["cognitive_types"] = cog_types
+            else:
+                delete_keys.append("cognitive_types")
+            if pinned:
+                patch["pinned_cognitive"] = True
+            else:
+                delete_keys.append("pinned_cognitive")
+            inferred_topics = list(
+                dict.fromkeys(
+                    [
+                        *cog_types,
+                        *([c.split()[0].lower() for c in cue_list if c.strip()]),
+                    ]
+                )
+            )
+            if inferred_topics:
+                patch["topics"] = inferred_topics
+            else:
+                delete_keys.append("topics")
+
+            if not is_synth and not is_eph:
+                patch["content_sha256"] = self._compute_turn_content_sha256(
+                    tenant_id, clean_app, user_id, author_val, clean_new
+                )
+            else:
+                delete_keys.append("content_sha256")
+
+            computed_exp = (
+                None
+                if pinned
+                else MemoryReconciliationEngine.compute_default_expiration(
+                    datetime.now(timezone.utc), cog_types, ctx_edit.tbox.retention_policy
+                )
+            )
+            if computed_exp:
+                patch["expires_at"] = computed_exp
+            else:
+                delete_keys.append("expires_at")
+
+            cand_meta_for_imp = {
+                k: v
+                for k, v in {**base_meta, **patch}.items()
+                if k not in delete_keys and k != "importance_score"
+            }
+            explicit_imp = ActRActivationEngine._resolve_explicit_importance(
+                {k: v for k, v in base_meta.items() if k != "importance_score"}
+            )
+            new_imp = (
+                explicit_imp
+                if explicit_imp is not None
+                else ActRActivationEngine.compute_intrinsic_importance(
+                    content_text=clean_new,
+                    author=author_val,
+                    namespace=namespace_val,
+                    metadata=cand_meta_for_imp,
+                    primary_abstraction=primary_abs,
+                )
+            )
+            patch["importance_score"] = new_imp
+            return primary_abs, cue_list, new_imp, patch, delete_keys
+
+        updated_ep_for_cues: EpisodicRecord | None = None
+
         if hasattr(self.seed_store, "episodes"):
             for ep in getattr(self.seed_store, "episodes"):
                 if (
                     ep.episode_id == episode_id
                     and ep.tenant_id == tenant_id
+                    and ep.app_name == clean_app
                     and ep.user_id == user_id
                 ):
                     prev_text = ep.content_text
+                    ep_author = ep.author or "user"
+                    ep_namespace = ep.namespace
+                    ep_session_id = ep.session_id
+                    existing_meta = dict(ep.metadata or {})
+                    embed_in = (
+                        f"{ep_author}: {clean_new}"
+                        if self._is_named_dialogue_author(ep_author)
+                        else clean_new
+                    )
+                    new_vec = await self.embedder.embed(embed_in)
+                    p_abs, c_list, new_imp, patch, del_keys = _compute_edit_derived_fields(
+                        ep_author, ep_namespace, existing_meta
+                    )
+                    for dk in del_keys:
+                        ep.metadata.pop(dk, None)
+                    ep.metadata.update(patch)
                     ep.content_text = clean_new
                     ep.embedding = new_vec
-                    ep.metadata["manually_edited"] = True
+                    ep.primary_abstraction = p_abs
+                    ep.cue_anchors = list(c_list)
+                    ep.importance_score = new_imp
+                    ep.expires_at = str(patch["expires_at"]) if patch.get("expires_at") else None
+                    updated_ep_for_cues = ep
                     found = True
                     break
         elif hasattr(self.seed_store, "_get_pool"):
             pool = await getattr(self.seed_store, "_get_pool")()
+            # Pre-read author outside the FOR UPDATE transaction so external embedder latency never holds DB row locks
+            pre_author: str | None = None
             async with pool.acquire() as conn:
                 async with conn.transaction():
                     await conn.execute("SELECT set_config('app.tenant_id', $1, true)", tenant_id)
                     await conn.execute("SELECT set_config('app.app_name', $1, true)", clean_app)
                     await conn.execute("SELECT set_config('app.user_id', $1, true)", user_id)
-                    row = await conn.fetchrow(
+                    pre_row = await conn.fetchrow(
                         """
-                        SELECT content_text FROM episodic_memories
-                        WHERE tenant_id = $1 AND user_id = $2 AND episode_id = $3::uuid
+                        SELECT author
+                        FROM episodic_memories
+                        WHERE tenant_id = $1
+                          AND app_name = $2
+                          AND user_id = $3
+                          AND episode_id = $4::uuid
                         """,
                         tenant_id,
+                        clean_app,
                         user_id,
                         episode_id,
                     )
-                    if row:
-                        prev_text = row["content_text"]
-                        await conn.execute(
+                    if pre_row:
+                        pre_author = str(pre_row["author"] or "user")
+
+            if pre_author is not None:
+                pre_embed_in = (
+                    f"{pre_author}: {clean_new}"
+                    if self._is_named_dialogue_author(pre_author)
+                    else clean_new
+                )
+                pre_vec = await self.embedder.embed(pre_embed_in)
+                async with pool.acquire() as conn:
+                    async with conn.transaction():
+                        await conn.execute("SELECT set_config('app.tenant_id', $1, true)", tenant_id)
+                        await conn.execute("SELECT set_config('app.app_name', $1, true)", clean_app)
+                        await conn.execute("SELECT set_config('app.user_id', $1, true)", user_id)
+                        row = await conn.fetchrow(
                             """
-                            UPDATE episodic_memories
-                            SET content_text = $4,
-                                embedding = $5::vector,
-                                custom_metadata = COALESCE(custom_metadata, '{}'::jsonb) || '{"manually_edited": true}'::jsonb
-                            WHERE tenant_id = $1 AND user_id = $2 AND episode_id = $3::uuid
+                            SELECT content_text, author, namespace, session_id, custom_metadata
+                            FROM episodic_memories
+                            WHERE tenant_id = $1
+                              AND app_name = $2
+                              AND user_id = $3
+                              AND episode_id = $4::uuid
+                            FOR UPDATE
                             """,
                             tenant_id,
+                            clean_app,
                             user_id,
                             episode_id,
-                            clean_new,
-                            str(new_vec),
                         )
-                        found = True
+                        if row:
+                            prev_text = str(row["content_text"])
+                            ep_author = str(row["author"] or "user")
+                            ep_namespace = str(row["namespace"] or ctx_edit.app_private_namespace)
+                            ep_session_id = str(row["session_id"] or "default_session")
+                            raw_m = row["custom_metadata"]
+                            existing_meta = (
+                                _json.loads(raw_m) if isinstance(raw_m, str) else dict(raw_m or {})
+                            )
+                            new_vec = (
+                                pre_vec
+                                if ep_author == pre_author
+                                else await self.embedder.embed(
+                                    f"{ep_author}: {clean_new}"
+                                    if self._is_named_dialogue_author(ep_author)
+                                    else clean_new
+                                )
+                            )
+                            p_abs, c_list, new_imp, patch, del_keys = _compute_edit_derived_fields(
+                                ep_author, ep_namespace, existing_meta
+                            )
+                            merged_pg_meta = dict(existing_meta)
+                            for dk in del_keys:
+                                merged_pg_meta.pop(dk, None)
+                            merged_pg_meta.update(patch)
+                            has_act_r_cols = (
+                                await getattr(self.seed_store, "_has_act_r_columns")(conn)
+                                if hasattr(self.seed_store, "_has_act_r_columns")
+                                else False
+                            )
+                            if has_act_r_cols:
+                                await conn.execute(
+                                    """
+                                    UPDATE episodic_memories
+                                    SET content_text = $5,
+                                        embedding = $6::vector,
+                                        custom_metadata = $7::jsonb,
+                                        importance_score = $8,
+                                        archived_at = NULL
+                                    WHERE tenant_id = $1
+                                      AND app_name = $2
+                                      AND user_id = $3
+                                      AND episode_id = $4::uuid
+                                    """,
+                                    tenant_id,
+                                    clean_app,
+                                    user_id,
+                                    episode_id,
+                                    clean_new,
+                                    str(new_vec),
+                                    _json.dumps(merged_pg_meta),
+                                    float(new_imp),
+                                )
+                            else:
+                                await conn.execute(
+                                    """
+                                    UPDATE episodic_memories
+                                    SET content_text = $5,
+                                        embedding = $6::vector,
+                                        custom_metadata = $7::jsonb
+                                    WHERE tenant_id = $1
+                                      AND app_name = $2
+                                      AND user_id = $3
+                                      AND episode_id = $4::uuid
+                                    """,
+                                    tenant_id,
+                                    clean_app,
+                                    user_id,
+                                    episode_id,
+                                    clean_new,
+                                    str(new_vec),
+                                    _json.dumps(merged_pg_meta),
+                                )
+                            updated_ep_for_cues = EpisodicRecord(
+                                episode_id=episode_id,
+                                tenant_id=tenant_id,
+                                app_name=clean_app,
+                                user_id=user_id,
+                                session_id=ep_session_id,
+                                namespace=ep_namespace,
+                                author=ep_author,
+                                content_text=clean_new,
+                                primary_abstraction=p_abs,
+                                cue_anchors=list(c_list),
+                                embedding=new_vec,
+                                expires_at=(
+                                    str(patch["expires_at"]) if patch.get("expires_at") else None
+                                ),
+                                importance_score=new_imp,
+                                metadata=merged_pg_meta,
+                            )
+                            found = True
         elif hasattr(self.seed_store, "update_user_episode"):
-            ctx_edit = await self.registry.resolve_context(tenant_id, clean_app, user_id)
+            if hasattr(self.seed_store, "_get_redis") and hasattr(
+                self.seed_store, "_k_episodes"
+            ):
+                r_cli = await getattr(self.seed_store, "_get_redis")()
+                raw_ep = await r_cli.hget(
+                    getattr(self.seed_store, "_k_episodes")(tenant_id), episode_id
+                )
+                if raw_ep:
+                    parsed_ep = EpisodicRecord.model_validate_json(raw_ep)
+                    if (
+                        parsed_ep.tenant_id == tenant_id
+                        and parsed_ep.app_name == clean_app
+                        and parsed_ep.user_id == user_id
+                    ):
+                        ep_author = parsed_ep.author or "user"
+                        ep_namespace = parsed_ep.namespace
+                        ep_session_id = parsed_ep.session_id
+                        existing_meta = dict(parsed_ep.metadata or {})
+            elif hasattr(self.seed_store, "_get_client") and hasattr(
+                self.seed_store, "episodic_index"
+            ):
+                os_cli = getattr(self.seed_store, "_get_client")()
+                ep_idx = getattr(self.seed_store, "episodic_index")
+                if await os_cli.exists(index=ep_idx, id=episode_id):
+                    os_doc = await os_cli.get(index=ep_idx, id=episode_id)
+                    os_src = os_doc.get("_source", {})
+                    if (
+                        os_src.get("tenant_id") == tenant_id
+                        and os_src.get("app_name") == clean_app
+                        and os_src.get("user_id") == user_id
+                    ):
+                        ep_author = str(os_src.get("author") or "user")
+                        ep_namespace = str(
+                            os_src.get("namespace") or ctx_edit.app_private_namespace
+                        )
+                        ep_session_id = str(
+                            os_src.get("session_id") or "default_session"
+                        )
+                        existing_meta = dict(os_src.get("metadata") or {})
+            else:
+                prior_eps = await self._fetch_user_episodes_for_reconciliation(
+                    ctx_edit, limit=500, include_archived=True
+                )
+                for p_ep in prior_eps:
+                    if p_ep.episode_id == episode_id:
+                        ep_author = p_ep.author or "user"
+                        ep_namespace = p_ep.namespace
+                        ep_session_id = p_ep.session_id
+                        existing_meta = dict(p_ep.metadata or {})
+                        break
+
+            embed_in = (
+                f"{ep_author}: {clean_new}"
+                if self._is_named_dialogue_author(ep_author)
+                else clean_new
+            )
+            new_vec = await self.embedder.embed(embed_in)
+            p_abs, c_list, new_imp, patch, del_keys = _compute_edit_derived_fields(
+                ep_author, ep_namespace, existing_meta
+            )
+            ext_patch = {**patch, "__delete_metadata_keys__": del_keys}
             prev_res = await getattr(self.seed_store, "update_user_episode")(
                 ctx_edit,
                 episode_id,
                 clean_new,
                 new_vec,
-                {"manually_edited": True},
+                ext_patch,
             )
             if prev_res is not None:
                 prev_text = prev_res
+                merged_ext_meta = {
+                    k: v for k, v in {**existing_meta, **patch}.items() if k not in del_keys
+                }
+                updated_ep_for_cues = EpisodicRecord(
+                    episode_id=episode_id,
+                    tenant_id=tenant_id,
+                    app_name=clean_app,
+                    user_id=user_id,
+                    session_id=ep_session_id,
+                    namespace=ep_namespace,
+                    author=ep_author,
+                    content_text=clean_new,
+                    primary_abstraction=p_abs,
+                    cue_anchors=list(c_list),
+                    embedding=new_vec,
+                    importance_score=new_imp,
+                    metadata=merged_ext_meta,
+                )
                 found = True
 
         if not found:
             raise ValueError(f"Episode '{episode_id}' not found for user '{user_id}'")
+
+        if hasattr(self.seed_store, "unlink_episodes_from_cues"):
+            await getattr(self.seed_store, "unlink_episodes_from_cues")(
+                ctx_edit, [episode_id]
+            )
+        if updated_ep_for_cues is not None and updated_ep_for_cues.cue_anchors:
+            await self._index_episode_cue_anchors(ctx_edit, [updated_ep_for_cues])
 
         rev = MemoryRevisionRecord(
             tenant_id=tenant_id,
@@ -304,7 +642,9 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         )
         await self._persist_revision(rev)
         self._recent_content_hashes.pop((tenant_id, clean_app, user_id), None)
-        await self.semantic_cache.bump_mutation_watermark(tenant_id, user_id=user_id)
+        await self.semantic_cache.bump_mutation_watermark(
+            tenant_id, user_id=user_id, app_name=clean_app
+        )
         self.observability.inc("manual_edits")
         return {"status": "updated", "episode_id": episode_id, "revision": rev.model_dump()}
 
@@ -328,6 +668,7 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
                 if (
                     ep.episode_id == episode_id
                     and ep.tenant_id == tenant_id
+                    and ep.app_name == clean_app
                     and ep.user_id == user_id
                 ):
                     prev_text = ep.content_text
@@ -345,10 +686,14 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
                     row = await conn.fetchrow(
                         """
                         DELETE FROM episodic_memories
-                        WHERE tenant_id = $1 AND user_id = $2 AND episode_id = $3::uuid
+                        WHERE tenant_id = $1
+                          AND app_name = $2
+                          AND user_id = $3
+                          AND episode_id = $4::uuid
                         RETURNING content_text
                         """,
                         tenant_id,
+                        clean_app,
                         user_id,
                         episode_id,
                     )
@@ -381,7 +726,9 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         )
         await self._persist_revision(rev)
         self._recent_content_hashes.pop((tenant_id, clean_app, user_id), None)
-        await self.semantic_cache.bump_mutation_watermark(tenant_id, user_id=user_id)
+        await self.semantic_cache.bump_mutation_watermark(
+            tenant_id, user_id=user_id, app_name=clean_app
+        )
         self.observability.inc("manual_deletes")
         return {"status": "deleted", "episode_id": episode_id, "revision": rev.model_dump()}
 
@@ -397,6 +744,7 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         if app_name:
             tenant_filter, app_filter = self._split_tenant_app(app_name)
         principal = get_current_principal()
+        allowed_apps_set: set[str] | None = None
         if principal is not None:
             is_global_admin = (
                 principal.has_role(MemoryRole.PLATFORM_ADMIN) and principal.tenant_id == "*"
@@ -404,6 +752,14 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
             if not is_global_admin:
                 # Always scope unfiltered queries to the authenticated caller's tenant
                 tenant_filter = principal.tenant_id
+                if principal.allowed_apps is not None:
+                    allowed_apps_set = {
+                        a.split(":", 1)[-1] for a in principal.allowed_apps if a
+                    }
+                    if app_filter and app_filter not in allowed_apps_set:
+                        raise PermissionError(
+                            f"App scope violation: principal '{principal.subject}' not allowed on app '{app_filter}'"
+                        )
                 if principal.allowed_users is not None and user_id and user_id not in principal.allowed_users:
                     raise PermissionError(
                         f"User scope violation: principal '{principal.subject}' not allowed on user '{user_id}'"
@@ -415,6 +771,8 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
             if app_filter and rev.app_name != app_filter:
                 continue
             if user_id and rev.user_id != user_id:
+                continue
+            if allowed_apps_set is not None and rev.app_name not in allowed_apps_set:
                 continue
             if (
                 principal is not None
@@ -454,7 +812,7 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         Automatically PII-scrubs the block value and bounds it to `max_chars`.
         """
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
-        clean_val = PIIScrubber.scrub(value)
+        clean_val = self._scrub_text(value)
         key = (tenant_id, clean_app, user_id, label)
         existing = self.working_memory_blocks.get(key)
         prev_val = existing.value if existing else None
@@ -490,6 +848,9 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
         if len(self.memory_revisions) > 2000:
             self.memory_revisions = self.memory_revisions[-2000:]
         self.observability.inc("working_blocks_updated")
+        self.semantic_cache.bump_local_scope_watermark_sync(
+            tenant_id, user_id=user_id, app_name=clean_app
+        )
         return blk
 
     async def _ensure_pg_lifecycle_tables(self) -> None:
@@ -618,6 +979,8 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
             app_filter: str | None = None
             if app_name:
                 tenant_filter, app_filter = self._split_tenant_app(app_name)
+            allowed_apps_list: list[str] | None = None
+            allowed_users_list: list[str] | None = None
             principal = get_current_principal()
             if principal is not None:
                 is_global_admin = (
@@ -625,10 +988,20 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
                 )
                 if not is_global_admin:
                     tenant_filter = principal.tenant_id
-                    if principal.allowed_users is not None and user_id and user_id not in principal.allowed_users:
-                        raise PermissionError(
-                            f"User scope violation: principal '{principal.subject}' not allowed on user '{user_id}'"
+                    if principal.allowed_apps is not None:
+                        allowed_apps_list = sorted(
+                            {a.split(":", 1)[-1] for a in principal.allowed_apps if a}
                         )
+                        if app_filter and app_filter not in allowed_apps_list:
+                            raise PermissionError(
+                                f"App scope violation: principal '{principal.subject}' not allowed on app '{app_filter}'"
+                            )
+                    if principal.allowed_users is not None:
+                        allowed_users_list = sorted(set(principal.allowed_users))
+                        if user_id and user_id not in allowed_users_list:
+                            raise PermissionError(
+                                f"User scope violation: principal '{principal.subject}' not allowed on user '{user_id}'"
+                            )
             pool = await getattr(pg_store, "_get_pool")()
             async with pool.acquire() as conn:
                 async with conn.transaction():
@@ -644,9 +1017,15 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
                     if app_filter:
                         params.append(app_filter)
                         clauses.append(f"app_name = ${len(params)}")
+                    elif allowed_apps_list is not None:
+                        params.append(allowed_apps_list)
+                        clauses.append(f"app_name = ANY(${len(params)}::text[])")
                     if user_id:
                         params.append(user_id)
                         clauses.append(f"user_id = ${len(params)}")
+                    elif allowed_users_list is not None:
+                        params.append(allowed_users_list)
+                        clauses.append(f"user_id = ANY(${len(params)}::text[])")
                     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
                     params.append(limit)
                     rows = await conn.fetch(
@@ -1041,13 +1420,18 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
 
     @staticmethod
     def _build_rolling_window_summary(
-        existing_summary: str, turns_to_compact: Sequence[ActiveSessionTurn], max_chars: int = 1200
+        existing_summary: str,
+        turns_to_compact: Sequence[ActiveSessionTurn],
+        max_chars: int = 1200,
+        *,
+        scrubber_fn: Any = None,
     ) -> str:
+        scrub = scrubber_fn if callable(scrubber_fn) else PIIScrubber.scrub
         lines: list[str] = []
         if existing_summary.strip():
             lines.append(existing_summary.strip())
         for t in turns_to_compact:
-            clean_txt = " ".join(PIIScrubber.scrub(t.text).split())
+            clean_txt = " ".join(str(scrub(t.text)).split())
             if clean_txt:
                 lines.append(f"{t.author}: {clean_txt[:220]}")
         joined = " | ".join(lines)
@@ -1097,10 +1481,6 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
             for k, v in combined_delta.items()
             if not k.startswith("temp:") and k.startswith("user:")
         }
-        if user_patch:
-            await self.session_store.upsert_user_state(
-                tenant_id, clean_app, user_id, user_patch
-            )
 
         saved: ManagedSessionRecord | None = None
         delta_turns_to_promote: list[ActiveSessionTurn] = []
@@ -1155,12 +1535,14 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
                                 f"Existing summary: {rec.rolling_summary or '(none)'}\n"
                                 + "\n".join(f"{t.author}: {t.text}" for t in newly_compacted)
                             )
-                            rec.rolling_summary = PIIScrubber.scrub(
+                            rec.rolling_summary = self._scrub_text(
                                 str(await summarizer_llm_fn(prompt)).strip()
                             )[:1500]
                         else:
                             rec.rolling_summary = self._build_rolling_window_summary(
-                                rec.rolling_summary, newly_compacted
+                                rec.rolling_summary,
+                                newly_compacted,
+                                scrubber_fn=self._scrub_text,
                             )
                         rec.compacted_event_count = cut_idx
                         compacted_this_write = True
@@ -1188,6 +1570,10 @@ class SessionCacheAndMemoryCrudMixin(_ServiceMixinHost):
                     await asyncio.sleep(_random.uniform(0.001, min(0.04, 0.0015 * (attempt + 1))))
 
         assert saved is not None
+        if user_patch:
+            await self.session_store.upsert_user_state(
+                tenant_id, clean_app, user_id, user_patch
+            )
         if compacted_this_write:
             self.observability.inc("session_windows_compacted")
 

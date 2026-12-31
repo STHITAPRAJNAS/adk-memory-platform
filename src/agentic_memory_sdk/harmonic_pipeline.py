@@ -11,6 +11,7 @@ from .models import (
     DecomposedQueryPlan,
     EpisodicRecord,
     TopicalSegment,
+    UpperConceptType,
 )
 from .ports import EmbeddingAdapter
 
@@ -438,8 +439,15 @@ class HarmonicRelevanceFilter:
         parent_ids_of_direct_hits: set[str],
     ) -> int:
         # Never drop active PolicyGuardrail compliance rules
-        cog_classes = set(ep.metadata.get("cognitive_classes") or [])
-        if "p:PolicyGuardrail" in cog_classes or ep.metadata.get("is_guardrail"):
+        from .act_r import ActRActivationEngine
+
+        cog_norm = ActRActivationEngine.normalize_cognitive_types(
+            [
+                *(ep.metadata.get("cognitive_types") or []),
+                *(ep.metadata.get("cognitive_classes") or []),
+            ]
+        )
+        if UpperConceptType.GUARDRAIL.value in cog_norm or ep.metadata.get("is_guardrail"):
             return 3
 
         blob = f"{ep.author} {ep.primary_abstraction} {' '.join(ep.cue_anchors)} {ep.content_text}".lower()
@@ -567,8 +575,15 @@ class HarmonicRelevanceFilter:
             rel = prelim_scores[ep.episode_id]
             if rel < 2 and ep.episode_id in parent_ids_of_direct:
                 rel = 2
-            cog_classes = set(ep.metadata.get("cognitive_classes") or [])
-            if "p:PolicyGuardrail" in cog_classes or ep.metadata.get("is_guardrail"):
+            from .act_r import ActRActivationEngine
+
+            cog_norm = ActRActivationEngine.normalize_cognitive_types(
+                [
+                    *(ep.metadata.get("cognitive_types") or []),
+                    *(ep.metadata.get("cognitive_classes") or []),
+                ]
+            )
+            if UpperConceptType.GUARDRAIL.value in cog_norm or ep.metadata.get("is_guardrail"):
                 rel = 3
             if rel >= min_keep_score:
                 kept.append((rel, ep.score, ep))
@@ -1027,13 +1042,21 @@ class ConceptAbstractionConsolidator:
         Finds the most recent active `is_atomic_fact` episode in `reconciliation_pool` sharing
         the same core concept abstraction so cross-session updates consolidate rather than fragment.
         """
+        now_iso = datetime.now(timezone.utc).isoformat()
         new_sig = cls.concept_signature(c_idx, c_cues, c_ft)
         best_ep: EpisodicRecord | None = None
-        best_overlap = 0.0
+        best_rank: tuple[float, datetime] | None = None
         for ep in reconciliation_pool:
             if not ep.metadata.get("is_atomic_fact"):
                 continue
-            if ep.metadata.get("reconciled_status") in ("SUPERSEDED", "RESOLVED"):
+            if ep.metadata.get("reconciled_status") in (
+                "SUPERSEDED",
+                "RESOLVED",
+                "ARCHIVED_ACT_R",
+            ) or ep.metadata.get("archived_at"):
+                continue
+            exp_ts = ep.expires_at or ep.metadata.get("expires_at")
+            if exp_ts and str(exp_ts) <= now_iso:
                 continue
             old_idx = ep.primary_abstraction or str(ep.metadata.get("primary_abstraction") or "")
             old_cues = ep.cue_anchors or list(ep.metadata.get("cue_anchors") or [])
@@ -1045,7 +1068,13 @@ class ConceptAbstractionConsolidator:
             ov = len(new_sig[2] & old_sig[2]) / float(
                 max(1, min(len(new_sig[2]), len(old_sig[2])))
             )
-            if ov >= best_overlap:
-                best_overlap = ov
+            ep_dt = (
+                ep.created_at
+                if ep.created_at.tzinfo is not None
+                else ep.created_at.replace(tzinfo=timezone.utc)
+            )
+            cand_rank = (round(ov, 6), ep_dt)
+            if best_rank is None or cand_rank >= best_rank:
+                best_rank = cand_rank
                 best_ep = ep
         return best_ep

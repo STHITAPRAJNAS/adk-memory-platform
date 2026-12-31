@@ -2227,9 +2227,9 @@ async def test_tracked_sql_migrations_ordering_idempotency_and_checksum_tamper_g
         RuleBasedMockExtractorAdapter,
     )
 
-    # 1. Verify bundled wheel migrations (`001`..`005`) exist and are ordered
+    # 1. Verify bundled wheel migrations (`001`..`006`) exist and are ordered
     bundled = PostgresPgVectorAdapter.discover_migrations()
-    assert [v for v, _fn, _sql in bundled] == ["001", "002", "003", "004", "005"]
+    assert [v for v, _fn, _sql in bundled] == ["001", "002", "003", "004", "005", "006"]
     assert "FORCE ROW LEVEL SECURITY" in bundled[1][2]
     assert "SET search_path = public, pg_temp" in bundled[2][2]
     assert "platform_ontology_audit_log" in bundled[3][2]

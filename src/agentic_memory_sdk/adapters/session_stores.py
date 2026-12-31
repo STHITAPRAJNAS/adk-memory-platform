@@ -933,16 +933,40 @@ class RedisSessionStoreAdapter(SessionStoreAdapter):
         user_id: str,
         state_patch: dict[str, Any],
     ) -> dict[str, Any]:
-        cur = await self.get_user_state(tenant_id, app_name, user_id)
-        for k, v in state_patch.items():
-            clean_k = k[5:] if k.startswith("user:") else k
-            if v is None:
-                cur.pop(clean_k, None)
-            else:
-                cur[clean_k] = v
         r = await self._get_redis()
-        await r.set(self._ustate_key(tenant_id, app_name, user_id), json.dumps(cur))
-        return cur
+        ukey = self._ustate_key(tenant_id, app_name, user_id)
+        try:
+            from redis.exceptions import WatchError as _RedisWatchError
+        except ImportError:
+            class _RedisWatchError(Exception):  # type: ignore[no-redef]
+                pass
+
+        for _attempt in range(16):
+            pipe = r.pipeline()
+            try:
+                if hasattr(pipe, "watch"):
+                    await pipe.watch(ukey)
+                raw = await (pipe.get(ukey) if hasattr(pipe, "watch") else r.get(ukey))
+                cur: dict[str, Any] = dict(json.loads(raw)) if raw else {}
+                for k, v in state_patch.items():
+                    clean_k = k[5:] if k.startswith("user:") else k
+                    if v is None:
+                        cur.pop(clean_k, None)
+                    else:
+                        cur[clean_k] = v
+                if hasattr(pipe, "multi"):
+                    pipe.multi()
+                pipe.set(ukey, json.dumps(cur))
+                await pipe.execute()
+                return cur
+            except _RedisWatchError:
+                continue
+            finally:
+                if hasattr(pipe, "reset"):
+                    res_fn = pipe.reset()
+                    if hasattr(res_fn, "__await__"):
+                        await res_fn
+        raise RuntimeError(f"Redis WATCH conflict limit exceeded updating user_state '{ukey}'")
 
     async def purge_user_sessions(
         self,

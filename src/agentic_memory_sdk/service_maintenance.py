@@ -225,37 +225,63 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
         import uuid as _uuid
 
         tenant_id, clean_app = self._split_tenant_app(app_name, user_id=user_id)
+        principal = get_current_principal()
+        restrict_to_app = bool(
+            principal is not None and principal.allowed_apps is not None
+        )
         ctx = await self.registry.resolve_context(tenant_id, clean_app, user_id)
         purged_episode_ids = await self.episodic_store.purge_user_data(ctx)
-        if hasattr(self.semantic_store, "purge_user_semantic_seeds"):
+        if not restrict_to_app and hasattr(self.semantic_store, "purge_user_semantic_seeds"):
             await self.semantic_store.purge_user_semantic_seeds(ctx)
+        scoped_app = clean_app if restrict_to_app else None
         if hasattr(self.episodic_store, "purge_user_outbox"):
-            await getattr(self.episodic_store, "purge_user_outbox")(
-                ctx.tenant_id, user_id, purged_episode_ids
+            ob_fn = getattr(self.episodic_store, "purge_user_outbox")
+            try:
+                await ob_fn(
+                    ctx.tenant_id, user_id, purged_episode_ids, app_name=scoped_app
+                )
+            except TypeError:
+                await ob_fn(ctx.tenant_id, user_id, purged_episode_ids)
+        try:
+            await self.graph.purge_episode_lineage(
+                ctx.tenant_id, purged_episode_ids, user_id, app_name=scoped_app  # type: ignore[call-arg]
             )
-        await self.graph.purge_episode_lineage(
-            ctx.tenant_id, purged_episode_ids, user_id
-        )
-        # Purge in-memory trace history & background tasks for (tenant_id, user_id)
+        except TypeError:
+            await self.graph.purge_episode_lineage(
+                ctx.tenant_id, purged_episode_ids, user_id
+            )
+        # Purge in-memory trace history & background tasks for (tenant_id, [app_name,] user_id)
         self._recorded_trace_history = [
             tr
             for tr in self._recorded_trace_history
-            if not (tr.get("tenant_id") == ctx.tenant_id and tr.get("user_id") == user_id)
+            if not (
+                tr.get("tenant_id") == ctx.tenant_id
+                and tr.get("user_id") == user_id
+                and (not restrict_to_app or tr.get("app_name") == clean_app)
+            )
         ]
-        await self.background_tasks.purge_user_tasks(ctx.tenant_id, user_id)
+        await self.background_tasks.purge_user_tasks(
+            ctx.tenant_id, user_id, app_name=scoped_app
+        )
 
-        # Purge in-memory Working Memory Blocks & PII-bearing Memory Revisions for (tenant_id, user_id)
+        # Purge in-memory Working Memory Blocks & PII-bearing Memory Revisions
         block_keys_to_remove = [
             k
             for k in self.working_memory_blocks
-            if k[0] == ctx.tenant_id and k[2] == user_id
+            if k[0] == ctx.tenant_id
+            and k[2] == user_id
+            and (not restrict_to_app or k[1] == clean_app)
         ]
         for k in block_keys_to_remove:
             del self.working_memory_blocks[k]
         self.memory_revisions = [
             rev
             for rev in self.memory_revisions
-            if not (rev.tenant_id == ctx.tenant_id and rev.user_id == user_id)
+            if not (
+                rev.tenant_id == ctx.tenant_id
+                and rev.user_id == user_id
+                and (not restrict_to_app or rev.app_name == clean_app)
+            )
         ]
 
         tombstone_salt = (
@@ -293,16 +319,30 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                     await conn.execute(
                         "SELECT set_config('app.tenant_id', $1, true)", ctx.tenant_id
                     )
-                    await conn.execute(
-                        "DELETE FROM working_memory_blocks WHERE tenant_id = $1 AND user_id = $2",
-                        ctx.tenant_id,
-                        user_id,
-                    )
-                    await conn.execute(
-                        "DELETE FROM memory_revisions WHERE tenant_id = $1 AND user_id = $2",
-                        ctx.tenant_id,
-                        user_id,
-                    )
+                    if restrict_to_app:
+                        await conn.execute(
+                            "DELETE FROM working_memory_blocks WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3",
+                            ctx.tenant_id,
+                            clean_app,
+                            user_id,
+                        )
+                        await conn.execute(
+                            "DELETE FROM memory_revisions WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3",
+                            ctx.tenant_id,
+                            clean_app,
+                            user_id,
+                        )
+                    else:
+                        await conn.execute(
+                            "DELETE FROM working_memory_blocks WHERE tenant_id = $1 AND user_id = $2",
+                            ctx.tenant_id,
+                            user_id,
+                        )
+                        await conn.execute(
+                            "DELETE FROM memory_revisions WHERE tenant_id = $1 AND user_id = $2",
+                            ctx.tenant_id,
+                            user_id,
+                        )
                     await conn.execute(
                         """
                         INSERT INTO memory_revisions
@@ -326,10 +366,20 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
         self.memory_revisions.append(tombstone_rev)
         if len(self.memory_revisions) > 2000:
             self.memory_revisions = self.memory_revisions[-2000:]
-        await self.session_store.purge_user_sessions(ctx.tenant_id, "*", user_id)
-        await self.semantic_cache.invalidate_scope(ctx.tenant_id, user_id=user_id)
+        await self.session_store.purge_user_sessions(
+            ctx.tenant_id, clean_app if restrict_to_app else "*", user_id
+        )
+        await self.semantic_cache.invalidate_scope(
+            ctx.tenant_id,
+            app_name=clean_app if restrict_to_app else None,
+            user_id=user_id,
+        )
         keys_to_drop = [
-            hk for hk in self._recent_content_hashes if hk[0] == ctx.tenant_id and hk[2] == user_id
+            hk
+            for hk in self._recent_content_hashes
+            if hk[0] == ctx.tenant_id
+            and hk[2] == user_id
+            and (not restrict_to_app or hk[1] == clean_app)
         ]
         for hk in keys_to_drop:
             self._recent_content_hashes.pop(hk, None)
@@ -341,6 +391,7 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
         min_episodes_to_compact: int = 4,
         min_overflow_confidence: float = 0.55,
         tenant_filter: str | None = None,
+        app_filter: str | None = None,
     ) -> dict[str, int]:
         """
         Behind-the-scenes Auto-Summarization & Auto-Cleanup janitor cycle:
@@ -356,6 +407,34 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
         sleep_time_extracted_batches = 0
         sleep_time_extracted_episodes = 0
         now_iso = datetime.now(timezone.utc).isoformat()
+        from collections import defaultdict as _defaultdict
+
+        deleted_by_scope: dict[tuple[str, str, str], list[str]] = _defaultdict(list)
+        extracted_scopes: set[tuple[str, str, str]] = set()
+        extracted_entities_by_tenant: dict[str, set[str]] = _defaultdict(set)
+
+        principal_maint = get_current_principal()
+        maint_allowed_apps: set[str] | None = None
+        if principal_maint is not None and not (
+            principal_maint.has_role(MemoryRole.PLATFORM_ADMIN)
+            and principal_maint.tenant_id == "*"
+        ):
+            eff_maint_tenant: str | None = principal_maint.tenant_id
+            if principal_maint.allowed_apps is not None:
+                maint_allowed_apps = {
+                    a.split(":", 1)[-1] for a in principal_maint.allowed_apps if a
+                }
+        else:
+            eff_maint_tenant = tenant_filter
+
+        def _maint_allows(t_id: str, a_name: str) -> bool:
+            if eff_maint_tenant and t_id != eff_maint_tenant:
+                return False
+            if app_filter and a_name != app_filter:
+                return False
+            if maint_allowed_apps is not None and a_name not in maint_allowed_apps:
+                return False
+            return True
 
         # Supports InMemoryUnifiedAdapter directly and PostgresPgVectorAdapter via SQL maintenance
         if hasattr(self.seed_store, "episodes"):
@@ -368,8 +447,10 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                 defaultdict(list)
             )
             for ep in episodes_list:
-                if ep.metadata.get("extraction_pending") is True and not ep.metadata.get(
-                    "ephemeral"
+                if (
+                    _maint_allows(ep.tenant_id, ep.app_name)
+                    and ep.metadata.get("extraction_pending") is True
+                    and not ep.metadata.get("ephemeral")
                 ):
                     pending_by_session[
                         (ep.tenant_id, ep.app_name, ep.user_id, ep.session_id)
@@ -411,13 +492,20 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                     await self.process_outbox_batch(batch_size=10)
                 for ep in pending_eps:
                     ep.metadata.pop("extraction_pending", None)
+                await self._index_episode_cue_anchors(ctx, pending_eps)
+                extracted_scopes.add((t_id, a_name, u_id))
+                for v in v_upserts:
+                    extracted_entities_by_tenant[t_id].add(v.canonical_name)
                 sleep_time_extracted_batches += 1
                 sleep_time_extracted_episodes += len(pending_eps)
 
             kept_episodes: list[EpisodicRecord] = []
             for ep in episodes_list:
-                if ep.metadata.get("ephemeral") is True:
+                if _maint_allows(ep.tenant_id, ep.app_name) and ep.metadata.get("ephemeral") is True:
                     pruned_ephemeral += 1
+                    deleted_by_scope[(ep.tenant_id, ep.app_name, ep.user_id)].append(
+                        ep.episode_id
+                    )
                 else:
                     kept_episodes.append(ep)
 
@@ -427,11 +515,18 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
             groups: dict[tuple[str, str, str, str], list[EpisodicRecord]] = defaultdict(list)
             passthrough: list[EpisodicRecord] = []
             for ep in kept_episodes:
+                if not _maint_allows(ep.tenant_id, ep.app_name):
+                    passthrough.append(ep)
+                    continue
                 exp_ts = ep.expires_at or ep.metadata.get("expires_at")
                 if (
                     ep.metadata.get("is_summary")
+                    or ep.metadata.get("is_parent_segment")
+                    or ep.metadata.get("is_atomic_fact")
                     or ep.metadata.get("pinned_cognitive")
-                    or ep.metadata.get("reconciled_status") == "ARCHIVED_ACT_R"
+                    or ep.metadata.get("act_r_promoted")
+                    or ep.metadata.get("reconciled_status")
+                    in ("SUPERSEDED", "RESOLVED", "ARCHIVED_ACT_R")
                     or ep.namespace.startswith("user:")
                     or (exp_ts and str(exp_ts) <= now_iso)
                 ):
@@ -462,7 +557,10 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                             "source_episode_ids": [e.episode_id for e in group],
                         },
                     )
+                    ActRActivationEngine.initialize_episode_state(summary_ep)
                     final_episodes.append(summary_ep)
+                    for e in group:
+                        deleted_by_scope[(t_id, a_name, u_id)].append(e.episode_id)
                     compacted_episodes += len(group)
                     summaries_created += 1
                 else:
@@ -470,16 +568,10 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
 
             setattr(self.episodic_store, "episodes", final_episodes)
         elif hasattr(self.episodic_store, "_get_pool"):
+            import json as _json
             from collections import defaultdict
 
-            principal = get_current_principal()
-            if principal is not None and not (
-                principal.has_role(MemoryRole.PLATFORM_ADMIN) and principal.tenant_id == "*"
-            ):
-                rls_sweep_tenant = principal.tenant_id
-            else:
-                rls_sweep_tenant = tenant_filter or "*"
-
+            rls_sweep_tenant = eff_maint_tenant or "*"
             pool = await getattr(self.episodic_store, "_get_pool")()
             async with pool.acquire() as conn:
                 async with conn.transaction():
@@ -489,41 +581,88 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                     await conn.execute(
                         "SELECT set_config('app.maintenance_sweep', 'true', true)"
                     )
-                    # 1. Prune ephemeral chitchat in PostgreSQL (TTL expiration runs in Step 5 with EXPIRE revisions)
+                    eph_clauses = ["custom_metadata->>'ephemeral' = 'true'"]
+                    eph_params: list[Any] = []
+                    if eff_maint_tenant:
+                        eph_params.append(eff_maint_tenant)
+                        eph_clauses.append(f"tenant_id = ${len(eph_params)}")
+                    if app_filter:
+                        eph_params.append(app_filter)
+                        eph_clauses.append(f"app_name = ${len(eph_params)}")
+                    elif maint_allowed_apps is not None:
+                        eph_params.append(sorted(maint_allowed_apps))
+                        eph_clauses.append(f"app_name = ANY(${len(eph_params)}::text[])")
                     del_rows = await conn.fetch(
-                        """
+                        f"""
                         DELETE FROM episodic_memories
-                        WHERE custom_metadata->>'ephemeral' = 'true'
-                        RETURNING episode_id::text
-                        """
+                        WHERE {' AND '.join(eph_clauses)}
+                        RETURNING episode_id::text, tenant_id, app_name, user_id
+                        """,
+                        *eph_params,
                     )
                     pruned_ephemeral += len(del_rows)
+                    for dr in del_rows:
+                        deleted_by_scope[
+                            (str(dr["tenant_id"]), str(dr["app_name"]), str(dr["user_id"]))
+                        ].append(str(dr["episode_id"]))
 
-                    # 2. Fetch pending Sleep-Time episodes in PostgreSQL
+                    pend_clauses = ["custom_metadata->>'extraction_pending' = 'true'"]
+                    pend_params: list[Any] = []
+                    if eff_maint_tenant:
+                        pend_params.append(eff_maint_tenant)
+                        pend_clauses.append(f"tenant_id = ${len(pend_params)}")
+                    if app_filter:
+                        pend_params.append(app_filter)
+                        pend_clauses.append(f"app_name = ${len(pend_params)}")
+                    elif maint_allowed_apps is not None:
+                        pend_params.append(sorted(maint_allowed_apps))
+                        pend_clauses.append(f"app_name = ANY(${len(pend_params)}::text[])")
                     pending_rows = await conn.fetch(
-                        """
+                        f"""
                         SELECT episode_id::text, tenant_id, app_name, user_id, session_id,
                                namespace, author, content_text, custom_metadata
                         FROM episodic_memories
-                        WHERE custom_metadata->>'extraction_pending' = 'true'
+                        WHERE {' AND '.join(pend_clauses)}
                         ORDER BY created_at ASC
-                        """
+                        """,
+                        *pend_params,
                     )
                 pg_pending: dict[tuple[str, str, str, str], list[Any]] = defaultdict(list)
                 for r in pending_rows:
-                    pg_pending[
-                        (r["tenant_id"], r["app_name"], r["user_id"], r["session_id"])
-                    ].append(r)
+                    if _maint_allows(str(r["tenant_id"]), str(r["app_name"])):
+                        pg_pending[
+                            (r["tenant_id"], r["app_name"], r["user_id"], r["session_id"])
+                        ].append(r)
 
             for (t_id, a_name, u_id, _s_id), rows_group in pg_pending.items():
                 ctx = await self.registry.resolve_context(t_id, a_name, u_id)
                 batch_transcript = [
                     f"{r['author']}: {r['content_text']}" for r in rows_group
                 ]
+                pg_target_eps: list[EpisodicRecord] = []
+                for r in rows_group:
+                    rm = r["custom_metadata"]
+                    parsed_m = _json.loads(rm) if isinstance(rm, str) else dict(rm or {})
+                    pg_target_eps.append(
+                        EpisodicRecord(
+                            episode_id=str(r["episode_id"]),
+                            tenant_id=str(t_id),
+                            app_name=str(a_name),
+                            user_id=str(u_id),
+                            session_id=str(r["session_id"]),
+                            namespace=str(r["namespace"]),
+                            author=str(r["author"]),
+                            content_text=str(r["content_text"]),
+                            primary_abstraction=str(parsed_m.get("primary_abstraction") or ""),
+                            cue_anchors=list(parsed_m.get("cue_anchors") or []),
+                            metadata=parsed_m,
+                        )
+                    )
                 v_upserts, e_mutations = await self._extract_entities_and_edges(
                     ctx=ctx,
                     sanitized_transcript=batch_transcript,
                     source_ep_id=rows_group[-1]["episode_id"],
+                    target_episodes=pg_target_eps,
                 )
                 outbox_op = None
                 if v_upserts or e_mutations:
@@ -556,19 +695,38 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                         await conn.execute(
                             "SELECT set_config('app.maintenance_sweep', 'true', true)"
                         )
-                        await conn.execute(
-                            """
-                            UPDATE episodic_memories
-                            SET custom_metadata = custom_metadata - 'extraction_pending'
-                            WHERE tenant_id = $1 AND episode_id = ANY($2::uuid[])
-                            """,
-                            t_id,
-                            [r["episode_id"] for r in rows_group],
-                        )
+                        for p_ep in pg_target_eps:
+                            delta_meta: dict[str, Any] = {}
+                            if p_ep.primary_abstraction:
+                                delta_meta["primary_abstraction"] = p_ep.primary_abstraction
+                            if p_ep.cue_anchors:
+                                delta_meta["cue_anchors"] = list(p_ep.cue_anchors)
+                            if p_ep.metadata.get("entities"):
+                                delta_meta["entities"] = p_ep.metadata["entities"]
+                            if p_ep.metadata.get("ephemeral"):
+                                delta_meta["ephemeral"] = True
+                            if p_ep.metadata.get("ephemeral_reason"):
+                                delta_meta["ephemeral_reason"] = p_ep.metadata[
+                                    "ephemeral_reason"
+                                ]
+                            await conn.execute(
+                                """
+                                UPDATE episodic_memories
+                                SET custom_metadata = (COALESCE(custom_metadata, '{}'::jsonb) - 'extraction_pending') || $3::jsonb
+                                WHERE tenant_id = $1 AND episode_id = $2::uuid
+                                """,
+                                t_id,
+                                p_ep.episode_id,
+                                _json.dumps(delta_meta),
+                            )
+                await self._index_episode_cue_anchors(ctx, pg_target_eps)
+                extracted_scopes.add((t_id, a_name, u_id))
+                for v in v_upserts:
+                    extracted_entities_by_tenant[t_id].add(v.canonical_name)
                 sleep_time_extracted_batches += 1
                 sleep_time_extracted_episodes += len(rows_group)
 
-            # 3. Compact verbose multi-turn sessions in PostgreSQL
+            # 3. Compact verbose multi-turn sessions in PostgreSQL (excluding expired/superseded/parent/atomic)
             async with pool.acquire() as conn:
                 async with conn.transaction():
                     await conn.execute(
@@ -577,23 +735,42 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                     await conn.execute(
                         "SELECT set_config('app.maintenance_sweep', 'true', true)"
                     )
+                    comp_clauses = [
+                        "COALESCE(custom_metadata->>'is_summary', 'false') != 'true'",
+                        "COALESCE(custom_metadata->>'is_parent_segment', 'false') != 'true'",
+                        "COALESCE(custom_metadata->>'is_atomic_fact', 'false') != 'true'",
+                        "COALESCE(custom_metadata->>'pinned_cognitive', 'false') != 'true'",
+                        "COALESCE(custom_metadata->>'act_r_promoted', 'false') != 'true'",
+                        "COALESCE(custom_metadata->>'reconciled_status', '') NOT IN ('SUPERSEDED', 'RESOLVED', 'ARCHIVED_ACT_R')",
+                        "namespace NOT LIKE 'user:%'",
+                        "NOT (custom_metadata ? 'expires_at' AND (custom_metadata->>'expires_at') <= $1)",
+                    ]
+                    comp_params: list[Any] = [now_iso]
+                    if eff_maint_tenant:
+                        comp_params.append(eff_maint_tenant)
+                        comp_clauses.append(f"tenant_id = ${len(comp_params)}")
+                    if app_filter:
+                        comp_params.append(app_filter)
+                        comp_clauses.append(f"app_name = ${len(comp_params)}")
+                    elif maint_allowed_apps is not None:
+                        comp_params.append(sorted(maint_allowed_apps))
+                        comp_clauses.append(f"app_name = ANY(${len(comp_params)}::text[])")
                     non_sum_rows = await conn.fetch(
-                        """
+                        f"""
                         SELECT episode_id::text, tenant_id, app_name, user_id, session_id,
                                namespace, author, content_text, custom_metadata
                         FROM episodic_memories
-                        WHERE COALESCE(custom_metadata->>'is_summary', 'false') != 'true'
-                          AND COALESCE(custom_metadata->>'pinned_cognitive', 'false') != 'true'
-                          AND COALESCE(custom_metadata->>'reconciled_status', '') != 'ARCHIVED_ACT_R'
-                          AND namespace NOT LIKE 'user:%'
+                        WHERE {' AND '.join(comp_clauses)}
                         ORDER BY created_at ASC
-                        """
+                        """,
+                        *comp_params,
                     )
             pg_groups: dict[tuple[str, str, str, str], list[Any]] = defaultdict(list)
             for r in non_sum_rows:
-                pg_groups[
-                    (r["tenant_id"], r["app_name"], r["user_id"], r["session_id"])
-                ].append(r)
+                if _maint_allows(str(r["tenant_id"]), str(r["app_name"])):
+                    pg_groups[
+                        (r["tenant_id"], r["app_name"], r["user_id"], r["session_id"])
+                    ].append(r)
 
             for (t_id, a_name, u_id, s_id), row_group in pg_groups.items():
                 if len(row_group) >= min_episodes_to_compact:
@@ -618,6 +795,7 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                             "source_episode_ids": [r["episode_id"] for r in row_group],
                         },
                     )
+                    ActRActivationEngine.initialize_episode_state(summary_ep)
                     ctx = await self.registry.resolve_context(t_id, a_name, u_id)
                     await self.episodic_store.commit_episodes_and_outbox(
                         ctx, [summary_ep], [], None
@@ -638,30 +816,30 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                                 t_id,
                                 [r["episode_id"] for r in row_group],
                             )
+                    for r in row_group:
+                        deleted_by_scope[(str(t_id), str(a_name), str(u_id))].append(
+                            str(r["episode_id"])
+                        )
                     compacted_episodes += len(row_group)
                     summaries_created += 1
         elif hasattr(self.episodic_store, "list_episodes_for_maintenance"):
             from collections import defaultdict
 
-            principal_m = get_current_principal()
-            if principal_m is not None and not (
-                principal_m.has_role(MemoryRole.PLATFORM_ADMIN)
-                and principal_m.tenant_id == "*"
-            ):
-                sweep_tenant: str | None = principal_m.tenant_id
-            else:
-                sweep_tenant = tenant_filter
-
             all_eps: list[EpisodicRecord] = await getattr(
                 self.episodic_store, "list_episodes_for_maintenance"
-            )(sweep_tenant)
+            )(eff_maint_tenant)
 
             eph_by_tenant: dict[str, list[str]] = defaultdict(list)
             active_eps: list[EpisodicRecord] = []
             for ep in all_eps:
+                if not _maint_allows(ep.tenant_id, ep.app_name):
+                    continue
                 exp_ts = ep.expires_at or ep.metadata.get("expires_at")
                 if ep.metadata.get("ephemeral") is True:
                     eph_by_tenant[ep.tenant_id].append(ep.episode_id)
+                    deleted_by_scope[(ep.tenant_id, ep.app_name, ep.user_id)].append(
+                        ep.episode_id
+                    )
                 elif exp_ts and str(exp_ts) <= now_iso:
                     # Leave for Step 5 TTL sweep so an immutable EXPIRE revision is recorded
                     continue
@@ -721,6 +899,25 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                 await getattr(self.episodic_store, "clear_extraction_pending_flag")(
                     t_id, [e.episode_id for e in pending_group]
                 )
+                if hasattr(self.episodic_store, "patch_episode_metadata"):
+                    for e in pending_group:
+                        enr_patch: dict[str, Any] = {}
+                        if e.primary_abstraction:
+                            enr_patch["primary_abstraction"] = e.primary_abstraction
+                        if e.cue_anchors:
+                            enr_patch["cue_anchors"] = list(e.cue_anchors)
+                        if e.metadata.get("entities"):
+                            enr_patch["entities"] = e.metadata["entities"]
+                        if e.metadata.get("ephemeral"):
+                            enr_patch["ephemeral"] = True
+                        if enr_patch:
+                            await getattr(self.episodic_store, "patch_episode_metadata")(
+                                ctx, e.episode_id, enr_patch
+                            )
+                await self._index_episode_cue_anchors(ctx, pending_group)
+                extracted_scopes.add((t_id, a_name, u_id))
+                for v in v_upserts:
+                    extracted_entities_by_tenant[t_id].add(v.canonical_name)
                 sleep_time_extracted_batches += 1
                 sleep_time_extracted_episodes += len(pending_group)
 
@@ -730,8 +927,12 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
             for ep in active_eps:
                 if (
                     ep.metadata.get("is_summary")
+                    or ep.metadata.get("is_parent_segment")
+                    or ep.metadata.get("is_atomic_fact")
                     or ep.metadata.get("pinned_cognitive")
-                    or ep.metadata.get("reconciled_status") == "ARCHIVED_ACT_R"
+                    or ep.metadata.get("act_r_promoted")
+                    or ep.metadata.get("reconciled_status")
+                    in ("SUPERSEDED", "RESOLVED", "ARCHIVED_ACT_R")
                     or ep.namespace.startswith("user:")
                 ):
                     continue
@@ -761,6 +962,7 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                             "source_episode_ids": [e.episode_id for e in ep_group],
                         },
                     )
+                    ActRActivationEngine.initialize_episode_state(summary_ep)
                     ctx = await self.registry.resolve_context(t_id, a_name, u_id)
                     await self.episodic_store.commit_episodes_and_outbox(
                         ctx, [summary_ep], [], None
@@ -768,6 +970,8 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                     await getattr(self.episodic_store, "delete_episodes_by_ids")(
                         t_id, [e.episode_id for e in ep_group]
                     )
+                    for e in ep_group:
+                        deleted_by_scope[(t_id, a_name, u_id)].append(e.episode_id)
                     compacted_episodes += len(ep_group)
                     summaries_created += 1
 
@@ -780,16 +984,37 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
         else:
             eff_graph_tenant = tenant_filter
 
+        allowed_graph_apps: set[str] | None = (
+            {app_filter}
+            if app_filter
+            else (set(maint_allowed_apps) if maint_allowed_apps is not None else None)
+        )
+        allowed_app_namespaces: list[str] | None = (
+            [f"app:{eff_graph_tenant}:{a}" for a in sorted(allowed_graph_apps)]
+            if (eff_graph_tenant and allowed_graph_apps is not None)
+            else None
+        )
+
+        def _graph_ns_allowed(ns: str) -> bool:
+            if allowed_graph_apps is None:
+                return True
+            parts = ns.split(":", 2)
+            return len(parts) == 3 and parts[0] == "app" and parts[2] in allowed_graph_apps
+
         if hasattr(self.graph, "edges"):
             edges_list: list[dict[str, Any]] = getattr(self.graph, "edges")
             kept_edges: list[dict[str, Any]] = []
             for edge in edges_list:
                 edge_tid = str(edge.get("tenant_id", ""))
+                edge_ns = str(edge.get("namespace", ""))
                 if eff_graph_tenant and edge_tid != eff_graph_tenant:
                     kept_edges.append(edge)
                     continue
+                if not _graph_ns_allowed(edge_ns):
+                    kept_edges.append(edge)
+                    continue
                 is_app_overflow = (
-                    str(edge.get("namespace", "")).startswith("app:")
+                    edge_ns.startswith("app:")
                     and edge.get("predicate") == "RELATED_TO"
                 )
                 if is_app_overflow and float(edge.get("confidence", 1.0)) < min_overflow_confidence:
@@ -804,6 +1029,7 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                     """
                     MATCH (s:Entity {tenant_id: $tid})-[r:RELATES]->(t:Entity {tenant_id: $tid})
                     WHERE r.tenant_id = $tid
+                      AND ($filter_ns = false OR r.namespace IN $allowed_ns)
                       AND r.namespace STARTS WITH 'app:'
                       AND r.predicate = 'RELATED_TO'
                       AND coalesce(r.confidence, 1.0) < $min_conf
@@ -811,7 +1037,12 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                     DELETE r
                     RETURN count(*) AS pruned
                     """,
-                    {"tid": eff_graph_tenant, "min_conf": min_overflow_confidence},
+                    {
+                        "tid": eff_graph_tenant,
+                        "filter_ns": allowed_app_namespaces is not None,
+                        "allowed_ns": allowed_app_namespaces or [],
+                        "min_conf": min_overflow_confidence,
+                    },
                 )
             else:
                 pruned_rows = await getattr(self.graph, "_run_cypher")(
@@ -831,6 +1062,60 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                 )
             if pruned_rows:
                 pruned_overflow_edges += int(pruned_rows[0].get("pruned", 0))
+        elif hasattr(self.graph, "_get_pool"):
+            g_pool = await getattr(self.graph, "_get_pool")()
+            async with g_pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)",
+                        eff_graph_tenant or "*",
+                    )
+                    g_clauses = [
+                        "namespace LIKE 'app:%'",
+                        "predicate = 'RELATED_TO'",
+                        "confidence < $1",
+                    ]
+                    g_params: list[Any] = [float(min_overflow_confidence)]
+                    if eff_graph_tenant:
+                        g_params.append(eff_graph_tenant)
+                        g_clauses.append(f"tenant_id = ${len(g_params)}")
+                    if allowed_app_namespaces is not None:
+                        g_params.append(allowed_app_namespaces)
+                        g_clauses.append(f"namespace = ANY(${len(g_params)}::text[])")
+                    del_g = await conn.fetch(
+                        f"""
+                        DELETE FROM platform_graph_edges
+                        WHERE {' AND '.join(g_clauses)}
+                        RETURNING edge_id
+                        """,
+                        *g_params,
+                    )
+                    pruned_overflow_edges += len(del_g)
+        elif hasattr(self.graph, "_get_redis") and hasattr(self.graph, "_k_edges"):
+            from .models import GraphEdgeMutation
+
+            r_cli = await getattr(self.graph, "_get_redis")()
+            if eff_graph_tenant:
+                ekeys = [getattr(self.graph, "_k_edges")(eff_graph_tenant)]
+            else:
+                g_pref = getattr(self.graph, "key_prefix", "adk_memory")
+                ekeys = sorted([k async for k in r_cli.scan_iter(match=f"{g_pref}:edges:*")])
+            for ekey in ekeys:
+                raw_e_map = await r_cli.hgetall(ekey)
+                del_eids = []
+                for eid, eraw in raw_e_map.items():
+                    e_obj = GraphEdgeMutation.model_validate_json(eraw)
+                    if not _graph_ns_allowed(e_obj.namespace):
+                        continue
+                    if (
+                        e_obj.namespace.startswith("app:")
+                        and e_obj.predicate == "RELATED_TO"
+                        and float(e_obj.confidence) < min_overflow_confidence
+                    ):
+                        del_eids.append(eid)
+                if del_eids:
+                    await r_cli.hdel(ekey, *del_eids)
+                    pruned_overflow_edges += len(del_eids)
 
         # Step 4 (Graphiti Gc / Letta Sleep-Time Compute): Synthesize Layer 3 Entity Dossiers
         # Enriches each semantic seed vertex's summary with its active 1-hop relational neighborhood
@@ -928,18 +1213,148 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                 )
                 if updated:
                     synthesized_dossiers += 1
+        elif hasattr(self.graph, "_get_pool") and hasattr(
+            self.semantic_store, "update_seed_dossier"
+        ):
+            from collections import defaultdict
 
-        # Step 5: TTL Expiration Sweep (InMemory & PostgreSQL)
+            g_pool = await getattr(self.graph, "_get_pool")()
+            async with g_pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)",
+                        eff_graph_tenant or "*",
+                    )
+                    if eff_graph_tenant:
+                        pg_rel_rows = await conn.fetch(
+                            """
+                            SELECT sv.tenant_id, sv.vertex_id AS src_vid, sv.canonical_name AS src_name,
+                                   sv.summary AS src_summary, e.predicate AS pred, tv.canonical_name AS tgt_name
+                            FROM platform_graph_edges e
+                            JOIN platform_graph_vertices sv
+                              ON sv.tenant_id = e.tenant_id AND sv.vertex_id = e.source_vertex_id
+                            JOIN platform_graph_vertices tv
+                              ON tv.tenant_id = e.tenant_id AND tv.vertex_id = e.target_vertex_id
+                            WHERE e.tenant_id = $1 AND e.t_invalid = 'ACTIVE'
+                            """,
+                            eff_graph_tenant,
+                        )
+                    else:
+                        pg_rel_rows = await conn.fetch(
+                            """
+                            SELECT sv.tenant_id, sv.vertex_id AS src_vid, sv.canonical_name AS src_name,
+                                   sv.summary AS src_summary, e.predicate AS pred, tv.canonical_name AS tgt_name
+                            FROM platform_graph_edges e
+                            JOIN platform_graph_vertices sv
+                              ON sv.tenant_id = e.tenant_id AND sv.vertex_id = e.source_vertex_id
+                            JOIN platform_graph_vertices tv
+                              ON tv.tenant_id = e.tenant_id AND tv.vertex_id = e.target_vertex_id
+                            WHERE e.t_invalid = 'ACTIVE'
+                            """
+                        )
+            pg_rels_by_vid: dict[tuple[str, str], list[str]] = defaultdict(list)
+            pg_base_by_vid: dict[tuple[str, str], tuple[str, str]] = {}
+            for r in pg_rel_rows:
+                key_vid = (str(r["tenant_id"]), str(r["src_vid"]))
+                pg_rels_by_vid[key_vid].append(f"{r['pred']}->{r['tgt_name']}")
+                pg_base_by_vid.setdefault(
+                    key_vid,
+                    (str(r["src_name"] or ""), str(r["src_summary"] or "")),
+                )
+            for (t_id, vid), rel_strs in pg_rels_by_vid.items():
+                src_name, src_sum = pg_base_by_vid.get((t_id, vid), ("", ""))
+                base_summary = src_sum.split(" [Dossier:")[0].strip()
+                dossier_str = ", ".join(dict.fromkeys(rel_strs[:5]))
+                new_summary = (
+                    f"{base_summary} [Dossier: {dossier_str}]"
+                    if base_summary
+                    else f"[Dossier: {dossier_str}]"
+                )
+                d_vec = await self.embedder.embed(f"{src_name}: {new_summary}")
+                updated = await self.semantic_store.update_seed_dossier(
+                    t_id, vid, new_summary, embedding=d_vec
+                )
+                if updated:
+                    synthesized_dossiers += 1
+        elif (
+            hasattr(self.graph, "_get_redis")
+            and hasattr(self.graph, "_k_edges")
+            and hasattr(self.semantic_store, "update_seed_dossier")
+        ):
+            from collections import defaultdict
+            from .models import GraphEdgeMutation
+
+            r_cli = await getattr(self.graph, "_get_redis")()
+            if eff_graph_tenant:
+                t_list = [eff_graph_tenant]
+            else:
+                g_pref = getattr(self.graph, "key_prefix", "adk_memory")
+                edge_prefix = f"{g_pref}:edges:"
+                scanned_ekeys = sorted(
+                    [str(k) async for k in r_cli.scan_iter(match=f"{edge_prefix}*")]
+                )
+                t_list = [
+                    ek[len(edge_prefix) :]
+                    for ek in scanned_ekeys
+                    if ek.startswith(edge_prefix) and ek[len(edge_prefix) :]
+                ] or [self.default_tenant_id]
+            for t_id in t_list:
+                raw_verts = await r_cli.hgetall(getattr(self.graph, "_k_vertices")(t_id))
+                verts_by_id = {
+                    vid: GraphVertexUpsert.model_validate_json(vraw)
+                    for vid, vraw in raw_verts.items()
+                }
+                raw_edges = await r_cli.hvals(getattr(self.graph, "_k_edges")(t_id))
+                r_rels_by_vid: dict[str, list[str]] = defaultdict(list)
+                for eraw in raw_edges:
+                    e_obj = GraphEdgeMutation.model_validate_json(eraw)
+                    if e_obj.t_invalid != "ACTIVE":
+                        continue
+                    tv = verts_by_id.get(e_obj.target_vertex_id)
+                    if tv:
+                        r_rels_by_vid[e_obj.source_vertex_id].append(
+                            f"{e_obj.predicate}->{tv.canonical_name}"
+                        )
+                for vid, rel_strs in r_rels_by_vid.items():
+                    sv = verts_by_id.get(vid)
+                    if not sv or not rel_strs:
+                        continue
+                    base_summary = sv.summary.split(" [Dossier:")[0].strip()
+                    dossier_str = ", ".join(dict.fromkeys(rel_strs[:5]))
+                    new_summary = (
+                        f"{base_summary} [Dossier: {dossier_str}]"
+                        if base_summary
+                        else f"[Dossier: {dossier_str}]"
+                    )
+                    d_vec = await self.embedder.embed(f"{sv.canonical_name}: {new_summary}")
+                    updated = await self.semantic_store.update_seed_dossier(
+                        t_id, vid, new_summary, embedding=d_vec
+                    )
+                    if updated:
+                        synthesized_dossiers += 1
+
+        # Step 5: TTL Expiration Sweep (InMemory, PostgreSQL & External Stores; spares pinned/promoted)
         expired_memories = 0
         now_iso_maint = datetime.now(timezone.utc).isoformat()
         if hasattr(self.seed_store, "episodes"):
             eps_list_exp: list[EpisodicRecord] = getattr(self.seed_store, "episodes")
             unexpired_eps: list[EpisodicRecord] = []
+            expired_revs: list[MemoryRevisionRecord] = []
             for ep in eps_list_exp:
+                if not _maint_allows(ep.tenant_id, ep.app_name):
+                    unexpired_eps.append(ep)
+                    continue
                 exp_ts = ep.expires_at or ep.metadata.get("expires_at")
-                if exp_ts and str(exp_ts) <= now_iso_maint:
+                is_pinned = bool(
+                    ep.metadata.get("pinned_cognitive")
+                    or ep.metadata.get("act_r_promoted")
+                )
+                if not is_pinned and exp_ts and str(exp_ts) <= now_iso_maint:
                     expired_memories += 1
-                    self.memory_revisions.append(
+                    deleted_by_scope[(ep.tenant_id, ep.app_name, ep.user_id)].append(
+                        ep.episode_id
+                    )
+                    expired_revs.append(
                         MemoryRevisionRecord(
                             tenant_id=ep.tenant_id,
                             app_name=ep.app_name,
@@ -951,20 +1366,13 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                             actor="retention_policy_sweeper",
                         )
                     )
-                    if len(self.memory_revisions) > 2000:
-                        self.memory_revisions = self.memory_revisions[-2000:]
                 else:
                     unexpired_eps.append(ep)
             setattr(self.seed_store, "episodes", unexpired_eps)
+            for exp_rev in expired_revs:
+                await self._persist_revision(exp_rev)
         elif hasattr(self.episodic_store, "_get_pool"):
-            principal_exp = get_current_principal()
-            if principal_exp is not None and not (
-                principal_exp.has_role(MemoryRole.PLATFORM_ADMIN)
-                and principal_exp.tenant_id == "*"
-            ):
-                rls_exp_tenant = principal_exp.tenant_id
-            else:
-                rls_exp_tenant = tenant_filter or "*"
+            rls_exp_tenant = eff_maint_tenant or "*"
             pool = await getattr(self.episodic_store, "_get_pool")()
             async with pool.acquire() as conn:
                 async with conn.transaction():
@@ -974,17 +1382,36 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                     await conn.execute(
                         "SELECT set_config('app.maintenance_sweep', 'true', true)"
                     )
+                    exp_clauses = [
+                        "custom_metadata ? 'expires_at'",
+                        "custom_metadata->>'expires_at' IS NOT NULL",
+                        "(custom_metadata->>'expires_at') <= $1",
+                        "COALESCE(custom_metadata->>'pinned_cognitive', 'false') != 'true'",
+                        "COALESCE(custom_metadata->>'act_r_promoted', 'false') != 'true'",
+                    ]
+                    exp_params: list[Any] = [now_iso_maint]
+                    if eff_maint_tenant:
+                        exp_params.append(eff_maint_tenant)
+                        exp_clauses.append(f"tenant_id = ${len(exp_params)}")
+                    if app_filter:
+                        exp_params.append(app_filter)
+                        exp_clauses.append(f"app_name = ${len(exp_params)}")
+                    elif maint_allowed_apps is not None:
+                        exp_params.append(sorted(maint_allowed_apps))
+                        exp_clauses.append(f"app_name = ANY(${len(exp_params)}::text[])")
                     exp_rows = await conn.fetch(
-                        """
+                        f"""
                         DELETE FROM episodic_memories
-                        WHERE custom_metadata ? 'expires_at'
-                          AND (custom_metadata->>'expires_at') <= $1
+                        WHERE {' AND '.join(exp_clauses)}
                         RETURNING episode_id::text, tenant_id, app_name, user_id, content_text
                         """,
-                        now_iso_maint,
+                        *exp_params,
                     )
                 expired_memories += len(exp_rows)
                 for er in exp_rows:
+                    deleted_by_scope[
+                        (str(er["tenant_id"]), str(er["app_name"]), str(er["user_id"]))
+                    ].append(str(er["episode_id"]))
                     await self._persist_revision(
                         MemoryRevisionRecord(
                             tenant_id=er["tenant_id"],
@@ -1000,24 +1427,25 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
         elif hasattr(self.episodic_store, "list_episodes_for_maintenance"):
             from collections import defaultdict
 
-            principal_exp_m = get_current_principal()
-            if principal_exp_m is not None and not (
-                principal_exp_m.has_role(MemoryRole.PLATFORM_ADMIN)
-                and principal_exp_m.tenant_id == "*"
-            ):
-                sweep_exp_t: str | None = principal_exp_m.tenant_id
-            else:
-                sweep_exp_t = tenant_filter
             rem_eps: list[EpisodicRecord] = await getattr(
                 self.episodic_store, "list_episodes_for_maintenance"
-            )(sweep_exp_t)
+            )(eff_maint_tenant)
             exp_ids_by_t: dict[str, list[str]] = defaultdict(list)
             exp_recs: list[EpisodicRecord] = []
             for ep in rem_eps:
+                if not _maint_allows(ep.tenant_id, ep.app_name):
+                    continue
                 exp_ts = ep.expires_at or ep.metadata.get("expires_at")
-                if exp_ts and str(exp_ts) <= now_iso_maint:
+                is_pinned = bool(
+                    ep.metadata.get("pinned_cognitive")
+                    or ep.metadata.get("act_r_promoted")
+                )
+                if not is_pinned and exp_ts and str(exp_ts) <= now_iso_maint:
                     exp_ids_by_t[ep.tenant_id].append(ep.episode_id)
                     exp_recs.append(ep)
+                    deleted_by_scope[(ep.tenant_id, ep.app_name, ep.user_id)].append(
+                        ep.episode_id
+                    )
             for t_id, eids in exp_ids_by_t.items():
                 expired_memories += int(
                     await getattr(self.episodic_store, "delete_episodes_by_ids")(
@@ -1039,6 +1467,26 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                 )
         if expired_memories:
             self.observability.inc("expired_memories", expired_memories)
+
+        # Synchronize secondary cue indexes, content-hash caches, and semantic cache watermarks!
+        for (t_id, a_name, u_id), del_eids in deleted_by_scope.items():
+            unique_del = list(dict.fromkeys(del_eids))
+            if hasattr(self.episodic_store, "unlink_episodes_from_cues"):
+                ctx_del = await self.registry.resolve_context(t_id, a_name, u_id)
+                await getattr(self.episodic_store, "unlink_episodes_from_cues")(
+                    ctx_del, unique_del
+                )
+            self._recent_content_hashes.pop((t_id, a_name, u_id), None)
+            await self.semantic_cache.bump_mutation_watermark(
+                t_id, user_id=u_id, app_name=a_name
+            )
+        for t_id, a_name, u_id in extracted_scopes:
+            await self.semantic_cache.bump_mutation_watermark(
+                t_id,
+                user_id=u_id,
+                app_name=a_name,
+                entity_names=sorted(extracted_entities_by_tenant.get(t_id, set())),
+            )
 
         return {
             "sleep_time_extracted_batches": sleep_time_extracted_batches,
@@ -1354,6 +1802,88 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                 tool_seq = tuple(t for (_idx, t, _inp) in st_list if t)
                 if len(tool_seq) >= 2:
                     trajectories.append((t_id, a_name, tool_seq, st_list[0][2][:100]))
+        elif hasattr(self.graph, "_get_pool"):
+            import json as _json
+
+            g_pool = await getattr(self.graph, "_get_pool")()
+            async with g_pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)",
+                        tenant_filter or "*",
+                    )
+                    tr_clauses: list[str] = []
+                    tr_params: list[Any] = []
+                    if tenant_filter:
+                        tr_params.append(tenant_filter)
+                        tr_clauses.append(f"tenant_id = ${len(tr_params)}")
+                    if app_filter:
+                        tr_params.append(app_filter)
+                        tr_clauses.append(f"app_name = ${len(tr_params)}")
+                    tr_where = ("WHERE " + " AND ".join(tr_clauses)) if tr_clauses else ""
+                    pg_tr_rows = await conn.fetch(
+                        f"""
+                        SELECT tenant_id, app_name, run_id, steps_json
+                        FROM platform_reasoning_traces
+                        {tr_where}
+                        ORDER BY created_at DESC
+                        LIMIT 200
+                        """,
+                        *tr_params,
+                    )
+            for r in pg_tr_rows:
+                t_id = str(r["tenant_id"] or "")
+                a_name = str(r["app_name"] or "agent")
+                r_id = str(r["run_id"] or "")
+                if not t_id or not r_id or (t_id, r_id) in seen_runs:
+                    continue
+                seen_runs.add((t_id, r_id))
+                raw_st = r["steps_json"]
+                steps_arr = _json.loads(raw_st) if isinstance(raw_st, str) else list(raw_st or [])
+                ordered_st = sorted(steps_arr, key=lambda s: int(s.get("step_index", 0)))
+                tool_seq = tuple(
+                    str(s["tool_name"]).strip()
+                    for s in ordered_st
+                    if str(s.get("tool_name", "")).strip()
+                )
+                if len(tool_seq) >= 2:
+                    first_in = str(ordered_st[0].get("tool_input_summary") or "")[:100]
+                    trajectories.append((t_id, a_name, tool_seq, first_in))
+        elif hasattr(self.graph, "_get_redis") and hasattr(self.graph, "_k_traces"):
+            import json as _json
+
+            r_cli = await getattr(self.graph, "_get_redis")()
+            if tenant_filter:
+                tkeys = [(tenant_filter, getattr(self.graph, "_k_traces")(tenant_filter))]
+            else:
+                g_pref = getattr(self.graph, "key_prefix", "adk_memory")
+                tr_pref = f"{g_pref}:traces:"
+                tkeys = [
+                    (str(k)[len(tr_pref) :], str(k))
+                    async for k in r_cli.scan_iter(match=f"{tr_pref}*")
+                    if str(k).startswith(tr_pref)
+                ]
+            for t_id, tkey in tkeys:
+                raw_tr_map = await r_cli.hgetall(tkey)
+                for r_id, traw in raw_tr_map.items():
+                    if (t_id, str(r_id)) in seen_runs:
+                        continue
+                    tp = _json.loads(traw)
+                    a_name = str(tp.get("app_name") or "agent")
+                    if app_filter and a_name != app_filter:
+                        continue
+                    seen_runs.add((t_id, str(r_id)))
+                    ordered_st = sorted(
+                        tp.get("steps") or [], key=lambda s: int(s.get("step_index", 0))
+                    )
+                    tool_seq = tuple(
+                        str(s["tool_name"]).strip()
+                        for s in ordered_st
+                        if str(s.get("tool_name", "")).strip()
+                    )
+                    if len(tool_seq) >= 2:
+                        first_in = str(ordered_st[0].get("tool_input_summary") or "")[:100]
+                        trajectories.append((t_id, a_name, tool_seq, first_in))
 
         grouped: dict[tuple[str, str, tuple[str, ...]], list[str]] = defaultdict(list)
         for t_id, a_name, seq, sample_in in trajectories:
@@ -1651,9 +2181,12 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
                     "act_r_promoted_at": now_iso,
                     "act_r_activation": round(act_res.total_activation, 4),
                     "act_r_probability": round(act_res.retrieval_probability, 4),
+                    "expires_at": None,
                 }
                 if is_in_memory:
                     ep.metadata.update(promo_patch)
+                    ep.metadata.pop("expires_at", None)
+                    ep.expires_at = None
                 elif hasattr(self.episodic_store, "patch_episode_metadata"):
                     await getattr(self.episodic_store, "patch_episode_metadata")(
                         ctx, ep.episode_id, promo_patch
@@ -1877,6 +2410,7 @@ class MemoryMaintenanceAndLifecycleMixin(_ServiceMixinHost):
             min_episodes_to_compact=cfg.min_episodes_to_compact,
             min_overflow_confidence=cfg.min_overflow_confidence,
             tenant_filter=tenant_id,
+            app_filter=clean_app,
         )
         outbox_flushed += await self.process_outbox_batch(batch_size=50)
 

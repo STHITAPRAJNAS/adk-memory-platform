@@ -1167,6 +1167,8 @@ class SemanticCacheEntry(BaseModel):
     referenced_entities: list[str] = Field(default_factory=list)
     distinguishing_tokens: list[str] = Field(default_factory=list)
     scope_watermark: int = 0
+    tenant_watermark: int = 0
+    app_watermark: int = 0
     entity_watermarks: dict[str, int] = Field(default_factory=dict)
     created_at: float = Field(default_factory=lambda: datetime.now(timezone.utc).timestamp())
     expires_at: float | None = None

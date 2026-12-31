@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import Any, Mapping, Sequence
+from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -333,6 +334,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         extraction_profile: ExtractionProfile | str | None = None,
         segment_topically: bool = False,
         extract_atomic_facts: bool = False,
+        consolidate_concepts: bool = True,
         background: bool = False,
     ) -> dict[str, Any] | None:
         serialized_events = []
@@ -376,6 +378,7 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "extraction_profile": profile_str,
                 "segment_topically": segment_topically,
                 "extract_atomic_facts": extract_atomic_facts,
+                "consolidate_concepts": consolidate_concepts,
                 "background": background,
             },
         )
@@ -390,8 +393,10 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         custom_metadata: dict[str, Any] | None = None,
         defer_extraction: bool | None = None,
         extraction_mode: ExtractionMode | str | None = None,
+        extraction_profile: ExtractionProfile | str | None = None,
         segment_topically: bool = False,
         extract_atomic_facts: bool = False,
+        consolidate_concepts: bool = True,
     ) -> dict[str, Any] | None:
         """Submits turn ingestion to the remote server's managed `BackgroundTaskManager` (`background=True`)."""
         return await self.add_events_to_memory(
@@ -402,8 +407,10 @@ class RemoteCompositeMemoryService(BaseMemoryService):
             custom_metadata=custom_metadata,
             defer_extraction=defer_extraction,
             extraction_mode=extraction_mode,
+            extraction_profile=extraction_profile,
             segment_topically=segment_topically,
             extract_atomic_facts=extract_atomic_facts,
+            consolidate_concepts=consolidate_concepts,
             background=True,
         )
 
@@ -503,6 +510,8 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
         max_hydration_tokens: int | str | None = None,
+        hydrate_session_window: bool = False,
+        chronological_order: bool = False,
         topics: Sequence[str] | None = None,
         entities: Sequence[str] | None = None,
         created_after: str | None = None,
@@ -527,6 +536,8 @@ class RemoteCompositeMemoryService(BaseMemoryService):
             enable_relevance_filter=enable_relevance_filter,
             hydrate_parent_segments=hydrate_parent_segments,
             max_hydration_tokens=max_hydration_tokens,
+            hydrate_session_window=hydrate_session_window,
+            chronological_order=chronological_order,
             topics=topics,
             entities=entities,
             created_after=created_after,
@@ -555,6 +566,8 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         enable_relevance_filter: bool = False,
         hydrate_parent_segments: bool = False,
         max_hydration_tokens: int | str | None = None,
+        hydrate_session_window: bool = False,
+        chronological_order: bool = False,
         topics: Sequence[str] | None = None,
         entities: Sequence[str] | None = None,
         created_after: str | None = None,
@@ -582,6 +595,8 @@ class RemoteCompositeMemoryService(BaseMemoryService):
                 "enable_relevance_filter": enable_relevance_filter,
                 "hydrate_parent_segments": hydrate_parent_segments,
                 "max_hydration_tokens": max_hydration_tokens,
+                "hydrate_session_window": hydrate_session_window,
+                "chronological_order": chronological_order,
                 "topics": list(topics) if topics else None,
                 "entities": list(entities) if entities else None,
                 "created_after": created_after,
@@ -729,10 +744,13 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         min_episodes_to_compact: int = 4,
         min_overflow_confidence: float = 0.55,
     ) -> dict[str, Any]:
-        return await self._request(
-            "POST",
-            f"/v1/maintenance/run?min_episodes_to_compact={min_episodes_to_compact}&min_overflow_confidence={min_overflow_confidence}",
+        qs = urlencode(
+            {
+                "min_episodes_to_compact": min_episodes_to_compact,
+                "min_overflow_confidence": min_overflow_confidence,
+            }
         )
+        return await self._request("POST", f"/v1/maintenance/run?{qs}")
 
     async def check_answerable(
         self,
@@ -1240,30 +1258,37 @@ class RemoteCompositeMemoryService(BaseMemoryService):
         reason: str = "Manual delete via RemoteClient",
     ) -> dict[str, Any]:
         """Deletes a single memory record over REST and logs an immutable DELETE revision."""
+        qs = urlencode(
+            {
+                "app_name": app_name,
+                "user_id": user_id,
+                "actor": actor,
+                "reason": reason,
+            }
+        )
         return await self._request(
             "DELETE",
-            f"/v1/memory/items/{episode_id}?app_name={app_name}&user_id={user_id}&actor={actor}&reason={reason}",
+            f"/v1/memory/items/{quote(str(episode_id), safe='')}?{qs}",
         )
 
     async def get_memory_revisions(
         self, app_name: str | None = None, user_id: str | None = None, limit: int = 100
     ) -> list[dict[str, Any]]:
         """Fetches immutable memory revision history over REST."""
-        params = [f"limit={limit}"]
+        q_dict: dict[str, Any] = {"limit": limit}
         if app_name:
-            params.append(f"app_name={app_name}")
+            q_dict["app_name"] = app_name
         if user_id:
-            params.append(f"user_id={user_id}")
-        res = await self._request("GET", "/v1/memory/revisions?" + "&".join(params))
+            q_dict["user_id"] = user_id
+        res = await self._request("GET", "/v1/memory/revisions?" + urlencode(q_dict))
         return list(res.get("revisions", []))
 
     async def get_working_memory_blocks(
         self, app_name: str, user_id: str
     ) -> list[dict[str, Any]]:
         """Lists Letta-style Core Working Memory Blocks for a user/app over REST."""
-        res = await self._request(
-            "GET", f"/v1/memory/blocks?app_name={app_name}&user_id={user_id}"
-        )
+        qs = urlencode({"app_name": app_name, "user_id": user_id})
+        res = await self._request("GET", f"/v1/memory/blocks?{qs}")
         return list(res.get("blocks", []))
 
     async def upsert_working_memory_block(
@@ -2151,7 +2176,7 @@ class CompositeAdkSessionService(_AdkSessionServiceBase):
         background: bool = False,
     ) -> dict[str, Any]:
         return await self.memory_service.consolidate_managed_session(
-            app_name=app_name,
+            app_name=self._qualify_app_name(app_name),
             user_id=user_id,
             session_id=session_id,
             background=background,

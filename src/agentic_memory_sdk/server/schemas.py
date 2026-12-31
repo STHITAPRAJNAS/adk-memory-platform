@@ -69,6 +69,8 @@ class SearchMemoryRequest(BaseModel):
     enable_relevance_filter: bool = False
     hydrate_parent_segments: bool = False
     max_hydration_tokens: int | Literal["auto"] | None = None
+    hydrate_session_window: bool = False
+    chronological_order: bool = False
     topics: list[str] | None = None
     entities: list[str] | None = None
     created_after: str | None = None

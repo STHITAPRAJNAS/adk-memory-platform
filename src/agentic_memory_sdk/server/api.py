@@ -249,7 +249,7 @@ def create_memory_platform_app(
     try:
         _api_version = _pkg_version("agentic-composite-memory")
     except PackageNotFoundError:
-        _api_version = "1.0.0"
+        _api_version = "1.1.0"
 
     app = FastAPI(
         title="ADK Enterprise Composite Memory Platform API",
@@ -881,6 +881,8 @@ def create_memory_platform_app(
             enable_relevance_filter=req.enable_relevance_filter,
             hydrate_parent_segments=req.hydrate_parent_segments,
             max_hydration_tokens=req.max_hydration_tokens,
+            hydrate_session_window=req.hydrate_session_window,
+            chronological_order=req.chronological_order,
             topics=req.topics,
             entities=req.entities,
             created_after=req.created_after,
@@ -924,7 +926,7 @@ def create_memory_platform_app(
             enable_relevance_filter=req.enable_relevance_filter,
             hydrate_parent_segments=req.hydrate_parent_segments,
             max_hydration_tokens=req.max_hydration_tokens,
-            hydrate_session_window=False,
+            hydrate_session_window=req.hydrate_session_window,
         )
         return {
             "memories": serialized,

@@ -240,7 +240,10 @@ class HarmonicWeightedRRF:
             ) or ep.metadata.get("archived_at"):
                 continue
             exp_ts = ep.expires_at or ep.metadata.get("expires_at")
-            if exp_ts and str(exp_ts) <= now_iso:
+            is_pinned = bool(
+                ep.metadata.get("pinned_cognitive") or ep.metadata.get("act_r_promoted")
+            )
+            if not is_pinned and exp_ts and str(exp_ts) <= now_iso:
                 continue
             active.append(ep)
         return active

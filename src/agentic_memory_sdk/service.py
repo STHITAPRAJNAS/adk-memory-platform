@@ -717,6 +717,36 @@ class CompositeMemoryService(
     def _scrub_value(self, value: Any) -> Any:
         return PIIScrubber.scrub_value(value, extra_scrubber=self.dlp_scrubber_fn)
 
+    @staticmethod
+    def _is_named_dialogue_author(author: str | None) -> bool:
+        return bool(
+            author
+            and author.lower()
+            not in (
+                "user",
+                "agent",
+                "assistant",
+                "system",
+                "document_ingestor",
+                "segment_summary",
+            )
+        )
+
+    @staticmethod
+    def _compute_turn_content_sha256(
+        tenant_id: str,
+        app_name: str,
+        user_id: str,
+        author: str,
+        clean_text: str,
+    ) -> str:
+        norm_turn = " ".join(clean_text.strip().lower().split())
+        return hashlib.sha256(
+            f"{tenant_id}:{app_name}:{user_id}:{(author or 'agent').lower()}:{norm_turn}".encode(
+                "utf-8"
+            )
+        ).hexdigest()
+
     def _split_tenant_app(
         self, app_name: str, user_id: str | None = None
     ) -> tuple[str, str]:
@@ -862,16 +892,14 @@ class CompositeMemoryService(
             )
             prev_text = clean_text
 
-            norm_turn = " ".join(clean_text.strip().lower().split())
-            content_sha256 = hashlib.sha256(
-                f"{ctx.tenant_id}:{ctx.app_name}:{ctx.user_id}:{author.lower()}:{norm_turn}".encode(
-                    "utf-8"
-                )
-            ).hexdigest()
+            content_sha256 = self._compute_turn_content_sha256(
+                ctx.tenant_id, ctx.app_name, ctx.user_id, author, clean_text
+            )
 
             # Zero-cost SHA-256 Pre-Dedup BEFORE calling embedder or LLM extractor
             if not is_ephemeral and ctx.tbox.enable_content_hash_dedup:
                 if reconciliation_pool is None:
+                    now_iso_dedup = datetime.now(timezone.utc).isoformat()
                     fetched_eps = await self._fetch_user_episodes_for_reconciliation(ctx)
                     reconciliation_pool = [
                         ep.model_copy(update={"metadata": dict(ep.metadata)})
@@ -879,11 +907,14 @@ class CompositeMemoryService(
                     ]
                     self.observability.inc("reconciliation_db_fetches")
                     for existing_ep in reconciliation_pool:
-                        if existing_ep.metadata.get("reconciled_status") in (
-                            "SUPERSEDED",
-                            "RESOLVED",
-                            "ARCHIVED_ACT_R",
-                        ):
+                        ex_exp = existing_ep.expires_at or existing_ep.metadata.get("expires_at")
+                        is_inactive = (
+                            existing_ep.metadata.get("reconciled_status")
+                            in ("SUPERSEDED", "RESOLVED", "ARCHIVED_ACT_R")
+                            or bool(existing_ep.metadata.get("archived_at"))
+                            or bool(ex_exp and str(ex_exp) <= now_iso_dedup)
+                        )
+                        if is_inactive:
                             stale_h = existing_ep.metadata.get("content_sha256")
                             if stale_h:
                                 seen_hashes.discard(str(stale_h))
@@ -943,18 +974,7 @@ class CompositeMemoryService(
             #    never suffers truncation or cross-turn topic dilution.
             # 2) Index concise `[Entity + Aspect]` `cue_anchors` in `harmonic_cue_anchors`
             #    and link `prev_episode_id` / `next_episode_id` for session-window hydration.
-            is_named_dialogue = bool(
-                author
-                and author.lower()
-                not in (
-                    "user",
-                    "agent",
-                    "assistant",
-                    "system",
-                    "document_ingestor",
-                    "segment_summary",
-                )
-            )
+            is_named_dialogue = self._is_named_dialogue_author(author)
             embed_input = f"{author}: {clean_text}" if is_named_dialogue else clean_text
             vec = await self.embedder.embed(embed_input)
 
@@ -1006,10 +1026,19 @@ class CompositeMemoryService(
                         if pool_ep.episode_id == target_id:
                             prev_content = pool_ep.content_text
                             pool_ep.metadata["reconciled_status"] = status_val
+                            stale_target_hash = pool_ep.metadata.get("content_sha256")
+                            if stale_target_hash:
+                                seen_hashes.discard(str(stale_target_hash))
+                                if hash_to_episode_id.get(str(stale_target_hash)) == target_id:
+                                    hash_to_episode_id.pop(str(stale_target_hash), None)
                             if action_val == "RESOLVE":
                                 pool_ep.expires_at = exp_iso
                                 pool_ep.metadata["expires_at"] = exp_iso
                             break
+                    for hk, mapped_eid in list(hash_to_episode_id.items()):
+                        if mapped_eid == target_id:
+                            hash_to_episode_id.pop(hk, None)
+                            seen_hashes.discard(hk)
 
                     if target_id in batch_episode_by_id:
                         intra_ep = batch_episode_by_id[target_id]
@@ -1087,6 +1116,7 @@ class CompositeMemoryService(
                 if len(seen_hashes) > 2048:
                     seen_hashes.clear()
                 seen_hashes.add(content_sha256)
+                hash_to_episode_id[content_sha256] = ep.episode_id
                 sanitized_transcript.append(f"{author}: {clean_text}")
 
         if reconciliation_pool is not None:
@@ -1217,9 +1247,9 @@ class CompositeMemoryService(
                         fact_tasks, distilled_lists
                     ):
                         for f_item in facts:
-                            clean_idx = PIIScrubber.scrub(f_item.index)
-                            clean_ft = PIIScrubber.scrub(f_item.fact_text)
-                            clean_cues = [PIIScrubber.scrub(c) for c in f_item.cues if c.strip()]
+                            clean_idx = self._scrub_text(f_item.index)
+                            clean_ft = self._scrub_text(f_item.fact_text)
+                            clean_cues = [self._scrub_text(c) for c in f_item.cues if c.strip()]
                             staged_facts.append(
                                 (seg_children, parent_id, first_turn_idx, clean_idx, clean_ft, clean_cues)
                             )
@@ -1335,7 +1365,7 @@ class CompositeMemoryService(
                                 sup_id,
                             ), f_vec in zip(prepared_facts, fact_vecs):
                                 f_meta: dict[str, Any] = {
-                                    **(custom_metadata or {}),
+                                    **sanitized_custom_meta,
                                     "is_atomic_fact": True,
                                     "source_episode_ids": src_eids,
                                     "session_turn_index": first_turn_idx,
@@ -1402,7 +1432,7 @@ class CompositeMemoryService(
                 cue_anchors=rolling_cues,
                 embedding=rolling_vec,
                 metadata={
-                    **(custom_metadata or {}),
+                    **sanitized_custom_meta,
                     "is_summary": True,
                     "is_rolling_summary": True,
                     "extraction_profile": eff_profile.value,
@@ -1802,6 +1832,12 @@ class CompositeMemoryService(
             await self.process_outbox_batch(batch_size=10)
         elif outbox_op is not None:
             self.background_tasks.notify_outbox()
+        await self.semantic_cache.bump_mutation_watermark(
+            ctx.tenant_id,
+            user_id=ctx.user_id,
+            app_name=ctx.app_name,
+            entity_names=[v.canonical_name for v in vertex_upserts],
+        )
         self.background_tasks.notify_write_activity(max(1, len(episodic_records)))
 
         self.observability.inc("documents_ingested")
@@ -2403,7 +2439,10 @@ class CompositeMemoryService(
             if ep.metadata.get("reconciled_status") in ("SUPERSEDED", "ARCHIVED_ACT_R"):
                 continue
             exp_ts = ep.expires_at or ep.metadata.get("expires_at")
-            if exp_ts and str(exp_ts) <= now_iso:
+            is_pinned = bool(
+                ep.metadata.get("pinned_cognitive") or ep.metadata.get("act_r_promoted")
+            )
+            if not is_pinned and exp_ts and str(exp_ts) <= now_iso:
                 continue
             if session_id and ep.session_id != session_id:
                 continue
@@ -2718,7 +2757,14 @@ class CompositeMemoryService(
             resolution_summary=clean_res,
             embedding=vec,
         )
-        return await self.playbook_adapter.upsert_playbook(pb)
+        saved_pb = await self.playbook_adapter.upsert_playbook(pb)
+        await self.semantic_cache.bump_mutation_watermark(
+            ctx.tenant_id,
+            user_id=ctx.user_id,
+            app_name=ctx.app_name,
+            bump_tenant=bool(share_in_domain),
+        )
+        return saved_pb
 
     async def close(self) -> None:
         """

@@ -707,12 +707,16 @@ class BackgroundTaskManager:
     # ------------------------------------------------------------------
     # Optional Durable PostgreSQL Task State Persistence (RLS-Scoped)
     # ------------------------------------------------------------------
-    async def purge_user_tasks(self, tenant_id: str, user_id: str) -> int:
+    async def purge_user_tasks(
+        self, tenant_id: str, user_id: str, *, app_name: str | None = None
+    ) -> int:
         """GDPR Right-to-be-Forgotten cleanup of user-associated background task records."""
         to_remove = [
             tid
             for tid, rec in self._tasks.items()
-            if rec.tenant_id == tenant_id and rec.user_id == user_id
+            if rec.tenant_id == tenant_id
+            and rec.user_id == user_id
+            and (app_name is None or rec.app_name == app_name)
         ]
         for tid in to_remove:
             self._tasks.pop(tid, None)
@@ -725,11 +729,19 @@ class BackgroundTaskManager:
                         await conn.execute(
                             "SELECT set_config('app.tenant_id', $1, true)", tenant_id
                         )
-                        await conn.execute(
-                            "DELETE FROM platform_background_tasks WHERE tenant_id = $1 AND user_id = $2",
-                            tenant_id,
-                            user_id,
-                        )
+                        if app_name is not None:
+                            await conn.execute(
+                                "DELETE FROM platform_background_tasks WHERE tenant_id = $1 AND app_name = $2 AND user_id = $3",
+                                tenant_id,
+                                app_name,
+                                user_id,
+                            )
+                        else:
+                            await conn.execute(
+                                "DELETE FROM platform_background_tasks WHERE tenant_id = $1 AND user_id = $2",
+                                tenant_id,
+                                user_id,
+                            )
             except Exception as exc:
                 logger.warning("Failed to purge PostgreSQL background tasks for %s/%s: %s", tenant_id, user_id, exc)
         return len(to_remove)

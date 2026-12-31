@@ -785,10 +785,15 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                 await conn.execute(
                     """
                     UPDATE episodic_memories
-                    SET custom_metadata = COALESCE(custom_metadata, '{}'::jsonb) || $3::jsonb
-                    WHERE tenant_id = $1 AND episode_id = $2::uuid
+                    SET custom_metadata = COALESCE(custom_metadata, '{}'::jsonb) || $5::jsonb
+                    WHERE tenant_id = $1
+                      AND app_name = $2
+                      AND user_id = $3
+                      AND episode_id = $4::uuid
                     """,
                     ctx.tenant_id,
+                    ctx.app_name,
+                    ctx.user_id,
                     target_id,
                     json.dumps(meta_patch),
                 )
@@ -1875,7 +1880,12 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                 return len(rows)
 
     async def purge_user_outbox(
-        self, tenant_id: str, user_id: str, episode_ids: Sequence[str]
+        self,
+        tenant_id: str,
+        user_id: str,
+        episode_ids: Sequence[str],
+        *,
+        app_name: str | None = None,
     ) -> int:
         """Purges pending/retry/dead-letter outbox batches belonging to a GDPR-purged user."""
         pool = await self._get_pool()
@@ -1902,14 +1912,24 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                     )
                     edges = pl.get("edges") or []
                     verts = pl.get("vertices") or []
-                    matches_user = (
-                        pl.get("user_id") == user_id
-                        or any(
-                            e.get("user_id") == user_id or e.get("source_episode_id") in ep_set
-                            for e in edges
+                    if app_name is not None:
+                        matches_user = (
+                            (pl.get("user_id") == user_id and pl.get("app_name") == app_name)
+                            or any(
+                                e.get("source_episode_id") in ep_set
+                                or (e.get("user_id") == user_id and e.get("source_app") == app_name)
+                                for e in edges
+                            )
                         )
-                        or any(v.get("namespace") == user_ns for v in verts)
-                    )
+                    else:
+                        matches_user = (
+                            pl.get("user_id") == user_id
+                            or any(
+                                e.get("user_id") == user_id or e.get("source_episode_id") in ep_set
+                                for e in edges
+                            )
+                            or any(v.get("namespace") == user_ns for v in verts)
+                        )
                     if matches_user:
                         target_ids.append(str(r["outbox_id"]))
                 if target_ids:
@@ -2072,6 +2092,9 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                 await conn.execute(
                     "SELECT set_config('app.tenant_id', $1, true)", tenant_id
                 )
+                await conn.execute(
+                    "SELECT set_config('app.maintenance_sweep', 'true', true)"
+                )
                 row = await conn.fetchrow(
                     """
                     SELECT namespace FROM graph_seed_index
@@ -2187,16 +2210,23 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
             dt = datetime.fromisoformat(raw_s)
             return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
+        non_null_patch = {k: v for k, v in metadata_patch.items() if v is not None}
+        null_keys = [str(k) for k, v in metadata_patch.items() if v is None]
+
         async with self._rls_tx(ctx) as conn:
             has_act_r = await self._has_act_r_columns(conn)
             if has_act_r:
-                set_parts = ["custom_metadata = COALESCE(custom_metadata, '{}'::jsonb) || $5::jsonb"]
+                set_parts = [
+                    "(COALESCE(custom_metadata, '{}'::jsonb) || $5::jsonb) - $6::text[]"
+                ]
+                set_parts = [f"custom_metadata = {set_parts[0]}"]
                 params: list[Any] = [
                     ctx.tenant_id,
                     ctx.app_name,
                     ctx.user_id,
                     str(episode_id),
-                    json.dumps(metadata_patch),
+                    json.dumps(non_null_patch),
+                    null_keys,
                 ]
                 if "access_count" in metadata_patch:
                     raw_ac = metadata_patch["access_count"]
@@ -2239,7 +2269,7 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                 row = await conn.fetchrow(
                     """
                     UPDATE episodic_memories
-                    SET custom_metadata = COALESCE(custom_metadata, '{}'::jsonb) || $5::jsonb
+                    SET custom_metadata = (COALESCE(custom_metadata, '{}'::jsonb) || $5::jsonb) - $6::text[]
                     WHERE tenant_id = $1
                       AND app_name = $2
                       AND user_id = $3
@@ -2250,7 +2280,8 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                     ctx.app_name,
                     ctx.user_id,
                     str(episode_id),
-                    json.dumps(metadata_patch),
+                    json.dumps(non_null_patch),
+                    null_keys,
                 )
             return str(row["content_text"]) if row else None
 
@@ -2408,7 +2439,13 @@ class PostgresPgVectorAdapter(RegistryStoreAdapter, EpisodicAndSeedStoreAdapter)
                                     true
                                 ),
                                 '{last_accessed_at}',
-                                to_jsonb($6::text),
+                                to_jsonb(
+                                    CASE
+                                        WHEN COALESCE(m.custom_metadata->>'last_accessed_at', '') > $6::text
+                                        THEN m.custom_metadata->>'last_accessed_at'
+                                        ELSE $6::text
+                                    END
+                                ),
                                 true
                             ),
                             '{access_timestamps}',

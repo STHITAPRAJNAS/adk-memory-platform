@@ -158,7 +158,7 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
                     )
                     rows = await conn.fetch(
                         """
-                        SELECT neptune_vertex_id, summary_text
+                        SELECT neptune_vertex_id, canonical_name, summary_text
                         FROM graph_seed_index
                         WHERE tenant_id = $1 AND namespace = $2 AND summary_text LIKE '[ProposedClass=%'
                         """,
@@ -191,10 +191,17 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
                                 f"Promoted emergent class '{cand_cls}' -> '{parent_upper}' from PostgreSQL quarantined overflow (support={class_support[cand_cls]})"
                             )
                         upper_c = tbox.resolve_upper_class(cand_cls)
+                        c_name_val = str(r["canonical_name"] or "")
+                        s_vec = await self.embedder.embed(f"{c_name_val}: {clean_sum}")
                         await conn.execute(
                             """
                             UPDATE graph_seed_index
-                            SET entity_class = $3, upper_class = $4, summary_text = $5, namespace = $6
+                            SET entity_class = $3,
+                                upper_class = $4,
+                                summary_text = $5,
+                                namespace = $6,
+                                embedding = $7::vector,
+                                updated_at = NOW()
                             WHERE tenant_id = $1 AND neptune_vertex_id = $2
                             """,
                             tenant_id,
@@ -203,6 +210,7 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
                             upper_c,
                             clean_sum,
                             ctx.write_namespace,
+                            str(s_vec),
                         )
                         if hasattr(self.graph, "_run_cypher"):
                             await getattr(self.graph, "_run_cypher")(
@@ -220,6 +228,46 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
                                     "ns": ctx.write_namespace,
                                 },
                             )
+                        elif hasattr(self.graph, "_get_pool"):
+                            g_pool = await getattr(self.graph, "_get_pool")()
+                            async with g_pool.acquire() as g_conn:
+                                async with g_conn.transaction():
+                                    await g_conn.execute(
+                                        "SELECT set_config('app.tenant_id', $1, true)",
+                                        tenant_id,
+                                    )
+                                    await g_conn.execute(
+                                        """
+                                        UPDATE platform_graph_vertices
+                                        SET entity_class = $3,
+                                            upper_class = $4,
+                                            summary = $5,
+                                            namespace = $6,
+                                            updated_at = NOW()
+                                        WHERE tenant_id = $1 AND vertex_id = $2
+                                        """,
+                                        tenant_id,
+                                        r["neptune_vertex_id"],
+                                        cand_cls,
+                                        upper_c,
+                                        clean_sum,
+                                        ctx.write_namespace,
+                                    )
+                        elif hasattr(self.graph, "_get_redis") and hasattr(
+                            self.graph, "_k_vertices"
+                        ):
+                            r_cli = await getattr(self.graph, "_get_redis")()
+                            vkey = getattr(self.graph, "_k_vertices")(tenant_id)
+                            vraw = await r_cli.hget(vkey, str(r["neptune_vertex_id"]))
+                            if vraw:
+                                v_obj = GraphVertexUpsert.model_validate_json(vraw)
+                                v_obj.entity_class = cand_cls
+                                v_obj.upper_class = upper_c
+                                v_obj.summary = clean_sum
+                                v_obj.namespace = ctx.write_namespace
+                                await r_cli.hset(
+                                    vkey, str(r["neptune_vertex_id"]), v_obj.model_dump_json()
+                                )
         elif hasattr(self.semantic_store, "list_namespace_seeds") and hasattr(
             self.semantic_store, "upsert_semantic_seeds"
         ):
@@ -413,6 +461,160 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
                     )
                     if r.get("ep_id"):
                         source_ep_ids.add(str(r["ep_id"]))
+        elif hasattr(self.graph, "_get_pool"):
+            g_pool = await getattr(self.graph, "_get_pool")()
+            async with g_pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", tenant_id
+                    )
+                    pg_edge_rows = await conn.fetch(
+                        """
+                        SELECT edge_id, fact_summary, source_episode_id, source_vertex_id, target_vertex_id
+                        FROM platform_graph_edges
+                        WHERE tenant_id = $1
+                          AND namespace = $2
+                          AND confidence >= $3
+                          AND fact_summary LIKE '[ProposedPredicate=%'
+                        """,
+                        tenant_id,
+                        ctx.app_private_namespace,
+                        float(min_confidence_to_promote),
+                    )
+                    for r in pg_edge_rows:
+                        m = re.search(
+                            r"\[ProposedPredicate=([^\]|]+)\|([^\->]+)->([^\]]+)\]\s*(.*)",
+                            str(r["fact_summary"] or ""),
+                        )
+                        if m:
+                            p_norm = PlatformOntologyRegistrar.canonicalize_predicate_name(m.group(1))
+                            pred_support[p_norm] += 1
+                            pred_pairs[p_norm].append(
+                                (str(r["source_vertex_id"]), str(r["target_vertex_id"]))
+                            )
+                    for r in pg_edge_rows:
+                        m = re.search(
+                            r"\[ProposedPredicate=([^\]|]+)\|([^\->]+)->([^\]]+)\]\s*(.*)",
+                            str(r["fact_summary"] or ""),
+                        )
+                        if not m:
+                            continue
+                        raw_pred, dom_raw, rng_raw, clean_fact = (
+                            m.group(1).strip(),
+                            m.group(2).strip(),
+                            m.group(3).strip(),
+                            m.group(4).strip(),
+                        )
+                        norm_pred = PlatformOntologyRegistrar.canonicalize_predicate_name(raw_pred)
+                        if pred_support[norm_pred] < min_support_count:
+                            continue
+                        dom_cls = PlatformOntologyRegistrar.canonicalize_class_name(dom_raw)
+                        rng_cls = PlatformOntologyRegistrar.canonicalize_class_name(rng_raw)
+                        for c_name in (dom_cls, rng_cls):
+                            if c_name not in tbox.classes and c_name != "owl:Thing":
+                                p_up = PlatformOntologyRegistrar.infer_upper_concept_parent(c_name)
+                                tbox.classes[c_name] = p_up
+                                promoted_classes[c_name] = p_up
+                        if norm_pred not in tbox.relations:
+                            is_func, is_trans = PlatformOntologyRegistrar.infer_relation_flags(
+                                norm_pred, observed_pairs=pred_pairs[norm_pred]
+                            )
+                            rule = RelationRule(
+                                predicate=norm_pred,
+                                domain_class=dom_cls if dom_cls in tbox.classes else "owl:Thing",
+                                range_class=rng_cls if rng_cls in tbox.classes else "owl:Thing",
+                                is_functional=is_func,
+                                is_transitive=is_trans,
+                                description="Auto-promoted from PostgreSQL emergent runtime overflow",
+                            )
+                            tbox.relations[norm_pred] = rule
+                            promoted_relations[norm_pred] = rule.model_dump()
+                            modifications.append(
+                                f"Promoted emergent relation '{norm_pred}' ({dom_cls} -> {rng_cls}, functional={is_func}, support={pred_support[norm_pred]})"
+                            )
+                        await conn.execute(
+                            """
+                            UPDATE platform_graph_edges
+                            SET predicate = $3, fact_summary = $4, namespace = $5
+                            WHERE tenant_id = $1 AND edge_id = $2
+                            """,
+                            tenant_id,
+                            r["edge_id"],
+                            norm_pred,
+                            clean_fact,
+                            ctx.write_namespace,
+                        )
+                        if r["source_episode_id"]:
+                            source_ep_ids.add(str(r["source_episode_id"]))
+        elif hasattr(self.graph, "_get_redis") and hasattr(self.graph, "_k_edges"):
+            from .models import GraphEdgeMutation
+
+            r_cli = await getattr(self.graph, "_get_redis")()
+            ekey = getattr(self.graph, "_k_edges")(tenant_id)
+            raw_edges = await r_cli.hgetall(ekey)
+            cand_redis_edges: list[tuple[str, GraphEdgeMutation]] = []
+            for eid, eraw in raw_edges.items():
+                e_obj = GraphEdgeMutation.model_validate_json(eraw)
+                if (
+                    e_obj.namespace == ctx.app_private_namespace
+                    and float(e_obj.confidence) >= min_confidence_to_promote
+                    and e_obj.fact_summary.startswith("[ProposedPredicate=")
+                ):
+                    cand_redis_edges.append((eid, e_obj))
+                    m = re.search(
+                        r"\[ProposedPredicate=([^\]|]+)\|([^\->]+)->([^\]]+)\]\s*(.*)",
+                        e_obj.fact_summary,
+                    )
+                    if m:
+                        p_norm = PlatformOntologyRegistrar.canonicalize_predicate_name(m.group(1))
+                        pred_support[p_norm] += 1
+                        pred_pairs[p_norm].append((e_obj.source_vertex_id, e_obj.target_vertex_id))
+            for eid, e_obj in cand_redis_edges:
+                m = re.search(
+                    r"\[ProposedPredicate=([^\]|]+)\|([^\->]+)->([^\]]+)\]\s*(.*)",
+                    e_obj.fact_summary,
+                )
+                if not m:
+                    continue
+                raw_pred, dom_raw, rng_raw, clean_fact = (
+                    m.group(1).strip(),
+                    m.group(2).strip(),
+                    m.group(3).strip(),
+                    m.group(4).strip(),
+                )
+                norm_pred = PlatformOntologyRegistrar.canonicalize_predicate_name(raw_pred)
+                if pred_support[norm_pred] < min_support_count:
+                    continue
+                dom_cls = PlatformOntologyRegistrar.canonicalize_class_name(dom_raw)
+                rng_cls = PlatformOntologyRegistrar.canonicalize_class_name(rng_raw)
+                for c_name in (dom_cls, rng_cls):
+                    if c_name not in tbox.classes and c_name != "owl:Thing":
+                        p_up = PlatformOntologyRegistrar.infer_upper_concept_parent(c_name)
+                        tbox.classes[c_name] = p_up
+                        promoted_classes[c_name] = p_up
+                if norm_pred not in tbox.relations:
+                    is_func, is_trans = PlatformOntologyRegistrar.infer_relation_flags(
+                        norm_pred, observed_pairs=pred_pairs[norm_pred]
+                    )
+                    rule = RelationRule(
+                        predicate=norm_pred,
+                        domain_class=dom_cls if dom_cls in tbox.classes else "owl:Thing",
+                        range_class=rng_cls if rng_cls in tbox.classes else "owl:Thing",
+                        is_functional=is_func,
+                        is_transitive=is_trans,
+                        description="Auto-promoted from Redis emergent runtime overflow",
+                    )
+                    tbox.relations[norm_pred] = rule
+                    promoted_relations[norm_pred] = rule.model_dump()
+                    modifications.append(
+                        f"Promoted emergent relation '{norm_pred}' ({dom_cls} -> {rng_cls}, functional={is_func}, support={pred_support[norm_pred]})"
+                    )
+                e_obj.predicate = norm_pred
+                e_obj.fact_summary = clean_fact
+                e_obj.namespace = ctx.write_namespace
+                await r_cli.hset(ekey, eid, e_obj.model_dump_json())
+                if e_obj.source_episode_id:
+                    source_ep_ids.add(e_obj.source_episode_id)
 
         if promoted_classes or promoted_relations:
             parts = (prev_ver.split(".") + ["0", "0"])[:3]
@@ -432,6 +634,9 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
                 read_namespaces=clean_read_ns,
                 write_namespace=ctx.write_namespace,
                 tbox=tbox,
+            )
+            await self.semantic_cache.bump_mutation_watermark(
+                tenant_id, app_name=clean_app, bump_tenant=True
             )
 
         audit_entry = OntologyAuditLogEntry(
@@ -1128,26 +1333,31 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
 
             pool = await getattr(self.registry, "_get_pool")()
             async with pool.acquire() as conn:
-                if effective_tenant:
-                    rows = await conn.fetch(
-                        """
-                        SELECT tenant_id, app_name, read_namespaces, write_namespace,
-                               ontology_schema, max_rpm, updated_at
-                        FROM platform_app_registry
-                        WHERE tenant_id = $1
-                        ORDER BY tenant_id ASC, app_name ASC
-                        """,
-                        effective_tenant,
+                async with conn.transaction():
+                    rls_reg_t = effective_tenant if effective_tenant else "*"
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", rls_reg_t
                     )
-                else:
-                    rows = await conn.fetch(
-                        """
-                        SELECT tenant_id, app_name, read_namespaces, write_namespace,
-                               ontology_schema, max_rpm, updated_at
-                        FROM platform_app_registry
-                        ORDER BY tenant_id ASC, app_name ASC
-                        """
-                    )
+                    if effective_tenant:
+                        rows = await conn.fetch(
+                            """
+                            SELECT tenant_id, app_name, read_namespaces, write_namespace,
+                                   ontology_schema, max_rpm, updated_at
+                            FROM platform_app_registry
+                            WHERE tenant_id = $1
+                            ORDER BY tenant_id ASC, app_name ASC
+                            """,
+                            effective_tenant,
+                        )
+                    else:
+                        rows = await conn.fetch(
+                            """
+                            SELECT tenant_id, app_name, read_namespaces, write_namespace,
+                                   ontology_schema, max_rpm, updated_at
+                            FROM platform_app_registry
+                            ORDER BY tenant_id ASC, app_name ASC
+                            """
+                        )
             for r in rows:
                 a_name = str(r["app_name"])
                 if allowed_apps is not None and a_name not in allowed_apps:
@@ -1284,21 +1494,40 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
         elif hasattr(self.graph, "_get_pool"):
             pool = await getattr(self.graph, "_get_pool")()
             async with pool.acquire() as conn:
-                p_rows = await conn.fetch(
-                    """
-                    SELECT fact_summary, confidence, source_episode_id
-                    FROM platform_graph_edges
-                    WHERE tenant_id = $1 AND namespace = $2 AND t_invalid = 'ACTIVE'
-                      AND fact_summary LIKE '[ProposedPredicate=%'
-                    LIMIT 200
-                    """,
-                    tenant_id,
-                    ctx.app_private_namespace,
-                )
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", tenant_id
+                    )
+                    p_rows = await conn.fetch(
+                        """
+                        SELECT fact_summary, confidence, source_episode_id
+                        FROM platform_graph_edges
+                        WHERE tenant_id = $1 AND namespace = $2 AND t_invalid = 'ACTIVE'
+                          AND fact_summary LIKE '[ProposedPredicate=%'
+                        LIMIT 200
+                        """,
+                        tenant_id,
+                        ctx.app_private_namespace,
+                    )
             edge_rows = [
                 (str(r["fact_summary"]), float(r["confidence"]), str(r["source_episode_id"]))
                 for r in p_rows
             ]
+        elif hasattr(self.graph, "_get_redis") and hasattr(self.graph, "_k_edges"):
+            from .models import GraphEdgeMutation
+
+            r_cli = await getattr(self.graph, "_get_redis")()
+            raw_edges = await r_cli.hvals(getattr(self.graph, "_k_edges")(tenant_id))
+            for raw_e in raw_edges:
+                e_obj = GraphEdgeMutation.model_validate_json(raw_e)
+                if (
+                    e_obj.namespace == ctx.app_private_namespace
+                    and e_obj.t_invalid == "ACTIVE"
+                    and e_obj.fact_summary.startswith("[ProposedPredicate=")
+                ):
+                    edge_rows.append(
+                        (e_obj.fact_summary, float(e_obj.confidence), e_obj.source_episode_id)
+                    )
 
         for f_sum, conf, ep_id in edge_rows:
             me = re.search(
@@ -1500,25 +1729,29 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
         if hasattr(self.graph, "_get_pool"):
             pool = await getattr(self.graph, "_get_pool")()
             async with pool.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT sv.canonical_name AS src, sv.entity_class AS src_cls,
-                           e.predicate AS pred, tv.canonical_name AS tgt, tv.entity_class AS tgt_cls,
-                           e.fact_summary AS summary, e.t_valid, e.t_invalid, e.namespace AS ns,
-                           e.source_episode_id AS ep_id, e.confidence AS conf
-                    FROM platform_graph_edges e
-                    JOIN platform_graph_vertices sv
-                      ON sv.tenant_id = e.tenant_id AND sv.vertex_id = e.source_vertex_id
-                    JOIN platform_graph_vertices tv
-                      ON tv.tenant_id = e.tenant_id AND tv.vertex_id = e.target_vertex_id
-                    WHERE e.tenant_id = $1 AND e.namespace = ANY($2::text[])
-                    ORDER BY e.t_valid DESC
-                    LIMIT $3
-                    """,
-                    tenant_id,
-                    ctx.read_namespaces,
-                    limit * 3,
-                )
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", tenant_id
+                    )
+                    rows = await conn.fetch(
+                        """
+                        SELECT sv.canonical_name AS src, sv.entity_class AS src_cls,
+                               e.predicate AS pred, tv.canonical_name AS tgt, tv.entity_class AS tgt_cls,
+                               e.fact_summary AS summary, e.t_valid, e.t_invalid, e.namespace AS ns,
+                               e.source_episode_id AS ep_id, e.confidence AS conf
+                        FROM platform_graph_edges e
+                        JOIN platform_graph_vertices sv
+                          ON sv.tenant_id = e.tenant_id AND sv.vertex_id = e.source_vertex_id
+                        JOIN platform_graph_vertices tv
+                          ON tv.tenant_id = e.tenant_id AND tv.vertex_id = e.target_vertex_id
+                        WHERE e.tenant_id = $1 AND e.namespace = ANY($2::text[])
+                        ORDER BY e.t_valid DESC
+                        LIMIT $3
+                        """,
+                        tenant_id,
+                        ctx.read_namespaces,
+                        limit * 3,
+                    )
             for r in rows:
                 t_val = str(r["t_valid"])
                 t_inv = str(r["t_invalid"])
@@ -1546,6 +1779,57 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
                         namespace=str(r["ns"]),
                         source_episode_id=str(r["ep_id"] or ""),
                         confidence=float(r["conf"]),
+                    )
+                )
+                if len(out) >= limit:
+                    break
+            return out
+
+        if hasattr(self.graph, "_get_redis") and hasattr(self.graph, "_k_edges"):
+            from .models import GraphEdgeMutation
+
+            r_cli = await getattr(self.graph, "_get_redis")()
+            raw_verts = await r_cli.hgetall(getattr(self.graph, "_k_vertices")(tenant_id))
+            verts_by_id = {
+                vid: GraphVertexUpsert.model_validate_json(vraw)
+                for vid, vraw in raw_verts.items()
+            }
+            raw_edges = await r_cli.hvals(getattr(self.graph, "_k_edges")(tenant_id))
+            parsed_edges = [GraphEdgeMutation.model_validate_json(er) for er in raw_edges]
+            parsed_edges.sort(key=lambda x: x.t_valid, reverse=True)
+            for e_obj in parsed_edges:
+                if e_obj.namespace not in ctx.read_namespaces:
+                    continue
+                if not include_historical:
+                    if as_of_iso is None and e_obj.t_invalid != "ACTIVE":
+                        continue
+                    if as_of_iso is not None and not (
+                        e_obj.t_valid <= as_of_iso
+                        and (e_obj.t_invalid == "ACTIVE" or e_obj.t_invalid > as_of_iso)
+                    ):
+                        continue
+                sv = verts_by_id.get(e_obj.source_vertex_id)
+                tv = verts_by_id.get(e_obj.target_vertex_id)
+                s_name = sv.canonical_name if sv else e_obj.source_vertex_id
+                t_name = tv.canonical_name if tv else e_obj.target_vertex_id
+                if q_low and not any(
+                    q_low in fld.lower()
+                    for fld in (s_name, t_name, e_obj.predicate, e_obj.fact_summary)
+                ):
+                    continue
+                out.append(
+                    GraphFactReadResult(
+                        source_name=s_name,
+                        source_class=sv.entity_class if sv else "p:Concept",
+                        predicate=e_obj.predicate,
+                        target_name=t_name,
+                        target_class=tv.entity_class if tv else "p:Concept",
+                        fact_summary=e_obj.fact_summary,
+                        t_valid=e_obj.t_valid,
+                        t_invalid=e_obj.t_invalid,
+                        namespace=e_obj.namespace,
+                        source_episode_id=e_obj.source_episode_id,
+                        confidence=float(e_obj.confidence),
                     )
                 )
                 if len(out) >= limit:
@@ -1635,29 +1919,61 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
         elif hasattr(self.graph, "_get_pool"):
             pool = await getattr(self.graph, "_get_pool")()
             async with pool.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    UPDATE platform_graph_edges e
-                    SET t_invalid = $6
-                    FROM platform_graph_vertices sv, platform_graph_vertices tv
-                    WHERE e.tenant_id = $1
-                      AND sv.tenant_id = $1 AND sv.vertex_id = e.source_vertex_id
-                      AND tv.tenant_id = $1 AND tv.vertex_id = e.target_vertex_id
-                      AND e.namespace = ANY($2::text[])
-                      AND e.t_invalid = 'ACTIVE'
-                      AND LOWER(sv.canonical_name) = $3
-                      AND UPPER(e.predicate) = $4
-                      AND LOWER(tv.canonical_name) = $5
-                    RETURNING e.edge_id
-                    """,
-                    tenant_id,
-                    ctx.read_namespaces,
-                    s_norm,
-                    p_norm,
-                    t_norm,
-                    inv_ts,
-                )
-                invalidated_count = len(rows)
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", tenant_id
+                    )
+                    rows = await conn.fetch(
+                        """
+                        UPDATE platform_graph_edges e
+                        SET t_invalid = $6
+                        FROM platform_graph_vertices sv, platform_graph_vertices tv
+                        WHERE e.tenant_id = $1
+                          AND sv.tenant_id = $1 AND sv.vertex_id = e.source_vertex_id
+                          AND tv.tenant_id = $1 AND tv.vertex_id = e.target_vertex_id
+                          AND e.namespace = ANY($2::text[])
+                          AND e.t_invalid = 'ACTIVE'
+                          AND LOWER(sv.canonical_name) = $3
+                          AND UPPER(e.predicate) = $4
+                          AND LOWER(tv.canonical_name) = $5
+                        RETURNING e.edge_id
+                        """,
+                        tenant_id,
+                        ctx.read_namespaces,
+                        s_norm,
+                        p_norm,
+                        t_norm,
+                        inv_ts,
+                    )
+                    invalidated_count = len(rows)
+        elif hasattr(self.graph, "_get_redis") and hasattr(self.graph, "_k_edges"):
+            from .models import GraphEdgeMutation
+
+            r_cli = await getattr(self.graph, "_get_redis")()
+            raw_verts = await r_cli.hgetall(getattr(self.graph, "_k_vertices")(tenant_id))
+            verts_by_id = {
+                vid: GraphVertexUpsert.model_validate_json(vraw)
+                for vid, vraw in raw_verts.items()
+            }
+            ekey = getattr(self.graph, "_k_edges")(tenant_id)
+            raw_edges = await r_cli.hgetall(ekey)
+            for eid, eraw in raw_edges.items():
+                e_obj = GraphEdgeMutation.model_validate_json(eraw)
+                if e_obj.namespace not in ctx.read_namespaces or e_obj.t_invalid != "ACTIVE":
+                    continue
+                if e_obj.predicate.strip().upper() != p_norm:
+                    continue
+                sv = verts_by_id.get(e_obj.source_vertex_id)
+                tv = verts_by_id.get(e_obj.target_vertex_id)
+                if (
+                    sv
+                    and tv
+                    and sv.canonical_name.strip().lower() == s_norm
+                    and tv.canonical_name.strip().lower() == t_norm
+                ):
+                    e_obj.t_invalid = inv_ts
+                    await r_cli.hset(ekey, eid, e_obj.model_dump_json())
+                    invalidated_count += 1
 
         if invalidated_count == 0:
             raise ValueError(
@@ -1730,17 +2046,21 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
 
             pool = await getattr(self.playbook_adapter, "_get_pool")()
             async with pool.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT playbook_id, namespace, app_name, trigger_intent,
-                           workflow_steps, resolution_summary, success_count
-                    FROM platform_playbooks
-                    WHERE tenant_id = $1 AND namespace = ANY($2::text[])
-                    ORDER BY success_count DESC, updated_at DESC
-                    """,
-                    tenant_id,
-                    ctx.read_namespaces,
-                )
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT set_config('app.tenant_id', $1, true)", tenant_id
+                    )
+                    rows = await conn.fetch(
+                        """
+                        SELECT playbook_id, namespace, app_name, trigger_intent,
+                               workflow_steps, resolution_summary, success_count
+                        FROM platform_playbooks
+                        WHERE tenant_id = $1 AND namespace = ANY($2::text[])
+                        ORDER BY success_count DESC, updated_at DESC
+                        """,
+                        tenant_id,
+                        ctx.read_namespaces,
+                    )
             return [
                 PlaybookRecord(
                     playbook_id=str(r["playbook_id"]),
@@ -1845,6 +2165,9 @@ class OntologyAndGraphGovernanceMixin(_ServiceMixinHost):
             actor=actor,
         )
         await self._persist_revision(rev)
+        await self.semantic_cache.bump_mutation_watermark(
+            tenant_id, app_name=clean_app, bump_tenant=True
+        )
         return {"status": "deleted", "playbook_id": playbook_id, "revision": rev.model_dump()}
 
     async def get_outbox_status(self, batch_size: int = 50) -> dict[str, Any]:

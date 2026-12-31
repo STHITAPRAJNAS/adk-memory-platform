@@ -238,7 +238,12 @@ class InMemoryUnifiedAdapter(
                 status_val = str(patch["status"])
                 exp_iso = patch.get("expires_at")
                 for existing in self.episodes:
-                    if existing.episode_id == target_id and existing.tenant_id == ctx.tenant_id:
+                    if (
+                        existing.episode_id == target_id
+                        and existing.tenant_id == ctx.tenant_id
+                        and existing.app_name == ctx.app_name
+                        and existing.user_id == ctx.user_id
+                    ):
                         patched_originals.append(
                             (existing, dict(existing.metadata), existing.expires_at)
                         )
@@ -693,36 +698,70 @@ class InMemoryUnifiedAdapter(
         tenant_id: str,
         user_id: str,
         episode_ids: Sequence[str] = (),
+        *,
+        app_name: str | None = None,
     ) -> int:
         ep_set = set(episode_ids)
+        user_ns = f"user:{tenant_id}:{user_id}"
         removed = 0
         for oid, op in list(self.outbox.items()):
             if op.tenant_id != tenant_id:
                 continue
-            edges = (op.payload or {}).get("edges") or []
-            matches_user = any(
-                isinstance(ed, dict)
-                and (
-                    ed.get("user_id") == user_id
-                    or (ed.get("source_episode_id") and ed.get("source_episode_id") in ep_set)
+            pl = op.payload or {}
+            edges = pl.get("edges") or []
+            verts = pl.get("vertices") or []
+            if app_name is not None:
+                matches_user = any(
+                    isinstance(ed, dict)
+                    and (
+                        (ed.get("source_episode_id") and ed.get("source_episode_id") in ep_set)
+                        or (ed.get("user_id") == user_id and ed.get("source_app") == app_name)
+                    )
+                    for ed in edges
+                ) or (pl.get("user_id") == user_id and pl.get("app_name") == app_name)
+            else:
+                matches_user = (
+                    any(
+                        isinstance(ed, dict)
+                        and (
+                            ed.get("user_id") == user_id
+                            or (ed.get("source_episode_id") and ed.get("source_episode_id") in ep_set)
+                        )
+                        for ed in edges
+                    )
+                    or any(
+                        isinstance(v, dict) and v.get("namespace") == user_ns
+                        for v in verts
+                    )
+                    or pl.get("user_id") == user_id
                 )
-                for ed in edges
-            )
-            if matches_user or (op.payload or {}).get("user_id") == user_id:
+            if matches_user:
                 del self.outbox[oid]
                 removed += 1
         return removed
 
     async def purge_user_data(self, ctx: PlatformTenantContext) -> list[str]:
+        from ..security import get_current_principal
+
+        principal = get_current_principal()
+        restrict_to_app = bool(
+            principal is not None and principal.allowed_apps is not None
+        )
         purged = [
             e.episode_id
             for e in self.episodes
-            if e.user_id == ctx.user_id and e.tenant_id == ctx.tenant_id
+            if e.user_id == ctx.user_id
+            and e.tenant_id == ctx.tenant_id
+            and (not restrict_to_app or e.app_name == ctx.app_name)
         ]
         purged_set = set(purged)
         self.episodes = [e for e in self.episodes if e.episode_id not in purged_set]
         for key in list(self.cue_anchors.keys()):
-            if key[0] == ctx.tenant_id and key[2] == ctx.user_id:
+            if (
+                key[0] == ctx.tenant_id
+                and key[2] == ctx.user_id
+                and (not restrict_to_app or key[1] == ctx.app_name)
+            ):
                 del self.cue_anchors[key]
         return purged
 
@@ -812,8 +851,18 @@ class InMemoryUnifiedAdapter(
                 ep.metadata.update(metadata_patch)
                 from ..act_r import _is_finite_number
 
-                if "expires_at" in metadata_patch and metadata_patch["expires_at"] is not None:
-                    ep.expires_at = str(metadata_patch["expires_at"])
+                if "primary_abstraction" in metadata_patch:
+                    ep.primary_abstraction = str(metadata_patch["primary_abstraction"] or "")
+                if "cue_anchors" in metadata_patch and isinstance(
+                    metadata_patch["cue_anchors"], (list, tuple)
+                ):
+                    ep.cue_anchors = [str(c) for c in metadata_patch["cue_anchors"]]
+                if "expires_at" in metadata_patch:
+                    if metadata_patch["expires_at"] is None:
+                        ep.expires_at = None
+                        ep.metadata.pop("expires_at", None)
+                    else:
+                        ep.expires_at = str(metadata_patch["expires_at"])
                 if "access_count" in metadata_patch and _is_finite_number(
                     metadata_patch["access_count"]
                 ):
@@ -853,7 +902,12 @@ class InMemoryUnifiedAdapter(
         return updated
 
     async def purge_episode_lineage(
-        self, tenant_id: str, episode_ids: Sequence[str], user_id: str
+        self,
+        tenant_id: str,
+        episode_ids: Sequence[str],
+        user_id: str,
+        *,
+        app_name: str | None = None,
     ) -> None:
         ep_set = set(episode_ids)
         self.edges = [
@@ -861,11 +915,21 @@ class InMemoryUnifiedAdapter(
             for r in self.edges
             if not (
                 r["tenant_id"] == tenant_id
-                and (r["source_episode_id"] in ep_set or r["user_id"] == user_id)
+                and (
+                    r["source_episode_id"] in ep_set
+                    or (
+                        r["user_id"] == user_id
+                        and (app_name is None or r.get("source_app") == app_name)
+                    )
+                )
             )
         ]
         for t_key, tr in list(self.traces.items()):
-            if t_key[0] == tenant_id and tr.get("user_id") == user_id:
+            if (
+                t_key[0] == tenant_id
+                and tr.get("user_id") == user_id
+                and (app_name is None or tr.get("app_name") == app_name)
+            ):
                 del self.traces[t_key]
 
     async def upsert_playbook(self, playbook: PlaybookRecord) -> PlaybookRecord:

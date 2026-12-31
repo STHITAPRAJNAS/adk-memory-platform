@@ -117,12 +117,14 @@ class PostgresPlaybookAdapter(_PostgresPoolBase, PlaybookStoreAdapter):
                 """
                 SELECT playbook_id, success_count
                 FROM platform_playbooks
-                WHERE tenant_id = $1 AND (playbook_id = $2 OR LOWER(trigger_intent) = LOWER($3))
+                WHERE tenant_id = $1
+                  AND (playbook_id = $2 OR (namespace = $4 AND LOWER(trigger_intent) = LOWER($3)))
                 LIMIT 1
                 """,
                 playbook.tenant_id,
                 playbook.playbook_id,
                 playbook.trigger_intent,
+                playbook.namespace,
             )
             if existing:
                 playbook.playbook_id = existing["playbook_id"]
@@ -198,7 +200,11 @@ class PostgresPlaybookAdapter(_PostgresPoolBase, PlaybookStoreAdapter):
                     namespace=r["namespace"],
                     app_name=r["app_name"],
                     trigger_intent=r["trigger_intent"],
-                    workflow_steps=json.loads(r["workflow_steps"]),
+                    workflow_steps=(
+                        json.loads(r["workflow_steps"])
+                        if isinstance(r["workflow_steps"], str)
+                        else list(r["workflow_steps"])
+                    ),
                     resolution_summary=r["resolution_summary"],
                     success_count=int(r["success_count"]),
                 )
@@ -322,77 +328,77 @@ class PostgresGraphAdapter(_PostgresPoolBase, GraphStoreAdapter):
                         UPDATE platform_graph_edges
                         SET t_invalid = $6
                         WHERE tenant_id = $1
-                              AND source_vertex_id = $2
-                              AND predicate = $3
-                              AND namespace = $4
-                              AND t_invalid = 'ACTIVE'
-                              AND target_vertex_id <> $5
-                            """,
-                            tenant_id,
-                            e.source_vertex_id,
-                            e.predicate,
-                            e.namespace,
-                            e.target_vertex_id,
-                            e.t_valid,
-                        )
-
-                    existing = await conn.fetchrow(
-                        """
-                        SELECT edge_id, reinforcement_count, confidence
-                        FROM platform_graph_edges
-                        WHERE tenant_id = $1
                           AND source_vertex_id = $2
                           AND predicate = $3
-                          AND target_vertex_id = $4
-                          AND namespace = $5
+                          AND namespace = $4
                           AND t_invalid = 'ACTIVE'
+                          AND target_vertex_id <> $5
                         """,
                         tenant_id,
                         e.source_vertex_id,
                         e.predicate,
-                        e.target_vertex_id,
                         e.namespace,
+                        e.target_vertex_id,
+                        e.t_valid,
                     )
-                    if existing:
-                        await conn.execute(
-                            """
-                            UPDATE platform_graph_edges
-                            SET fact_summary = $3,
-                                reinforcement_count = $4,
-                                confidence = LEAST(1.0, $5 + 0.03)
-                            WHERE tenant_id = $1 AND edge_id = $2
-                            """,
-                            tenant_id,
-                            existing["edge_id"],
-                            e.fact_summary,
-                            int(existing["reinforcement_count"]) + 1,
-                            float(existing["confidence"]),
-                        )
-                    else:
-                        await conn.execute(
-                            """
-                            INSERT INTO platform_graph_edges
-                                (tenant_id, edge_id, namespace, source_vertex_id, predicate, target_vertex_id,
-                                 fact_summary, t_valid, t_invalid, t_created, confidence, reinforcement_count,
-                                 source_episode_id, source_app, user_id)
-                            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13, $14)
-                            ON CONFLICT (tenant_id, edge_id) DO NOTHING
-                            """,
-                            tenant_id,
-                            e.edge_id,
-                            e.namespace,
-                            e.source_vertex_id,
-                            e.predicate,
-                            e.target_vertex_id,
-                            e.fact_summary,
-                            e.t_valid,
-                            e.t_invalid,
-                            e.t_created,
-                            e.confidence,
-                            e.source_episode_id,
-                            e.source_app,
-                            e.user_id,
-                        )
+
+                existing = await conn.fetchrow(
+                    """
+                    SELECT edge_id, reinforcement_count, confidence
+                    FROM platform_graph_edges
+                    WHERE tenant_id = $1
+                      AND source_vertex_id = $2
+                      AND predicate = $3
+                      AND target_vertex_id = $4
+                      AND namespace = $5
+                      AND t_invalid = 'ACTIVE'
+                    """,
+                    tenant_id,
+                    e.source_vertex_id,
+                    e.predicate,
+                    e.target_vertex_id,
+                    e.namespace,
+                )
+                if existing:
+                    await conn.execute(
+                        """
+                        UPDATE platform_graph_edges
+                        SET fact_summary = $3,
+                            reinforcement_count = $4,
+                            confidence = LEAST(1.0, $5 + 0.03)
+                        WHERE tenant_id = $1 AND edge_id = $2
+                        """,
+                        tenant_id,
+                        existing["edge_id"],
+                        e.fact_summary,
+                        int(existing["reinforcement_count"]) + 1,
+                        float(existing["confidence"]),
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        INSERT INTO platform_graph_edges
+                            (tenant_id, edge_id, namespace, source_vertex_id, predicate, target_vertex_id,
+                             fact_summary, t_valid, t_invalid, t_created, confidence, reinforcement_count,
+                             source_episode_id, source_app, user_id)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13, $14)
+                        ON CONFLICT (tenant_id, edge_id) DO NOTHING
+                        """,
+                        tenant_id,
+                        e.edge_id,
+                        e.namespace,
+                        e.source_vertex_id,
+                        e.predicate,
+                        e.target_vertex_id,
+                        e.fact_summary,
+                        e.t_valid,
+                        e.t_invalid,
+                        e.t_created,
+                        e.confidence,
+                        e.source_episode_id,
+                        e.source_app,
+                        e.user_id,
+                    )
 
     async def expand_active_subgraph(
         self,
@@ -528,34 +534,61 @@ class PostgresGraphAdapter(_PostgresPoolBase, GraphStoreAdapter):
             )
 
     async def purge_episode_lineage(
-        self, tenant_id: str, episode_ids: Sequence[str], user_id: str
+        self,
+        tenant_id: str,
+        episode_ids: Sequence[str],
+        user_id: str,
+        *,
+        app_name: str | None = None,
     ) -> None:
         async with self._tenant_tx(tenant_id) as conn:
-            await conn.execute(
-                """
-                DELETE FROM platform_graph_edges
-                WHERE tenant_id = $1 AND (source_episode_id = ANY($2::text[]) OR user_id = $3)
-                """,
-                tenant_id,
-                list(episode_ids),
-                user_id,
-            )
-            await conn.execute(
-                """
-                DELETE FROM platform_reasoning_traces
-                WHERE tenant_id = $1 AND user_id = $2
-                """,
-                tenant_id,
-                user_id,
-            )
-            await conn.execute(
-                """
-                DELETE FROM platform_graph_vertices
-                WHERE tenant_id = $1 AND namespace = $2
-                """,
-                tenant_id,
-                f"user:{tenant_id}:{user_id}",
-            )
+            if app_name is not None:
+                await conn.execute(
+                    """
+                    DELETE FROM platform_graph_edges
+                    WHERE tenant_id = $1
+                      AND (source_episode_id = ANY($2::text[]) OR (user_id = $3 AND source_app = $4))
+                    """,
+                    tenant_id,
+                    list(episode_ids),
+                    user_id,
+                    app_name,
+                )
+                await conn.execute(
+                    """
+                    DELETE FROM platform_reasoning_traces
+                    WHERE tenant_id = $1 AND user_id = $2 AND app_name = $3
+                    """,
+                    tenant_id,
+                    user_id,
+                    app_name,
+                )
+            else:
+                await conn.execute(
+                    """
+                    DELETE FROM platform_graph_edges
+                    WHERE tenant_id = $1 AND (source_episode_id = ANY($2::text[]) OR user_id = $3)
+                    """,
+                    tenant_id,
+                    list(episode_ids),
+                    user_id,
+                )
+                await conn.execute(
+                    """
+                    DELETE FROM platform_reasoning_traces
+                    WHERE tenant_id = $1 AND user_id = $2
+                    """,
+                    tenant_id,
+                    user_id,
+                )
+                await conn.execute(
+                    """
+                    DELETE FROM platform_graph_vertices
+                    WHERE tenant_id = $1 AND namespace = $2
+                    """,
+                    tenant_id,
+                    f"user:{tenant_id}:{user_id}",
+                )
 
 
 class PostgresUnifiedAdapter(

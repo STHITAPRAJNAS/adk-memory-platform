@@ -278,7 +278,11 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         outbox_op: OutboxOperation | None,
     ) -> None:
         client = self._get_client()
-        allowed_write_ns = {ctx.write_namespace, ctx.app_private_namespace}
+        allowed_write_ns = {
+            ctx.write_namespace,
+            ctx.app_private_namespace,
+            ctx.user_private_namespace,
+        }
 
         bulk_ops: list[dict[str, Any]] = []
         for ep in episodes:
@@ -443,8 +447,12 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         client = self._get_client()
         bulk_ops: list[dict[str, Any]] = []
         for cue in cues:
-            if cue.tenant_id != ctx.tenant_id or cue.app_name != ctx.app_name:
-                raise PermissionError("OpenSearch cue write tenant/app isolation error")
+            if (
+                cue.tenant_id != ctx.tenant_id
+                or cue.app_name != ctx.app_name
+                or cue.user_id != ctx.user_id
+            ):
+                raise PermissionError("OpenSearch cue write tenant/app/user isolation error")
             doc_id = f"{cue.tenant_id}:{cue.cue_id}"
             merged_ids = list(cue.linked_episode_ids)
             if await client.exists(index=self.cue_index, id=doc_id):
@@ -559,7 +567,15 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                     "OpenSearch episode patch tenant/app/user isolation error"
                 )
             merged_meta = {**dict(src.get("metadata") or {}), **metadata_patch}
+            if "expires_at" in metadata_patch and metadata_patch["expires_at"] is None:
+                merged_meta.pop("expires_at", None)
             doc_update: dict[str, Any] = {"metadata": merged_meta}
+            if "primary_abstraction" in metadata_patch:
+                doc_update["primary_abstraction"] = str(
+                    metadata_patch["primary_abstraction"] or ""
+                )
+            if "cue_anchors" in metadata_patch:
+                doc_update["cue_anchors"] = list(metadata_patch["cue_anchors"] or [])
             if "expires_at" in metadata_patch:
                 doc_update["expires_at"] = metadata_patch["expires_at"]
             if "reconciled_status" in metadata_patch:
@@ -615,40 +631,88 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         embedding: list[float],
         metadata_patch: dict[str, Any] | None = None,
     ) -> str | None:
-        """Updates a user episode's text, embedding, and metadata after verifying tenant/user ownership."""
+        """Updates a user episode's text, embedding, and derived metadata using OCC (`if_seq_no`/`if_primary_term`)."""
+        from ..act_r import _is_finite_number
+
         client = self._get_client()
-        if not await client.exists(index=self.episodic_index, id=episode_id):
-            return None
-        existing = await client.get(index=self.episodic_index, id=episode_id)
-        src = existing.get("_source", {})
-        if src.get("tenant_id") != ctx.tenant_id or src.get("user_id") != ctx.user_id:
-            return None
-        prev_text = str(src.get("content_text") or "")
-        merged_meta = {**dict(src.get("metadata") or {}), **(metadata_patch or {})}
-        await client.update(
-            index=self.episodic_index,
-            id=episode_id,
-            body={
-                "doc": {
-                    "content_text": content_text,
-                    "embedding": embedding,
-                    "metadata": merged_meta,
-                }
-            },
-            refresh="wait_for",
+        for _attempt in range(6):
+            if not await client.exists(index=self.episodic_index, id=episode_id):
+                return None
+            existing = await client.get(index=self.episodic_index, id=episode_id)
+            src = existing.get("_source", {})
+            if (
+                src.get("tenant_id") != ctx.tenant_id
+                or src.get("app_name") != ctx.app_name
+                or src.get("user_id") != ctx.user_id
+            ):
+                return None
+            prev_text = str(src.get("content_text") or "")
+            patch = dict(metadata_patch or {})
+            remove_keys = patch.pop("__delete_metadata_keys__", None)
+            merged_meta = {**dict(src.get("metadata") or {}), **patch}
+            if isinstance(remove_keys, (list, tuple, set)):
+                for rk in remove_keys:
+                    merged_meta.pop(str(rk), None)
+            doc_update: dict[str, Any] = {
+                "content_text": content_text,
+                "embedding": embedding,
+                "metadata": merged_meta,
+            }
+            if "primary_abstraction" in patch:
+                doc_update["primary_abstraction"] = str(patch["primary_abstraction"] or "")
+            if "cue_anchors" in patch:
+                doc_update["cue_anchors"] = list(patch["cue_anchors"] or [])
+            if "expires_at" in patch:
+                doc_update["expires_at"] = patch["expires_at"]
+            elif remove_keys and "expires_at" in remove_keys:
+                doc_update["expires_at"] = None
+            if "reconciled_status" in patch:
+                doc_update["reconciled_status"] = str(patch["reconciled_status"] or "")
+            elif remove_keys and "reconciled_status" in remove_keys:
+                doc_update["reconciled_status"] = ""
+            if "archived_at" in patch:
+                doc_update["archived_at"] = patch["archived_at"]
+            elif remove_keys and "archived_at" in remove_keys:
+                doc_update["archived_at"] = None
+            if "importance_score" in patch and _is_finite_number(patch["importance_score"]):
+                doc_update["importance_score"] = min(
+                    1.0, max(0.0, float(patch["importance_score"]))
+                )
+            update_kwargs: dict[str, Any] = {
+                "index": self.episodic_index,
+                "id": episode_id,
+                "body": {"doc": doc_update},
+                "refresh": "wait_for",
+            }
+            if "_seq_no" in existing and "_primary_term" in existing:
+                update_kwargs["if_seq_no"] = existing["_seq_no"]
+                update_kwargs["if_primary_term"] = existing["_primary_term"]
+            try:
+                await client.update(**update_kwargs)
+                return prev_text
+            except Exception as exc:
+                status = getattr(exc, "status_code", None)
+                if status == 409 or "version_conflict_engine_exception" in str(exc).lower():
+                    continue
+                raise
+        raise RuntimeError(
+            f"OpenSearch OCC conflict limit exceeded updating episode '{episode_id}'"
         )
-        return prev_text
 
     async def delete_user_episode(
         self, ctx: PlatformTenantContext, episode_id: str
     ) -> str | None:
-        """Deletes a single user episode after verifying tenant/user ownership and returns prior text."""
+        """Deletes a single user episode after verifying tenant/app/user ownership and returns prior text."""
         client = self._get_client()
         if not await client.exists(index=self.episodic_index, id=episode_id):
             return None
         existing = await client.get(index=self.episodic_index, id=episode_id)
         src = existing.get("_source", {})
-        if src.get("tenant_id") != ctx.tenant_id or src.get("user_id") != ctx.user_id:
+        if (
+            src.get("tenant_id") != ctx.tenant_id
+            or src.get("app_name") != ctx.app_name
+            or src.get("user_id") != ctx.user_id
+        ):
             return None
         prev_text = str(src.get("content_text") or "")
         await client.delete(index=self.episodic_index, id=episode_id, refresh="wait_for")
@@ -1040,12 +1104,20 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
         lineage cascading, then performs unconditional `delete_by_query` across
         `episodic_index`, `cue_index`, and pending `outbox_index`.
         """
+        from ..security import get_current_principal
+
+        principal = get_current_principal()
+        restrict_to_app = bool(
+            principal is not None and principal.allowed_apps is not None
+        )
         client = self._get_client()
         episode_ids: list[str] = []
         user_filter: list[dict[str, Any]] = [
             {"term": {"tenant_id": ctx.tenant_id}},
             {"term": {"user_id": ctx.user_id}},
         ]
+        if restrict_to_app:
+            user_filter.append({"term": {"app_name": ctx.app_name}})
         if await client.indices.exists(index=self.episodic_index):
             search_after: list[Any] | None = None
             while True:
@@ -1111,14 +1183,25 @@ class OpenSearchSeedAdapter(EpisodicAndSeedStoreAdapter):
                     pl = h.get("_source", {}).get("payload") or {}
                     edges = pl.get("edges") or []
                     verts = pl.get("vertices") or []
-                    if (
-                        pl.get("user_id") == ctx.user_id
-                        or any(
-                            e.get("user_id") == ctx.user_id or e.get("source_episode_id") in ep_set
-                            for e in edges
+                    if restrict_to_app:
+                        matches_ob = (
+                            (pl.get("user_id") == ctx.user_id and pl.get("app_name") == ctx.app_name)
+                            or any(
+                                e.get("source_episode_id") in ep_set
+                                or (e.get("user_id") == ctx.user_id and e.get("source_app") == ctx.app_name)
+                                for e in edges
+                            )
                         )
-                        or any(v.get("namespace") == user_ns for v in verts)
-                    ):
+                    else:
+                        matches_ob = (
+                            pl.get("user_id") == ctx.user_id
+                            or any(
+                                e.get("user_id") == ctx.user_id or e.get("source_episode_id") in ep_set
+                                for e in edges
+                            )
+                            or any(v.get("namespace") == user_ns for v in verts)
+                        )
+                    if matches_ob:
                         to_del_ob_ids.append(str(h["_id"]))
                 if len(ob_hits) < 500:
                     break
